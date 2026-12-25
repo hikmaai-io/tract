@@ -99,6 +99,7 @@ pub fn variable(builder: &mut ModelBuilder, invocation: &ResolvedInvocation) -> 
                 *dt
             );
             //FIXME: avoid cast by late-loading tensors ?
+            tensor.try_as_plain_ram()?;
             tensor = tensor.cast_to_dt(*dt)?.into_owned().into_arc_tensor()
         }
     }
@@ -548,7 +549,13 @@ pub fn conv_like(
             } else {
                 tvec!(0; pool_spec.rank())
             };
-            Box::new(Deconv::new(pool_spec, KernelFormat::OIHW, adjustments, group))
+            Box::new(Deconv::with_default_compute(
+                pool_spec,
+                KernelFormat::OIHW,
+                adjustments,
+                group,
+                input_fact.datum_type,
+            ))
         } else {
             if let Some(odt) = &output_dt {
                 for dt in &[&input_fact.datum_type, &kernel_fact.datum_type, odt] {
@@ -557,7 +564,15 @@ pub fn conv_like(
                     inputs.push(builder.add_const(tensor0(qp.zp_scale().1))?);
                 }
             }
-            Box::new(Conv::new(pool_spec, KernelFormat::OIHW, group, output_dt))
+            Box::new(match output_dt {
+                Some(dt) => Conv::newq(pool_spec, KernelFormat::OIHW, group, dt),
+                None => Conv::with_default_compute(
+                    pool_spec,
+                    KernelFormat::OIHW,
+                    group,
+                    input_fact.datum_type,
+                ),
+            })
         };
     if variant == ConvLikeVariant::Debox {
         let outlets = builder.wire_as_outlets(op, &inputs)?;
@@ -573,6 +588,7 @@ fn pool_spec_for_pools(
     invocation: &ResolvedInvocation,
     kernel_shape: &[usize],
     channels: usize,
+    ceil_mode: bool,
 ) -> TractResult<ops::cnn::PoolSpec> {
     let kernel_shape = DataFormat::NCHW.shape(kernel_shape)?;
     let spatial_shape = kernel_shape.hw_dims();
@@ -618,7 +634,7 @@ fn pool_spec_for_pools(
         }
         let spatial_pool_bef = DataFormat::NCHW.shape(&before)?.hw_dims().into();
         let spatial_pool_aft = DataFormat::NCHW.shape(&after)?.hw_dims().into();
-        PaddingSpec::ExplicitOnnxPool(spatial_pool_bef, spatial_pool_aft, false)
+        PaddingSpec::ExplicitOnnxPool(spatial_pool_bef, spatial_pool_aft, ceil_mode)
     };
     Ok(PoolSpec::new(
         DataFormat::NCHW,
@@ -641,6 +657,16 @@ pub fn max_pool_with_index(
     builder: &mut ModelBuilder,
     invocation: &ResolvedInvocation,
 ) -> TractResult<Value> {
+    wire_max_pool(builder, invocation, false, Some(i64::datum_type()))
+}
+
+/// Wires a `MaxPool` from a `max_pool`-shaped invocation over NCHW.
+pub fn wire_max_pool(
+    builder: &mut ModelBuilder,
+    invocation: &ResolvedInvocation,
+    ceil_mode: bool,
+    with_index_outputs: Option<DatumType>,
+) -> TractResult<Value> {
     let input = invocation.named_arg_as(builder, "input")?;
     let size: TVec<usize> = invocation.named_arg_as(builder, "size")?;
     let input_fact = builder.model.outlet_fact(input)?;
@@ -659,8 +685,8 @@ pub fn max_pool_with_index(
     let border: String = invocation.named_arg_as(builder, "border")?;
     assert!(&*border == "ignore" || &*border == "constant");
     //FIXME : constant is not actually supported, but it should be the same in most cases
-    let pool_spec = pool_spec_for_pools(builder, invocation, &size, channels)?;
-    let op = ops::cnn::MaxPool { pool_spec, with_index_outputs: Some(i64::datum_type()) };
+    let pool_spec = pool_spec_for_pools(builder, invocation, &size, channels, ceil_mode)?;
+    let op = ops::cnn::MaxPool { pool_spec, with_index_outputs };
     builder.wire(op, &[input])
 }
 
@@ -671,6 +697,15 @@ pub fn max_pool_with_index(
  */
 
 pub fn sum_pool(builder: &mut ModelBuilder, invocation: &ResolvedInvocation) -> TractResult<Value> {
+    wire_sum_pool(builder, invocation, false)
+}
+
+/// Wires a `SumPool` from a `box`-shaped invocation over NCHW.
+pub fn wire_sum_pool(
+    builder: &mut ModelBuilder,
+    invocation: &ResolvedInvocation,
+    ceil_mode: bool,
+) -> TractResult<Value> {
     let input = invocation.named_arg_as(builder, "input")?;
     let size: TVec<usize> = invocation.named_arg_as(builder, "size")?;
     let input_fact = builder.model.outlet_fact(input)?;
@@ -688,7 +723,7 @@ pub fn sum_pool(builder: &mut ModelBuilder, invocation: &ResolvedInvocation) -> 
         .context("Expect constant channel depth")?;
     let border: String = invocation.named_arg_as(builder, "border")?;
     assert!(&*border == "ignore" || &*border == "constant");
-    let pool_spec = pool_spec_for_pools(builder, invocation, &size, channels)?;
+    let pool_spec = pool_spec_for_pools(builder, invocation, &size, channels, ceil_mode)?;
     let op = ops::cnn::SumPool {
         pool_spec,
         count_include_pad: border == "constant",
@@ -758,8 +793,7 @@ pub fn matmul(builder: &mut ModelBuilder, invocation: &ResolvedInvocation) -> Tr
             }
         }
         let axes = AxesMapping::for_numpy_matmul(a_rank, false, b_trans, false)?;
-        return builder
-            .wire(ops::einsum::EinSum { axes, operating_dt: b_dt, q_params: None }, &[a, b]);
+        return builder.wire(ops::einsum::EinSum::with_default_compute(axes, b_dt), &[a, b]);
     }
     if builder.model.outlet_fact(b)?.is_exotic() {
         let mut a = a;
@@ -769,8 +803,7 @@ pub fn matmul(builder: &mut ModelBuilder, invocation: &ResolvedInvocation) -> Tr
             }
         }
         let axes = AxesMapping::for_numpy_matmul(b_rank, false, !a_trans, true)?;
-        return builder
-            .wire(ops::einsum::EinSum { axes, operating_dt: a_dt, q_params: None }, &[b, a]);
+        return builder.wire(ops::einsum::EinSum::with_default_compute(axes, a_dt), &[b, a]);
     }
     ensure!(a_rank == b_rank);
     let c_rank = a_rank.max(b_rank);
@@ -798,11 +831,11 @@ pub fn matmul(builder: &mut ModelBuilder, invocation: &ResolvedInvocation) -> Tr
         let c_scale = builder.model.add_const(format!("{name}.c_scale"), rctensor0(c_qp.1))?;
 
         builder.wire(
-            ops::einsum::EinSum { axes, operating_dt: i32::datum_type(), q_params: Some(c_dt) },
+            ops::einsum::EinSum::newq(axes, i32::datum_type(), c_dt),
             &[a, b, bias, a0, a_scale, b0, b_scale, c0, c_scale],
         )
     } else {
-        builder.wire(ops::einsum::EinSum { axes, operating_dt: a_dt, q_params: None }, &[a, b])
+        builder.wire(ops::einsum::EinSum::with_default_compute(axes, a_dt), &[a, b])
     }
 }
 

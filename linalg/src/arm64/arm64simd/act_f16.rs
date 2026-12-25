@@ -20,7 +20,7 @@ const CHUNK: usize = 256;
 /// scalar FCVT are baseline on aarch64, so no target-feature gate is needed.
 #[cfg(target_arch = "aarch64")]
 #[inline]
-unsafe fn cvt_f16_to_f32(src: &[f16], dst: &mut [f32]) {
+pub(crate) unsafe fn cvt_f16_to_f32(src: &[f16], dst: &mut [f32]) {
     let n = src.len();
     debug_assert!(dst.len() >= n);
     unsafe {
@@ -86,7 +86,7 @@ bail_stub!(aarch64; unsafe fn cvt_f16_to_f32(&[f16], &mut [f32]));
 /// `f16::from_f32`.
 #[cfg(target_arch = "aarch64")]
 #[inline]
-unsafe fn cvt_f32_to_f16(src: &[f32], dst: &mut [f16]) {
+pub(crate) unsafe fn cvt_f32_to_f16(src: &[f32], dst: &mut [f16]) {
     let n = src.len();
     debug_assert!(dst.len() >= n);
     unsafe {
@@ -145,6 +145,80 @@ unsafe fn cvt_f32_to_f16(src: &[f32], dst: &mut [f16]) {
 
 bail_stub!(aarch64; unsafe fn cvt_f32_to_f16(&[f32], &mut [f16]));
 
+// FCVTL/FCVT are baseline ASIMD, so no target-feature gate is needed.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+pub(crate) unsafe fn f16_sum_f32(src: &[f16]) -> f32 {
+    let n = src.len();
+    if n == 0 {
+        return 0.0;
+    }
+    let ptr = src.as_ptr();
+    let len = n;
+    let mut out: u32;
+    unsafe {
+        std::arch::asm!("
+                movi v0.4s, #0
+                movi v1.4s, #0
+                movi v2.4s, #0
+                movi v3.4s, #0
+                movi v31.4s, #0
+                lsr {c16}, {len}, #4
+                cbz {c16}, 3f
+            2:
+                ld1 {{v4.8h, v5.8h}}, [{ptr}], #32
+                fcvtl  v16.4s, v4.4h
+                fcvtl2 v17.4s, v4.8h
+                fcvtl  v18.4s, v5.4h
+                fcvtl2 v19.4s, v5.8h
+                fadd   v0.4s, v0.4s, v16.4s
+                fadd   v1.4s, v1.4s, v17.4s
+                fadd   v2.4s, v2.4s, v18.4s
+                fadd   v3.4s, v3.4s, v19.4s
+                subs   {c16}, {c16}, #1
+                bne    2b
+            3:
+                and    {c8}, {len}, #8
+                cbz    {c8}, 5f
+                ld1    {{v4.8h}}, [{ptr}], #16
+                fcvtl  v16.4s, v4.4h
+                fcvtl2 v17.4s, v4.8h
+                fadd   v0.4s, v0.4s, v16.4s
+                fadd   v1.4s, v1.4s, v17.4s
+            5:
+                and    {c1}, {len}, #7
+                cbz    {c1}, 7f
+            6:
+                ldr    h4, [{ptr}], #2
+                fcvt   s16, h4
+                fadd   s31, s31, s16
+                subs   {c1}, {c1}, #1
+                bne    6b
+            7:
+                fadd   v0.4s, v0.4s, v1.4s
+                fadd   v2.4s, v2.4s, v3.4s
+                fadd   v0.4s, v0.4s, v2.4s
+                faddp  v0.4s, v0.4s, v0.4s
+                faddp  v0.4s, v0.4s, v0.4s
+                fadd   s0, s0, s31
+                umov   {out:w}, v0.s[0]
+            ",
+            ptr = inout(reg) ptr => _,
+            len = in(reg) len,
+            c16 = out(reg) _,
+            c8 = out(reg) _,
+            c1 = out(reg) _,
+            out = out(reg) out,
+            out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+            out("v4") _, out("v5") _,
+            out("v16") _, out("v17") _, out("v18") _, out("v19") _,
+            out("v31") _,
+            options(nostack, readonly),
+        );
+    }
+    f32::from_bits(out)
+}
+
 routine_ew_via_f32!(aarch64;
     arm64simd_sigmoid_f16_4n,
     4,
@@ -169,6 +243,19 @@ routine_ew_via_f32!(aarch64;
     super::arm64simd_silu_f32_4n_fused,
     func(Silu),
     boost(crate::isa::NEVER_PREFERRED)
+);
+
+// f32-roundtrip f16 GELU for arm64 cores without FEAT_FP16.
+routine_ew_via_f32!(aarch64;
+    arm64simd_gelu_f16_4n,
+    4,
+    4,
+    CHUNK,
+    16,
+    cvt_f16_to_f32,
+    cvt_f32_to_f16,
+    super::arm64simd_gelu_f32_4n_fused,
+    func(Gelu)
 );
 
 /// Every f16 bit pattern mapped through the NEON f32 SiLU kernel and rounded
@@ -204,6 +291,60 @@ fn silu_lut() -> &'static [u16; 1 << 16] {
     })
 }
 
+/// Replaces each value by its `lut` entry. Indices are loaded four to a register and results
+/// zipped into two double words, so a step of eight has ten memory operations rather than 24:
+/// the load and store units are what bound the loop.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn lookup_f16(buf: &mut [f16], lut: &[u16; 1 << 16]) {
+    let (steps, tail) = buf.as_chunks_mut::<8>();
+    if !steps.is_empty() {
+        unsafe {
+            std::arch::asm!("
+            2:
+                ldp    {i0}, {i4}, [{p}]
+                ubfx   {i1}, {i0}, #16, #16
+                ubfx   {i2}, {i0}, #32, #16
+                lsr    {i3}, {i0}, #48
+                and    {i0}, {i0}, #0xffff
+                ubfx   {i5}, {i4}, #16, #16
+                ubfx   {i6}, {i4}, #32, #16
+                lsr    {i7}, {i4}, #48
+                and    {i4}, {i4}, #0xffff
+                ldr    h0, [{lut}, {i0}, lsl #1]
+                ldr    h1, [{lut}, {i1}, lsl #1]
+                ldr    h2, [{lut}, {i2}, lsl #1]
+                ldr    h3, [{lut}, {i3}, lsl #1]
+                ldr    h4, [{lut}, {i4}, lsl #1]
+                ldr    h5, [{lut}, {i5}, lsl #1]
+                ldr    h6, [{lut}, {i6}, lsl #1]
+                ldr    h7, [{lut}, {i7}, lsl #1]
+                zip1   v0.4h, v0.4h, v1.4h
+                zip1   v2.4h, v2.4h, v3.4h
+                zip1   v4.4h, v4.4h, v5.4h
+                zip1   v6.4h, v6.4h, v7.4h
+                zip1   v0.2s, v0.2s, v2.2s
+                zip1   v4.2s, v4.2s, v6.2s
+                stp    d0, d4, [{p}], #16
+                subs   {n}, {n}, #1
+                b.ne   2b
+            ",
+            p = inout(reg) steps.as_mut_ptr() => _,
+            n = inout(reg) steps.len() => _,
+            lut = in(reg) lut.as_ptr(),
+            i0 = out(reg) _, i1 = out(reg) _, i2 = out(reg) _, i3 = out(reg) _,
+            i4 = out(reg) _, i5 = out(reg) _, i6 = out(reg) _, i7 = out(reg) _,
+            out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+            out("v4") _, out("v5") _, out("v6") _, out("v7") _,
+            options(nostack),
+            );
+        }
+    }
+    for x in tail {
+        *x = f16::from_bits(lut[x.to_bits() as usize]);
+    }
+}
+
 routine_ew_rust!(aarch64;
     f16,
     arm64simd_silu_f16_lut_8n,
@@ -211,8 +352,7 @@ routine_ew_rust!(aarch64;
     4,
     #[inline(never)]
     fn run(buf: &mut [f16], _params: ()) {
-        let lut = silu_lut();
-        buf.iter_mut().for_each(|x| *x = f16::from_bits(lut[x.to_bits() as usize]));
+        unsafe { lookup_f16(buf, silu_lut()) }
     },
     func(Silu)
 );
@@ -235,6 +375,20 @@ mod silu_f16_agreement {
             .position(|(a, b)| a.to_bits() != b.to_bits())
             .map(|i| (f16::from_bits(i as u16), roundtrip[i], lut[i]));
         assert_eq!(mismatch, None);
+    }
+
+    #[test]
+    fn lut_matches_the_table_on_every_length() {
+        let lut = silu_lut();
+        let all: Vec<f16> = (0..=u16::MAX).rev().step_by(977).map(f16::from_bits).collect();
+        for len in 0..=all.len() {
+            let mut got = all.clone();
+            arm64simd_silu_f16_lut_8n::run(&mut got[..len], ());
+            for (i, (got, x)) in got.iter().zip(&all).enumerate() {
+                let want = if i < len { lut[x.to_bits() as usize] } else { x.to_bits() };
+                assert_eq!(got.to_bits(), want, "at {i} of {len}");
+            }
+        }
     }
 }
 

@@ -2,6 +2,8 @@ use crate::internal::translator::Translate;
 use crate::internal::*;
 use crate::ops::binary::TypedBinOp;
 use crate::ops::cast::{Cast, cast};
+use crate::ops::cnn::Conv;
+use crate::ops::cnn::Deconv;
 use crate::ops::einsum::EinSum;
 use crate::ops::element_wise::ElementWiseOp;
 use crate::ops::konst::Const;
@@ -243,9 +245,26 @@ impl FloatPrecisionTranslator {
                     .translate_model(&op.body)?;
                 Box::new(Scan { body, ..op.clone() })
             } else if let Some(op) = node.op_as::<EinSum>() {
-                let operating_dt =
-                    if op.operating_dt == self.from_dt { self.to_dt } else { op.operating_dt };
-                Box::new(EinSum { operating_dt, ..op.clone() })
+                let translate = |dt: DatumType| if dt == self.from_dt { self.to_dt } else { dt };
+                Box::new(EinSum {
+                    compute_dt: op.compute_dt.map(translate),
+                    out_dt: translate(op.out_dt),
+                    ..op.clone()
+                })
+            } else if let Some(op) = node.op_as::<Conv>() {
+                let translate = |dt: DatumType| if dt == self.from_dt { self.to_dt } else { dt };
+                Box::new(Conv {
+                    compute_dt: op.compute_dt.map(translate),
+                    out_dt: translate(op.out_dt),
+                    ..op.clone()
+                })
+            } else if let Some(op) = node.op_as::<Deconv>() {
+                let translate = |dt: DatumType| if dt == self.from_dt { self.to_dt } else { dt };
+                Box::new(Deconv {
+                    compute_dt: op.compute_dt.map(translate),
+                    out_dt: translate(op.out_dt),
+                    ..op.clone()
+                })
             } else {
                 node.op.clone()
             };

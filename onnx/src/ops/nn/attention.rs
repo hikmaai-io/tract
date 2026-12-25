@@ -1,8 +1,11 @@
 use crate::model::ParsingContext;
 use crate::pb::NodeProto;
 use tract_core::ops::array::TypedConcat;
+use tract_core::ops::cast::cast;
 use tract_core::ops::change_axes::AxisOp;
-use tract_core::ops::math::add;
+use tract_core::ops::logic::Iff;
+use tract_core::ops::math::{add, is_inf};
+use tract_core::ops::nn::{Reduce, Reducer};
 use tract_hir::internal::*;
 use tract_hir::ops::logic::wire_with_rank_broadcast;
 use tract_transformers::ops::sdpa::Sdpa;
@@ -121,9 +124,22 @@ impl Expansion for AttentionOp {
         check_input_arity(inputs, n_in)?;
         check_output_arity(outputs, n_out)?;
         s.equals(&inputs[0].datum_type, &outputs[0].datum_type)?;
-        // Output Y has same rank and same batch/seq dims as Q; head dim may differ in
-        // diff-head-sizes attention (V head dim != Q head dim), so we only propagate rank.
         s.equals(&inputs[0].rank, &outputs[0].rank)?;
+        s.given(&inputs[0].rank, move |s, rank| {
+            ensure!(rank == 3 || rank == 4, "Attention expects rank 3 or 4");
+            for axis in 0..rank as usize - 1 {
+                s.equals(&outputs[0].shape[axis], &inputs[0].shape[axis])?;
+            }
+            if rank == 4 {
+                s.equals(&outputs[0].shape[3], &inputs[2].shape[3])?;
+            } else {
+                let q = self.q_num_heads.context("q_num_heads required for 3D Attention")?;
+                let kv = self.kv_num_heads.context("kv_num_heads required for 3D Attention")?;
+                ensure!(kv > 0 && q > 0 && q % kv == 0, "Invalid Attention head counts");
+                s.equals(&outputs[0].shape[2], (q / kv) as i64 * inputs[2].shape[2].bex())?;
+            }
+            Ok(())
+        })?;
         if self.have_present_key {
             s.equals(&inputs[0].datum_type, &outputs[1].datum_type)?;
         }
@@ -206,22 +222,31 @@ impl Expansion for AttentionOp {
                 m = model.wire_node(format!("{prefix}.mask_add_axis_{i}"), AxisOp::Add(0), &[m])?
                     [0];
             }
-            Some(m)
+            let bias = if model.outlet_fact(m)?.datum_type == DatumType::Bool {
+                let keep = model.add_const(format!("{prefix}.keep"), tensor0(0f32))?;
+                let drop = model.add_const(format!("{prefix}.drop"), tensor0(f32::NEG_INFINITY))?;
+                wire_with_rank_broadcast(format!("{prefix}.bias"), model, Iff, &[m, keep, drop])?[0]
+            } else {
+                model.wire_node(format!("{prefix}.bias"), cast(acc_dt), &[m])?[0]
+            };
+            Some(bias)
         } else {
             None
         };
 
-        // Build causal mask: ONNX semantics are Q[i] sees K[j] iff j <= i (simple lower-tri,
-        // no offset). When shapes are concrete, materialise an explicit (1,1,q_seq,kv_seq)
-        // additive mask and let Sdpa run without is_causal so both branches agree.
-        // When shapes are symbolic (e.g. dynamic seq len at runtime), fall back to Sdpa's
-        // own is_causal flag, which is exact when q_seq == kv_seq (the normal training case).
+        // Query positions follow the cached keys when using the internal KV cache.
         let (causal_mask, sdpa_is_causal) = if self.is_causal {
-            let q_seq = model.outlet_fact(q4)?.shape[2].to_usize().ok();
-            let kv_seq = model.outlet_fact(k_for_attn)?.shape[2].to_usize().ok();
-            if let (Some(qs), Some(ks)) = (q_seq, kv_seq) {
+            let q_seq = model.outlet_fact(q4)?.shape[2].clone();
+            let kv_seq = model.outlet_fact(k_for_attn)?.shape[2].clone();
+            let past_len = match self.past_key_input_idx() {
+                Some(idx) => model.outlet_fact(inputs[idx])?.shape[2].clone(),
+                None => 0.to_dim(),
+            };
+            if let (Ok(qs), Ok(ks), Ok(offset)) =
+                (q_seq.to_usize(), kv_seq.to_usize(), past_len.to_usize())
+            {
                 let arr = tract_ndarray::Array2::<f32>::from_shape_fn((qs, ks), |(i, j)| {
-                    if j <= i { 0.0f32 } else { f32::NEG_INFINITY }
+                    if j <= i + offset { 0.0f32 } else { f32::NEG_INFINITY }
                 });
                 let mask_tensor: Tensor = arr.into();
                 let c = model.add_const(format!("{prefix}.causal_mask"), mask_tensor)?;
@@ -234,6 +259,29 @@ impl Expansion for AttentionOp {
                     )?[0];
                 }
                 (Some(m), false)
+            } else if explicit_mask.is_none() && q_seq != model.outlet_fact(k4)?.shape[2] {
+                // SDPA aligns the last query with the last key. ONNX offsets only by cached keys.
+                let blocked =
+                    model.add_const(format!("{prefix}.blocked"), tensor0(f32::NEG_INFINITY))?;
+                let shape = tvec![1.to_dim(), 1.to_dim(), q_seq, kv_seq];
+                let full = model.wire_node(
+                    format!("{prefix}.full_mask"),
+                    tract_core::ops::array::MultiBroadcastTo::new(shape.into()),
+                    &[blocked],
+                )?[0];
+                let diagonal =
+                    model.add_const(format!("{prefix}.diagonal"), tensor0(past_len + 1))?;
+                let k = model.wire_node(
+                    format!("{prefix}.diagonal_i64"),
+                    tract_core::ops::cast::cast(DatumType::I64),
+                    &[diagonal],
+                )?[0];
+                let mask = model.wire_node(
+                    format!("{prefix}.causal_mask"),
+                    tract_core::ops::array::Trilu { upper: true },
+                    &[full, k],
+                )?[0];
+                (Some(mask), false)
             } else {
                 (None, true)
             }
@@ -261,11 +309,29 @@ impl Expansion for AttentionOp {
         }
         let sdpa = Sdpa {
             scale: self.scale.map(tensor0),
-            datum_type: dt,
-            acc_datum_type: acc_dt,
+            out_dt: dt,
+            compute_dt: Some(acc_dt),
             is_causal: sdpa_is_causal,
         };
         let y4 = model.wire_node(format!("{prefix}.sdpa"), sdpa, &sdpa_inputs)?[0];
+
+        // ONNX defines a zero output for queries whose combined bias blocks every key.
+        let y4 = if let (Some(_), Some(bias)) = (explicit_mask, mask) {
+            let blocked =
+                model.wire_node(format!("{prefix}.blocked"), is_inf(false, true), &[bias])?;
+            let flags =
+                model.wire_node(format!("{prefix}.flags"), cast(DatumType::U8), &blocked)?;
+            let all = model.wire_node(
+                format!("{prefix}.all_blocked"),
+                Reduce::new(tvec![3], Reducer::Min),
+                &flags,
+            )?;
+            let empty = model.wire_node(format!("{prefix}.empty"), cast(DatumType::Bool), &all)?[0];
+            let zero = model.add_const(format!("{prefix}.zero"), Tensor::zero_scalar_dt(dt)?)?;
+            wire_with_rank_broadcast(format!("{prefix}.masked"), model, Iff, &[empty, zero, y4])?[0]
+        } else {
+            y4
+        };
 
         // For 3D output: Move(1,2) then merge head dims back.
         // Output shape is (B, S, q_heads * v_head_dim) — note: v_head_dim may differ from

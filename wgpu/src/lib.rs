@@ -17,7 +17,10 @@
 //! (`linalg/MULTITHREAD_BENCHMARKS.md`). In a video call that is the correct
 //! trade: inference must not take four CPU cores.
 //!
-//! Startup is one async (`wgpu_context_async`). Fully-covered models stay
+//! Startup is one async (`wgpu_context_async`). After a lost device,
+//! `wgpu_context_rebind` drops this thread's queue and installs a new one.
+//! Tensors and pipelines from the old device are invalid and must be rebuilt.
+//! Fully-covered models stay
 //! synchronous: **one await at the end of `run()`**. On web, `PollType::Wait`
 //! is a no-op — do not use blocking `to_host` unless Cargo feature `jspi` is
 //! on (JSPI suspends across `mapAsync`; Safari 26 lacks it, Safari 27 has it).
@@ -31,8 +34,10 @@ mod context;
 pub mod coverage;
 pub mod jspi;
 pub mod kernels;
+mod launch_tape;
 mod memory;
 pub mod ops;
+mod pipeline;
 mod rewrite_rules;
 mod tensor;
 mod test_utils;
@@ -48,9 +53,9 @@ use tract_core::transform::ModelTransform;
 pub use memory::WgpuTurnHandler;
 
 pub use crate::context::{
-    CACHE_STATS, KernelTime, WgpuBuffer, WgpuContext, WgpuQueue, set_dispatch_capture,
-    take_dispatch_labels, try_wgpu_context, wgpu_context, wgpu_context_async, wgpu_context_created,
-    with_wgpu_queue,
+    CACHE_STATS, KernelTime, WgpuBuffer, WgpuContext, WgpuQueue, clear_wgpu_context,
+    compile_pipelines, set_dispatch_capture, take_dispatch_labels, try_wgpu_context, wgpu_context,
+    wgpu_context_async, wgpu_context_created, wgpu_context_rebind, with_wgpu_queue,
 };
 pub use crate::coverage::{UncoveredOp, ensure_wgpu_coverage, mid_graph_readbacks, uncovered_ops};
 pub use crate::jspi::{hybrid_fallback_available, jspi_in_browser};
@@ -60,6 +65,7 @@ pub use crate::kernels::ingest::{
 #[cfg(target_arch = "wasm32")]
 pub use crate::kernels::ingest::{
     tensor_from_external_image, tensor_from_external_image_normalized, tensor_from_video_frame,
+    tensor_from_video_frame_region,
 };
 
 /// The `GPUDevice` this backend runs on, so a compositor in the page can be
@@ -89,6 +95,7 @@ pub fn mask_texture(
             | wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let handle = texture
         .as_webgpu()
@@ -99,6 +106,7 @@ pub fn mask_texture(
 }
 pub use crate::transform::WgpuTransform;
 
+use crate::launch_tape::TapedRunnable;
 use crate::utils::get_wgpu_buffer;
 use tract_gpu::tensor::DeviceTensor;
 
@@ -146,13 +154,16 @@ impl Runtime for WgpuRuntime {
 
         let options = RunOptions { skip_order_opt_ram: true, ..options.clone() };
         let mut runnable = TypedSimplePlan::build(model, &options)?;
-        if let Some(handler) =
-            memory::WgpuTurnHandler::for_plan(&runnable, options.memory_sizing_hints.as_ref())?
-        {
-            runnable = runnable.with_turn_handler(handler);
-        }
+        let handler =
+            memory::WgpuTurnHandler::for_plan(&runnable, options.memory_sizing_hints.as_ref())?;
+        runnable = runnable.with_turn_handler(handler);
 
-        Ok(Box::new(Arc::new(runnable)))
+        let plan = Arc::new(runnable);
+        plan.register_metrics();
+        if launch_tape::TRACT_WGPU_LAUNCH_TAPE.get() && TapedRunnable::fits(&plan)? {
+            return Ok(Box::new(TapedRunnable::new(plan)));
+        }
+        Ok(Box::new(plan))
     }
 
     fn check(&self) -> TractResult<()> {

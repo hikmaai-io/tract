@@ -6,9 +6,12 @@ use multithread::Executor;
 use crate::internal::*;
 use crate::model::{Fact, Graph, OutletId};
 use crate::ops::konst::Const;
+use crate::runtime::PlanMeters;
 use crate::runtime::RunOptions;
 
-use self::order::{build_flush_list, eval_order_for_nodes, eval_order_opt_ram_for_nodes};
+use self::order::{
+    build_flush_list, eval_order_for_nodes, eval_order_opt_ram_for_nodes, outputs_last,
+};
 
 /// Identifies one running state, so an op can key resources it manages itself
 /// per session and per node. Unique for the process; a state gets one at
@@ -253,6 +256,10 @@ where
     /// The `Const` nodes and their values, seeded into the value table of every fresh
     /// session's first turn.
     const_values: Vec<(usize, TValue)>,
+    /// Registered by the runtime preparing the plan, or on its first run
+    /// through [`State::run`](crate::runtime::State::run): plans only run
+    /// internally never reach the recorder.
+    pub(crate) meters: std::sync::OnceLock<PlanMeters>,
 }
 
 impl<F, O> SimplePlan<F, O>
@@ -456,7 +463,10 @@ where
         let mut all_deps = deps.to_vec();
         all_deps.extend(Self::symbol_deps(model.nodes(), &inputs, &outputs_nodes, deps)?);
         let mut order = if options.skip_order_opt_ram {
-            eval_order_for_nodes(model.nodes(), &inputs, &outputs_nodes, &all_deps)?
+            let mut order =
+                eval_order_for_nodes(model.nodes(), &inputs, &outputs_nodes, &all_deps)?;
+            outputs_last(model.nodes(), &mut order, &outputs_nodes, &all_deps);
+            order
         } else {
             eval_order_opt_ram_for_nodes(model.nodes(), &inputs, &outputs_nodes, &all_deps)?
         };
@@ -487,6 +497,7 @@ where
             executor: options.executor.clone(),
             turn_handler: None,
             const_values,
+            meters: Default::default(),
         })
     }
 
@@ -518,6 +529,20 @@ where
     pub op_states: Vec<Option<Box<dyn OpState>>>,
     pub turn_state: TurnState,
     session: SessionId,
+}
+
+/// Each stateful node's id with the tensors its [`OpState::save_to`] wrote.
+pub(crate) type OpStateEntries = Vec<(usize, Vec<TValue>)>;
+
+/// Snapshot of a [`SimpleState`]'s op states, taken by
+/// [`SimpleState::export_state`] and loadable by [`SimpleState::import_state`]
+/// into any session spawned from the same plan `Arc`. The blob holds a weak
+/// reference to that plan, so a plan dropped and reallocated at the same
+/// address is still told apart. Only what each op's `save_to` writes travels.
+#[derive(Clone, Debug)]
+pub struct StateBlob {
+    plan: std::sync::Weak<dyn std::any::Any + Send + Sync>,
+    entries: OpStateEntries,
 }
 
 /// A clone is a distinct session: it gets its own [`SessionId`], so whatever the
@@ -597,6 +622,9 @@ where
     /// the body resolve its symbols once and skip the per-iteration re-resolution
     /// the full `reset_turn` + `run` cycle would otherwise force.
     pub(crate) fn reset_turn_keep_symbols(&mut self) {
+        if self.turn_state.values.is_empty() {
+            return;
+        }
         for node in &self.plan.order {
             self.turn_state.values[*node] = None;
         }
@@ -635,6 +663,70 @@ where
         Ok(())
     }
 
+    pub(crate) fn save_op_states(&self) -> TractResult<OpStateEntries> {
+        let mut entries = Vec::new();
+        for (ix, state) in self.op_states.iter().enumerate() {
+            if let Some(state) = state {
+                let mut tensors = Vec::new();
+                state.save_to(&mut tensors)?;
+                if !tensors.is_empty() {
+                    entries.push((ix, tensors));
+                }
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Rebuilds every op state as a fresh spawn would, then loads `entries`
+    /// into it. The caller vouches that `entries` come from a session of this
+    /// same plan.
+    pub(crate) fn load_op_states(&mut self, entries: &OpStateEntries) -> TractResult<()> {
+        self.reset_op_states()?;
+        for (ix, tensors) in entries {
+            let state =
+                self.op_states.get_mut(*ix).and_then(|s| s.as_mut()).with_context(|| {
+                    format!("State blob refers to node {ix}, which has no state")
+                })?;
+            let mut tensors = tensors.clone().into_iter();
+            state.load_from(&mut self.turn_state, &mut tensors)?;
+            ensure!(tensors.next().is_none(), "State blob left unread tensors for node {ix}");
+        }
+        Ok(())
+    }
+
+    /// Snapshots every op state through [`OpState::save_to`]. An op whose
+    /// `save_to` writes nothing is restored as freshly spawned on import.
+    pub fn export_state(&self) -> TractResult<StateBlob>
+    where
+        SimplePlan<F, O>: Send + Sync,
+    {
+        let plan: Arc<dyn std::any::Any + Send + Sync> = self.plan.clone();
+        Ok(StateBlob { plan: Arc::downgrade(&plan), entries: self.save_op_states()? })
+    }
+
+    /// Replaces this session's op states with the ones `blob` carries, every
+    /// other op state starting afresh. Fails unless `blob` was exported from a
+    /// session of this very plan `Arc`. The turn (values, resolved symbols) is
+    /// left as is.
+    pub fn import_state(&mut self, blob: &StateBlob) -> TractResult<()>
+    where
+        SimplePlan<F, O>: Send + Sync,
+    {
+        let plan: Arc<dyn std::any::Any + Send + Sync> = self.plan.clone();
+        ensure!(
+            std::sync::Weak::ptr_eq(&blob.plan, &Arc::downgrade(&plan)),
+            "State blob was exported from a session of another plan"
+        );
+        self.load_op_states(&blob.entries)
+    }
+
+    /// Resets the turn and every op state, as if the session were freshly
+    /// spawned.
+    pub fn reset_state(&mut self) -> TractResult<()> {
+        self.reset_turn()?;
+        self.reset_op_states()
+    }
+
     pub(crate) fn resolve_symbols_with_states(&mut self) -> TractResult<()> {
         for state in self
             .op_states
@@ -649,6 +741,17 @@ where
 
     pub fn run(&mut self, inputs: TVec<TValue>) -> TractResult<TVec<TValue>> {
         self.run_plan_with_eval(inputs, self::eval)
+    }
+
+    /// Like [`run`], but drains `inputs`, leaving the caller's buffer empty with
+    /// its capacity intact. Starts a new turn as `run` does, then leaves the
+    /// outputs in place, readable through [`Self::output`] until the next turn
+    /// or [`Self::reset_turn`].
+    pub fn run_reuse(&mut self, inputs: &mut TVec<TValue>) -> TractResult<()> {
+        self.reset_turn()?;
+        self.set_inputs_drain(inputs)?;
+        self.resolve_symbols_with_states()?;
+        self.exec()
     }
 
     pub fn exec(&mut self) -> TractResult<()> {
@@ -687,13 +790,15 @@ where
         ) -> Result<TVec<TValue>, E>,
         E: Into<anyhow::Error> + Send + Sync + 'static,
     {
-        if let Some(executor) = self.plan().executor.as_ref() {
-            tract_linalg::multithread::multithread_tract_scope(executor.clone(), || {
+        tract_data::buffer_cache::scope(|| {
+            if let Some(executor) = self.plan().executor.as_ref() {
+                tract_linalg::multithread::multithread_tract_scope(executor.clone(), || {
+                    self.do_exec_plan_with_eval(eval)
+                })
+            } else {
                 self.do_exec_plan_with_eval(eval)
-            })
-        } else {
-            self.do_exec_plan_with_eval(eval)
-        }
+            }
+        })
     }
 
     fn do_exec_plan_with_eval<Eval, E>(&mut self, mut eval: Eval) -> TractResult<()>
@@ -1115,6 +1220,49 @@ mod test {
     #[test]
     fn type_state_is_send() {
         is_send::<TypedSimpleState>();
+    }
+
+    #[test]
+    fn run_reuse_drains_the_caller_buffer_turn_after_turn() -> TractResult<()> {
+        let mut model = TypedModel::default();
+        let n = model.symbols.sym("N");
+        let a = model.add_source("a", f32::fact([n.to_dim()]))?;
+        model.select_output_outlets(&[a])?;
+        let plan = model.into_runnable()?;
+        let mut state = SimpleState::new(&plan)?;
+        let mut inputs: TVec<TValue> = tvec!();
+        let cap = inputs.capacity();
+        for len in [2, 3, 2] {
+            let input: Vec<f32> = (0..len).map(|i| i as f32).collect();
+            inputs.push(tensor1(&input).into_tvalue());
+            state.run_reuse(&mut inputs)?;
+            assert!(inputs.is_empty());
+            assert_eq!(inputs.capacity(), cap);
+            assert_eq!(*state.output(0)?, tensor1(&input).into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn run_reuse_keeps_a_spilled_input_buffer() -> TractResult<()> {
+        let mut model = TypedModel::default();
+        let mut outlets = Vec::new();
+        for i in 0..5 {
+            outlets.push(model.add_source(format!("a{i}"), f32::fact([1]))?);
+        }
+        model.select_output_outlets(&outlets)?;
+        let plan = model.into_runnable()?;
+        let mut state = SimpleState::new(&plan)?;
+        let mut inputs: TVec<TValue> = (0..5).map(|i| tensor1(&[i as f32]).into_tvalue()).collect();
+        assert!(inputs.spilled(), "five inputs must leave the inline buffer");
+        let cap = inputs.capacity();
+        state.run_reuse(&mut inputs)?;
+        assert!(inputs.is_empty());
+        assert_eq!(inputs.capacity(), cap);
+        for i in 0..5 {
+            assert_eq!(*state.output(i)?, tensor1(&[i as f32]).into());
+        }
+        Ok(())
     }
 
     // A runtime symbol (here: the length of a dynamic Range) can be consumed by

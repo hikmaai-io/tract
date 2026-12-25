@@ -1,13 +1,17 @@
 const stamp = new URL(import.meta.url).searchParams.get('stamp') || Date.now();
 const stamped = file => import(`./${file}?stamp=${stamp}`);
-const {CAPTURES, model, capture, rvmNetworkSize, formatR, modelsFor, holdsUncertainMask} = await stamped('models.mjs');
+const {CAPTURES, model, capture, rvmNetworkSize, formatR, modelsFor, holdsUncertainMask, offersF16, sharesDeviceByDefault} = await stamped('models.mjs');
 const {GpuClient} = await stamped('gpu-client.js');
+const {cooperativeSupport} = await stamped('cooperative.mjs');
 const {FrameRate} = await stamped('frame-rate.mjs');
 const {emptyPump, rememberFrame, startSend, finishSend} = await stamped('frame-pump.mjs');
 const {inspectorView, textureBytes} = await stamped('inspector.mjs');
 
 const $ = id => document.getElementById(id);
 const status = text => ($('status').textContent = text);
+// Camera frames go to the worker as VideoFrames when its GPU devices can read them in place, and
+// as ImageBitmaps otherwise. ?ingest=canvas always sends ImageBitmaps.
+const allowsVideoFrames = new URLSearchParams(location.search).get('ingest') !== 'canvas';
 const bar = fraction => ($('bar').style.width = `${Math.round(fraction * 100)}%`);
 const go = $('go');
 const video = $('camera-feed');
@@ -207,11 +211,14 @@ $('hold').onchange = () => {
   state.client.request('hold', {enabled: $('hold').checked}).catch(error => status(error.message));
 };
 
-const LOAD_CONTROLS = ['model', 'camera', 'capture'];
+const LOAD_CONTROLS = ['model', 'camera', 'capture', 'f16', 'cooperative', 'shared-device'];
 
 function liveStatus(ratio, ops) {
   const scale = ratio !== undefined && ratio !== null ? ` (R=${formatR(Number(ratio))})` : '';
-  status(`Live: ${state.modelName}, ${state.modelNote}${scale}, ${ops} GPU ops.`);
+  const precision = state.f16 ? ', f16' : '';
+  const devices = state.sharedDevice ? 'one GPU device' : 'two GPU devices';
+  const matrices = state.cooperative ? ', cooperative matrices' : '';
+  status(`Live: ${state.modelName}, ${state.modelNote}${scale}${precision}${matrices}, ${ops} GPU ops, ${devices}.`);
 }
 
 // Keep the chosen model when it still matches. Otherwise use RVM, which fits every shape.
@@ -224,10 +231,32 @@ function showModels() {
   $('model').value = keep;
   showScale();
   showHold();
+  showF16();
+  showGpuOptions();
 }
 
 function showHold() {
   $('hold-label').hidden = !holdsUncertainMask(model($('model').value));
+}
+
+// f16 is offered only where it is an option, and starts off.
+function showF16() {
+  $('f16-label').hidden = !offersF16(model($('model').value));
+  $('f16').checked = false;
+}
+
+// The device default follows the model.
+function showGpuOptions() {
+  $('shared-device').checked = sharesDeviceByDefault(model($('model').value));
+}
+
+// On where the browser has the matrices, greyed out elsewhere.
+async function showCooperative() {
+  const adapter = await navigator.gpu?.requestAdapter({powerPreference: 'high-performance'}).catch(() => null);
+  state.cooperativeSupported = cooperativeSupport(adapter);
+  $('cooperative').checked = state.cooperativeSupported;
+  $('cooperative').disabled = !state.cooperativeSupported || state.running || state.starting;
+  $('cooperative-label').classList.toggle('disabled', !state.cooperativeSupported);
 }
 
 // The factor for this capture size. The long side of the inner frame stays at 512.
@@ -243,9 +272,14 @@ function showScale() {
 $('model').onchange = () => {
   showScale();
   showHold();
+  showF16();
+  showGpuOptions();
 };
+$('f16').onchange = () => state.running && (stop(), start());
+$('shared-device').onchange = () => state.running && (stop(), start());
 $('capture').onchange = showModels;
 showModels();
+await showCooperative();
 
 function applyLayout() {
   $('tiles').classList.toggle('output', $('layout').value === 'output');
@@ -283,13 +317,17 @@ setInterval(() => ((state.tick = performance.now()), watch()), 1000);
 
 function stop(message = 'Camera stopped.') {
   state.generation++;
+  const holdsFrame = state.running && state.videoFrames;
   state.running = false;
   state.inFlight = state.waiting = null;
   state.pump = emptyPump();
   if (state.callback !== null) video.cancelVideoFrameCallback(state.callback);
   state.callback = null;
-  state.client?.close();
+  const client = state.client;
   state.client = null;
+  // Let the worker close the camera frame it keeps before it is terminated.
+  if (holdsFrame) client?.request('release', {}, [], 1000).catch(() => {}).finally(() => client.close());
+  else client?.close();
   state.stream?.getTracks().forEach(track => track.stop());
   state.stream = null;
   video.pause();
@@ -313,7 +351,7 @@ function stop(message = 'Camera stopped.') {
   state.captureWidth = state.captureHeight = 0;
   state.motionAllocated = false;
   showInspector();
-  for (const id of LOAD_CONTROLS) $(id).disabled = false;
+  for (const id of LOAD_CONTROLS) $(id).disabled = id === 'cooperative' && !state.cooperativeSupported;
   status(message);
   idle();
 }
@@ -353,6 +391,34 @@ async function start() {
     const clipUrl = new URLSearchParams(location.search).has('deskmem') ? 'vcd-seated.mp4' : '';
     let capturedWidth = 0;
     let capturedHeight = 0;
+    // The worker loads the model and compiles its shaders while the camera opens. Until then the
+    // status asks for the camera, and what the worker says last shows once it is open.
+    let cameraOpen = false;
+    let workerStatus = '';
+    const showWorker = text => {
+      workerStatus = text;
+      if (!cameraOpen) return;
+      state.lastWorker = {at: performance.now(), status: text};
+      status(text);
+    };
+    bar(0);
+    state.client = new GpuClient(message => {
+      if (generation !== state.generation) return;
+      if (message.download !== undefined) bar(message.download);
+      if (message.status) showWorker(message.status);
+      if (message.fatal) stop(message.fatal);
+      if (message.compositeMs !== undefined && state.running) {
+        if (message.synced !== undefined) state.lastReply = {warped: message.warped, held: message.held, synced: message.synced, at: performance.now()};
+        noteComposite(message.compositeMs, message.advanced);
+      }
+      if (message.mask !== undefined && state.running) maskReady(message.mask);
+    });
+    const f16 = offersF16(m) && $('f16').checked;
+    const sharedDevice = $('shared-device').checked;
+    const cooperative = $('cooperative').checked;
+    const options = {model: m.id, ratio: 'auto', f16, cooperative, sharedDevice};
+    const preparing = state.client.request('prepare', {...options, size: {width: size.width, height: size.height}}, [], 180000);
+    preparing.catch(() => {});
     if (clipUrl) {
       status('Opening the recording…');
       video.srcObject = null;
@@ -399,20 +465,15 @@ async function start() {
     output.height = capturedHeight;
     previous.replaceWith(output);
     const canvas = output.transferControlToOffscreen();
-    bar(0);
-    state.client = new GpuClient(message => {
-      if (generation !== state.generation) return;
-      if (message.status) state.lastWorker = {at: performance.now(), status: message.status};
-      if (message.download !== undefined) bar(message.download);
-      if (message.status) status(message.status);
-      if (message.fatal) stop(message.fatal);
-      if (message.compositeMs !== undefined && state.running) {
-        if (message.synced !== undefined) state.lastReply = {warped: message.warped, held: message.held, synced: message.synced, at: performance.now()};
-        noteComposite(message.compositeMs, message.advanced);
-      }
-      if (message.mask !== undefined && state.running) maskReady(message.mask);
-    });
-    const prepared = await state.client.request('init', {canvas, model: m.id, ratio: 'auto'}, [canvas], 180000);
+    cameraOpen = true;
+    if (workerStatus) showWorker(workerStatus);
+    await preparing;
+    if (generation !== state.generation) return;
+    const prepared = await state.client.request('init', {...options, canvas}, [canvas], 180000);
+    state.f16 = prepared.f16;
+    state.sharedDevice = prepared.sharedDevice;
+    state.cooperative = prepared.cooperative;
+    state.videoFrames = allowsVideoFrames && prepared.videoFrames;
     if (generation !== state.generation) return;
     await applyBackground();
     bar(1);
@@ -431,24 +492,27 @@ async function start() {
     // mask onto each new camera frame, and does not invent frames the camera never sent.
     const launchSend = () => {
       state.inFlight = (async () => {
+        let image;
         try {
-          state.waiting = {stage: 'createImageBitmap', since: performance.now()};
-          const bitmap = await createImageBitmap(video);
-          if (!state.running || generation !== state.generation) return bitmap.close();
+          state.waiting = {stage: 'grab frame', since: performance.now()};
+          image = state.videoFrames ? new VideoFrame(video) : await createImageBitmap(video);
+          if (!state.running || generation !== state.generation) return image.close();
           state.waiting = {stage: 'frame request', since: performance.now()};
           const moving = $('motion').checked;
           if (moving) state.motionAllocated = true;
           const reply = await state.client.request('frame', {
-            bitmap,
+            image,
             refine: $('refine').checked,
             hold: holdsUncertainMask(model($('model').value)) && $('hold').checked,
             view: $('view').value,
             motion: moving,
-          }, [bitmap], 15000);
+          }, [image], 15000);
           state.lastReply = {...reply, at: performance.now()};
           state.sent++;
           if (reply.dropped) state.drops++;
         } catch (error) {
+          // A frame the worker never received. Closing one it did receive does nothing.
+          image?.close();
           if (generation === state.generation) stop(`Stopped: ${error.message || error}`);
         } finally {
           if (generation !== state.generation) return;

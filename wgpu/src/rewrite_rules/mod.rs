@@ -1,18 +1,28 @@
 mod decoder_gate;
+mod fold_pad_into_conv;
 mod fuse_axis_op;
 mod fuse_concat_resize;
 mod fuse_elementwise;
 mod fuse_epilogue;
 mod fuse_gemv_pair;
+mod fuse_guided_upsample;
+mod fuse_layer_norm_epilogue;
+mod fuse_window_into_gemm;
 mod lift_above_slices;
 mod winograd;
 
 pub use decoder_gate::fuse_decoder_gate;
+pub use fold_pad_into_conv::fold_zero_pad_into_stride2_conv;
 pub use fuse_axis_op::{fuse_axis_op, fuse_move_axis};
 pub use fuse_concat_resize::fuse_concat_resize;
 pub use fuse_concat_resize::fuse_resize_concat_output;
 pub use fuse_elementwise::{grow_elementwise_chain, start_binary_chain, start_elementwise_chain};
 pub use fuse_epilogue::{fuse_conv_epilogue, fuse_deconv_epilogue, fuse_gemm_epilogue};
 pub use fuse_gemv_pair::{fuse_gemv_pair, fuse_gemv_pair_tail};
+pub use fuse_guided_upsample::fuse_guided_upsample;
+pub use fuse_layer_norm_epilogue::fuse_layer_norm_epilogue;
+pub use fuse_window_into_gemm::fuse_window_into_gemm;
 pub use lift_above_slices::lift_elementwise_above_slices;
+pub use winograd::WinogradWeights;
 pub use winograd::conv_to_winograd_f43;
+pub use winograd::winograd_conv;

@@ -23,6 +23,7 @@ use tract_transformers::ops::moe_ffn::RoutedLinear;
 enum Format {
     F32,
     F16,
+    BF16,
     Q40,
     Q20T,
 }
@@ -38,8 +39,9 @@ fn weight(format: Format, shape: &[usize], salt: usize) -> TractResult<(Tensor, 
     let values = fill(shape, salt);
     let bq: &dyn BlockQuant = match format {
         Format::F32 => return Ok((values.clone(), values)),
-        Format::F16 => {
-            let half = values.cast_to::<f16>()?.into_owned();
+        Format::F16 | Format::BF16 => {
+            let dt = if matches!(format, Format::F16) { DatumType::F16 } else { DatumType::BF16 };
+            let half = values.cast_to_dt(dt)?.into_owned();
             let plain = half.cast_to::<f32>()?.into_owned();
             return Ok((half, plain));
         }
@@ -375,6 +377,8 @@ impl Test for DecompositionProblem {
             act_alpha_bits: self.clamped.then_some(1.702f32.to_bits()),
             act_limit_bits: self.clamped.then_some(1.5f32.to_bits()),
             expert_layout: self.layout,
+            compute_dt: None,
+            out_dt: None,
         };
         let output = model.wire_node("moe", op.clone(), &inputs)?;
         model.select_output_outlets(&output)?;
@@ -416,7 +420,7 @@ pub fn suite() -> TractResult<TestSuite> {
             RoutedLinearProblem { format, mode, pair, bias, activation, size },
         );
     };
-    for format in [Format::F32, Format::F16, Format::Q40, Format::Q20T] {
+    for format in [Format::F32, Format::F16, Format::BF16, Format::Q40, Format::Q20T] {
         add_sized(
             format,
             RoutedInputMode::TokenRows,
@@ -434,7 +438,7 @@ pub fn suite() -> TractResult<TestSuite> {
             Size::Large,
         );
     }
-    for format in [Format::F32, Format::F16] {
+    for format in [Format::F32, Format::F16, Format::BF16] {
         add_sized(
             format,
             RoutedInputMode::TokenRows,
@@ -452,7 +456,7 @@ pub fn suite() -> TractResult<TestSuite> {
             Size::Mid,
         );
     }
-    for format in [Format::F32, Format::F16, Format::Q40, Format::Q20T] {
+    for format in [Format::F32, Format::F16, Format::BF16, Format::Q40, Format::Q20T] {
         let single = |pair, bias, activation| (pair, bias, activation);
         let mut cases =
             vec![single(true, true, RoutedActivation::Silu), single(true, false, clamped)];
@@ -480,7 +484,7 @@ pub fn suite() -> TractResult<TestSuite> {
             }
         }
     }
-    for format in [Format::F16, Format::Q40, Format::Q20T] {
+    for format in [Format::F16, Format::BF16, Format::Q40, Format::Q20T] {
         add(format, RoutedInputMode::TokenRows, true, true, RoutedActivation::Silu);
         add(format, RoutedInputMode::TokenRows, true, false, clamped);
         add(format, RoutedInputMode::RouteRows, false, false, RoutedActivation::None);
@@ -526,7 +530,7 @@ pub fn suite() -> TractResult<TestSuite> {
     ];
     let mut moes = vec![(Format::F32, ExpertLayout::Linear, &shapes[..])];
     moes.push((Format::F32, ExpertLayout::Canonical, &shapes[1..3]));
-    for format in [Format::F16, Format::Q40, Format::Q20T] {
+    for format in [Format::F16, Format::BF16, Format::Q40, Format::Q20T] {
         moes.push((format, ExpertLayout::Linear, &shapes[2..]));
     }
     for (format, layout, shapes) in moes {

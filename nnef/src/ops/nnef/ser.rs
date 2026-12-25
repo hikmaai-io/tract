@@ -263,9 +263,14 @@ pub fn conv(
     node: &TypedNode,
     op: &ops::cnn::conv::Conv,
 ) -> TractResult<Option<Arc<RValue>>> {
-    if op.q_params.is_some() && !node.outputs[0].fact.datum_type.is_quantized() {
+    if op.quantized && !node.outputs[0].fact.datum_type.is_quantized() {
         return Ok(None);
     }
+    ensure!(
+        op.quantized || op.compute_dt.is_none(),
+        "NNEF conv has no compute type: cannot write compute_dt {:?}",
+        op.compute_dt
+    );
     conv_like(ast, node, &op.pool_spec, op.group, false, None)
 }
 
@@ -274,6 +279,11 @@ pub fn deconv(
     node: &TypedNode,
     op: &ops::cnn::deconv::Deconv,
 ) -> TractResult<Option<Arc<RValue>>> {
+    ensure!(
+        op.compute_dt.is_none(),
+        "NNEF deconv has no compute type: cannot write compute_dt {:?}",
+        op.compute_dt
+    );
     conv_like(ast, node, &op.pool_spec, op.group, true, Some(&op.adjustments))
 }
 
@@ -322,12 +332,12 @@ fn cnn_pool_fragment(
     fragment_name
 }
 
-fn cnn_pool(
+pub fn cnn_pool(
     ast: &mut IntoAst,
     node: &TypedNode,
     op_name: &str,
     pool_spec: &tract_core::ops::cnn::PoolSpec,
-    normalize_arg: Option<(&'static str, RValue)>,
+    extra_args: Vec<(&'static str, RValue)>,
     border: &str,
 ) -> TractResult<Option<Arc<RValue>>> {
     use tract_core::ops::cnn::PaddingSpec;
@@ -368,9 +378,7 @@ fn cnn_pool(
         ("border", string(border)),
         ("padding", padding),
     );
-    if let Some(normalize_arg) = normalize_arg {
-        params.push(normalize_arg);
-    };
+    params.extend(extra_args);
     wire = invocation(conv_fragment, &[wire], &params);
     wire = ast.force_variable(&node.name, &wire);
     Ok(Some(wire))
@@ -381,7 +389,10 @@ pub fn max_pool(
     node: &TypedNode,
     op: &ops::cnn::MaxPool,
 ) -> TractResult<Option<Arc<RValue>>> {
-    cnn_pool(ast, node, "max_pool", &op.pool_spec, None, "ignore")
+    if matches!(op.pool_spec.padding, ops::cnn::PaddingSpec::ExplicitOnnxPool(_, _, true)) {
+        return Ok(None);
+    }
+    cnn_pool(ast, node, "max_pool", &op.pool_spec, vec![], "ignore")
 }
 
 pub fn sum_pool(
@@ -389,10 +400,13 @@ pub fn sum_pool(
     node: &TypedNode,
     op: &ops::cnn::SumPool,
 ) -> TractResult<Option<Arc<RValue>>> {
+    if matches!(op.pool_spec.padding, ops::cnn::PaddingSpec::ExplicitOnnxPool(_, _, true)) {
+        return Ok(None);
+    }
     // NNEF spells count_include_pad as the border: 'constant' pads with zeros that count
     // towards the average, 'ignore' leaves them out of both sum and divisor.
     let border = if op.count_include_pad { "constant" } else { "ignore" };
-    cnn_pool(ast, node, "box", &op.pool_spec, Some(("normalize", logical(op.normalize))), border)
+    cnn_pool(ast, node, "box", &op.pool_spec, vec![("normalize", logical(op.normalize))], border)
 }
 
 pub fn ser_axis_op(op: &ops::change_axes::AxisOp, wire: Arc<RValue>, rank: usize) -> Arc<RValue> {

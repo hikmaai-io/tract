@@ -17,7 +17,7 @@ use tract_core::internal::*;
 use cudarc::driver::{CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream};
 
 use crate::kernels::{COMMON_H, LibraryName, cubin_dir};
-use crate::tensor::CudaTensor;
+use crate::tensor::{CudaTensor, UploadStaging};
 
 use cudarc::nvrtc::result::{compile_program, destroy_program, get_program_log};
 use cudarc::nvrtc::sys::{
@@ -250,6 +250,9 @@ impl TractCudaContext {
         for ew_func in crate::kernels::element_wise::all_functions() {
             let _ = self.load_pipeline(LibraryName::ElementWise, ew_func);
         }
+        for func in crate::kernels::silu_mul::SiluMul::all_functions() {
+            let _ = self.load_pipeline(LibraryName::ElementWise, func);
+        }
 
         for bin_func in crate::kernels::binary::all_functions() {
             let _ = self.load_pipeline(LibraryName::Binary, bin_func);
@@ -338,8 +341,8 @@ impl DeviceContext for TractCudaContext {
     }
 
     fn tensor_to_device(&self, tensor: TValue) -> TractResult<Box<dyn OwnedDeviceTensor>> {
-        ensure!(DeviceTensor::is_supported_dt(tensor.datum_type()));
-        Ok(Box::new(CudaTensor::from_tensor(tensor.view().tensor)?))
+        ensure!(crate::kernels::is_cuda_dt(tensor.datum_type()));
+        Ok(Box::new(CudaTensor::from_tensor(&tensor)?))
     }
 
     fn uninitialized_device_tensor(
@@ -396,6 +399,7 @@ pub struct TractCudaStream {
     /// The node_id currently being evaluated (set by the profiling harness).
     current_node_id: Cell<usize>,
     cudnn_workspace: RefCell<Option<CudaSlice<u8>>>,
+    upload_staging: RefCell<Option<UploadStaging>>,
 }
 
 impl TractCudaStream {
@@ -422,7 +426,23 @@ impl TractCudaStream {
             profile_log: RefCell::new(None),
             current_node_id: Cell::new(0),
             cudnn_workspace: RefCell::new(None),
+            upload_staging: RefCell::new(None),
         })
+    }
+
+    /// The pinned buffers weights are uploaded through, allocated on first use and kept until
+    /// [`release_upload_staging`](Self::release_upload_staging).
+    pub fn upload_staging(&self) -> TractResult<RefMut<'_, UploadStaging>> {
+        let mut staging = self.upload_staging.borrow_mut();
+        if staging.is_none() {
+            *staging = Some(UploadStaging::new(self.inner.context())?);
+        }
+        Ok(RefMut::map(staging, |s| s.as_mut().unwrap()))
+    }
+
+    /// Frees the upload staging once its copies have completed.
+    pub fn release_upload_staging(&self) {
+        self.upload_staging.borrow_mut().take();
     }
 
     pub fn cublas(&self) -> &CudaBlas {

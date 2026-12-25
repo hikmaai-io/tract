@@ -35,10 +35,23 @@ where
     T: LADatum,
 {
     fn bin() -> Box<BinFn> {
-        Box::new(|a: &mut TensorView, b: &TensorView| {
-            let a_slice = a.as_slice_mut()?;
-            let b = b.as_slice()?[0];
-            (Self::ew()).run_with_params(a_slice, b)
+        Box::new(|a: &mut TensorViewMut, b: &TensorView| {
+            let a = a.as_slice_mut::<T>()?;
+            let b = b.as_slice::<T>()?;
+            if a.is_empty() {
+                return Ok(());
+            }
+            ensure!(
+                !b.is_empty() && a.len().is_multiple_of(b.len()),
+                "by-scalar: {} scalars do not split {} items into blocks",
+                b.len(),
+                a.len()
+            );
+            let ew = Self::ew();
+            for (block, &scalar) in a.chunks_mut(a.len() / b.len()).zip(b) {
+                ew.run_with_params(block, scalar)?;
+            }
+            Ok(())
         })
     }
 }

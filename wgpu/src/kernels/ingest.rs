@@ -1,9 +1,11 @@
 //! RGBA8 texture → NCHW f32 ingest.
 //!
-//! Native: [`Queue::write_texture`] (bytes_per_row 256-aligned).
+//! Native: [`Queue::write_texture`] straight from the caller's packed rows.
 //! Wasm: same CPU-bytes path, plus [`Queue::copy_external_image_to_texture`]
-//! for `VideoFrame` / `ImageBitmap` (wgpu 30 web `create_external_texture`
-//! is unimplemented). One GPU copy; the frame never lands as an f32 CPU tensor.
+//! for canvases and bitmaps (one GPU copy), and
+//! `tensor_from_video_frame_region`, which samples a `VideoFrame` imported
+//! with `importExternalTexture` (no copy). The frame never lands as an f32 CPU
+//! tensor.
 
 use tract_core::internal::*;
 use tract_gpu::tensor::DeviceTensor;
@@ -38,20 +40,6 @@ impl Normalization {
         }
         Ok(out)
     }
-}
-
-pub fn all_pipeline_keys(_shader_f16: bool) -> Vec<PipelineKey> {
-    let mut keys = vec![PipelineKey {
-        module: ModuleKey { kind: ModuleKind::Ingest, dtype: ShaderDtype::F32 },
-        entry: EntryPoint::plain("rgba_to_nchw_f32"),
-    }];
-    for entry in ["rgb565_to_nchw_f32", "nv12_to_nchw_f32"] {
-        keys.push(PipelineKey {
-            module: ModuleKey { kind: ModuleKind::IngestBuffer, dtype: ShaderDtype::F32 },
-            entry: EntryPoint::plain(entry),
-        });
-    }
-    keys
 }
 
 fn packed_image_pixels(width: u32, height: u32) -> TractResult<u32> {
@@ -130,27 +118,8 @@ fn create_rgba8_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu:
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: ingest_usages(),
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
-}
-
-fn pad_rgba_rows(width: u32, height: u32, rgba: &[u8]) -> TractResult<(Vec<u8>, u32)> {
-    let row = width.checked_mul(4).context("width overflow")?;
-    ensure!(
-        rgba.len() == row as usize * height as usize,
-        "RGBA8 length {} != {width}x{height}x4",
-        rgba.len()
-    );
-    let padded_row = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-    if padded_row == row {
-        return Ok((rgba.to_vec(), row));
-    }
-    let mut out = vec![0u8; padded_row as usize * height as usize];
-    for y in 0..height as usize {
-        let src = y * row as usize;
-        let dst = y * padded_row as usize;
-        out[dst..dst + row as usize].copy_from_slice(&rgba[src..src + row as usize]);
-    }
-    Ok((out, padded_row))
 }
 
 /// One RGBA texture and one bind group for this size and output buffer.
@@ -267,11 +236,16 @@ pub(crate) fn tensor_from_rgba8_normalized(
     normalization: Normalization,
 ) -> TractResult<DeviceTensor> {
     ensure!(width > 0 && height > 0, "ingest size must be > 0");
+    let row = width.checked_mul(4).context("width overflow")?;
+    ensure!(
+        (row as usize).checked_mul(height as usize) == Some(rgba.len()),
+        "RGBA8 length {} != {width}x{height}x4",
+        rgba.len()
+    );
     wgpu_context();
     with_wgpu_queue(|q| {
         let output = output_tensor(width, height)?;
         let (texture, group) = prepare_ingest(q, width, height, &output)?;
-        let (padded, bpr) = pad_rgba_rows(width, height, rgba)?;
         q.context().queue().write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &texture,
@@ -279,10 +253,10 @@ pub(crate) fn tensor_from_rgba8_normalized(
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            &padded,
+            rgba,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(bpr),
+                bytes_per_row: Some(row),
                 rows_per_image: Some(height),
             },
             wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
@@ -342,6 +316,58 @@ pub fn tensor_from_video_frame(frame: web_sys::VideoFrame) -> TractResult<Device
     let width = frame.display_width();
     let height = frame.display_height();
     tensor_from_external_image(wgpu::ExternalImageSource::VideoFrame(frame), width, height)
+}
+
+/// Samples `crop` (`[x, y, width, height]` in the frame's display pixels) of a
+/// WebCodecs `VideoFrame` into NCHW f32 `[1, 3, height, width]`, bilinearly
+/// resized and with each channel mapped by `normalization`. The frame is read
+/// in place through `importExternalTexture`, without a copy. Samples outside
+/// the frame clamp to its edge. The work is submitted before this returns, so
+/// the caller may close the frame right after.
+#[cfg(target_arch = "wasm32")]
+pub fn tensor_from_video_frame_region(
+    frame: &web_sys::VideoFrame,
+    crop: [f32; 4],
+    width: u32,
+    height: u32,
+    normalization: Normalization,
+) -> TractResult<DeviceTensor> {
+    ensure!(width > 0 && height > 0, "ingest size must be > 0");
+    ensure!(
+        frame.display_width() > 0 && frame.display_height() > 0,
+        "the VideoFrame is closed or empty"
+    );
+    ensure!(
+        crop.iter().all(|v| v.is_finite()) && crop[2] > 0.0 && crop[3] > 0.0,
+        "crop needs a finite origin and a positive size"
+    );
+    let scale_offset = normalization.scale_offset()?;
+    wgpu_context();
+    with_wgpu_queue(|q| {
+        let source = wgpu::webgpu::ExternalTextureSource::VideoFrame(Clone::clone(frame));
+        let external = q
+            .context()
+            .device()
+            .import_external_texture(&source)
+            .map_err(|_| anyhow!("importExternalTexture needs the WebGPU backend"))?;
+        let output = output_tensor(width, height)?;
+        q.retain_tensor(&output);
+        let pipeline = q.context().pipeline(PipelineKey {
+            module: ModuleKey { kind: ModuleKind::IngestExternal, dtype: ShaderDtype::F32 },
+            entry: EntryPoint::plain("external_to_nchw_f32"),
+        })?;
+        let group = q.context().bind_group_ingest_external(
+            &external,
+            &get_wgpu_buffer(&output).inner,
+            q.uniform(),
+        )?;
+        let mut words = vec![element_offset(&output, 0) as u32, width, height, 0];
+        words.extend(scale_offset.iter().chain(crop.iter()).map(|v| v.to_bits()));
+        let dyn_off = q.alloc_uniform(&pack_u32s(&words))?;
+        q.dispatch("ingest_external", &pipeline, &group, dyn_off, width as u64 * height as u64)?;
+        q.flush()?;
+        Ok(output)
+    })
 }
 
 /// Writes a single-channel tensor into a texture the caller owns, so a mask can
@@ -439,6 +465,52 @@ fn rgba_to_nchw_f32(@builtin(global_invocation_id) gid: vec3<u32>) {{
     )
 }
 
+pub(crate) fn ingest_external_wgsl() -> String {
+    format!(
+        r#"
+struct Params {{
+    off_out: u32,
+    width: u32,
+    height: u32,
+    _p: u32,
+    scale: vec4<f32>,
+    offset: vec4<f32>,
+    crop: vec4<f32>,
+}}
+
+@group(0) @binding(0) var src: texture_external;
+@group(0) @binding(1) var<storage, read_write> outp: array<f32>;
+@group(0) @binding(2) var<uniform> params: Params;
+
+fn texel(p: vec2<i32>, last: vec2<i32>) -> vec3<f32> {{
+    return textureLoad(src, clamp(p, vec2<i32>(0), last)).rgb;
+}}
+
+@compute @workgroup_size({WORKGROUP})
+fn external_to_nchw_f32(@builtin(global_invocation_id) gid: vec3<u32>) {{
+    let i = gid.y * {GRID_LIMIT}u * {WORKGROUP}u + gid.x;
+    let hw = params.width * params.height;
+    if (i >= hw) {{ return; }}
+    let x = i % params.width;
+    let y = i / params.width;
+    let last = vec2<i32>(textureDimensions(src)) - vec2<i32>(1);
+    let step = params.crop.zw / vec2<f32>(f32(params.width), f32(params.height));
+    let pos = params.crop.xy + (vec2<f32>(f32(x), f32(y)) + 0.5) * step - 0.5;
+    let base = floor(pos);
+    let t = pos - base;
+    let p = vec2<i32>(base);
+    let top = mix(texel(p, last), texel(p + vec2<i32>(1, 0), last), t.x);
+    let bottom = mix(texel(p + vec2<i32>(0, 1), last), texel(p + vec2<i32>(1, 1), last), t.x);
+    let rgb = mix(top, bottom, t.y) * params.scale.rgb + params.offset.rgb;
+    let o = params.off_out + i;
+    outp[o] = rgb.r;
+    outp[o + hw] = rgb.g;
+    outp[o + 2u * hw] = rgb.b;
+}}
+"#
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use tract_core::internal::*;
@@ -468,6 +540,26 @@ mod tests {
                 ],
             )?;
             close(&host, &expected)
+        })
+    }
+
+    #[test]
+    fn rgba8_ingest_odd_width() -> TractResult<()> {
+        with_wgpu_queue(|q| {
+            let (width, height) = (3u32, 2u32);
+            let rgba: Vec<u8> = (0..width * height)
+                .flat_map(|i| [i as u8 * 40, 255 - i as u8 * 40, 7, 0])
+                .collect();
+            let gpu = crate::tensor_from_rgba8(width, height, &rgba)?;
+            q.flush()?;
+            let host = gpu.to_host()?.into_tensor();
+            let planes: Vec<f32> = (0..3)
+                .flat_map(|c| rgba.chunks(4).map(move |px| f32::from(px[c]) / 255.))
+                .collect();
+            let expected = Tensor::from_shape(&[1, 3, height as usize, width as usize], &planes)?;
+            close(&host, &expected)?;
+            ensure!(crate::tensor_from_rgba8(width, height, &rgba[1..]).is_err());
+            Ok(())
         })
     }
 

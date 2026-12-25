@@ -1,5 +1,6 @@
 #include <cuda/std/cstdint>
 #include <cuda_fp16.h>
+#include <cuda_bf16.h>
 #include <cuda/std/type_traits>
 
 #define CAT2(a,b) a##b
@@ -33,6 +34,13 @@ typedef struct {
   uint8_t qs[QK4_0 / 2]; // nibbles / quants
 } block_q4_0;
 
+typedef struct {
+  half d;
+  int8_t qs[QK8_0];
+} block_q8_0;
+static_assert(sizeof(block_q8_0) == sizeof(half) + QK8_0,
+              "wrong q8_0 block size/padding");
+
 #define QK2_0_T 32
 
 // Ternary weights: code c in bits 2*(i%4) of qs[i/4] is weight i, worth (c - 1) * d.
@@ -42,6 +50,49 @@ typedef struct {
 } block_q2_0_t;
 static_assert(sizeof(block_q2_0_t) == sizeof(half) + QK2_0_T / 4,
               "wrong q2_0_t block size/padding");
+
+#define QK_K 256
+#define K_SCALE_SIZE 12
+#define QR4_K 2
+#define QI4_K (QK_K / (4 * QR4_K))
+
+// Weight i of sub-block j (32 weights) is d * sc[j] * q[i] - dmin * m[j], with
+// the 6-bit sc and m packed in scales.
+typedef struct {
+  half2 dm;
+  uint8_t scales[K_SCALE_SIZE];
+  uint8_t qs[QK_K / 2];
+} block_q4_k;
+static_assert(sizeof(block_q4_k) == 2 * sizeof(half) + K_SCALE_SIZE + QK_K / 2,
+              "wrong q4_k block size/padding");
+
+#define QR6_K 2
+#define QI6_K (QK_K / (4 * QR6_K))
+
+// Weight i of sub-block j (16 weights) is d * scales[j] * (q[i] - 32), the
+// 6-bit q split in a low nibble in ql and two high bits in qh.
+typedef struct {
+  uint8_t ql[QK_K / 2];
+  uint8_t qh[QK_K / 4];
+  int8_t scales[QK_K / 16];
+  half d;
+} block_q6_k;
+static_assert(sizeof(block_q6_k) == sizeof(half) + QK_K / 16 + 3 * QK_K / 4,
+              "wrong q6_k block size/padding");
+
+#define QR5_K 2
+#define QI5_K (QK_K / (4 * QR5_K))
+
+// As block_q4_k, with the fifth bit of weight 32 * j + l in bit j of qh[l].
+typedef struct {
+  half2 dm;
+  uint8_t scales[K_SCALE_SIZE];
+  uint8_t qh[QK_K / 8];
+  uint8_t qs[QK_K / 2];
+} block_q5_k;
+static_assert(sizeof(block_q5_k) ==
+                  2 * sizeof(half) + K_SCALE_SIZE + QK_K / 8 + QK_K / 2,
+              "wrong q5_k block size/padding");
 
 typedef struct {
   half2 ds;

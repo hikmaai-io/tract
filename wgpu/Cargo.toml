@@ -1,6 +1,6 @@
 [package]
 name = "tract-wgpu"
-version = "0.23.11-pre"
+version = "0.23.13-pre"
 license = "MIT OR Apache-2.0"
 authors = [
 	"Ckristian Zoli <czoli1976@users.noreply.github.com>",
@@ -50,5 +50,7 @@ wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3", features = ["VideoFrame"] }
 
 [dev-dependencies]
+metrics.workspace = true
+metrics-util.workspace = true
 proptest.workspace = true
 rand.workspace = true

@@ -221,6 +221,15 @@ pub struct RunOptions {
     /// run. Each name must be a symbol of the prepared model and each value
     /// nonnegative.
     pub memory_sizing_hints: BTreeMap<String, i64>,
+
+    /// Knob values for this model, by knob name, in force while it is
+    /// prepared. Only knobs read at that time are accepted: a name no knob
+    /// carries, a knob that only takes a process-wide value, one read when the
+    /// model is loaded, or a value that does not parse as the knob's type is an
+    /// error. A knob read at load is set for the process with
+    /// `set_global_knob`. Knobs are tuning and
+    /// debugging switches; their names are not part of the stable API.
+    pub knobs: BTreeMap<String, String>,
 }
 
 impl RunOptions {
@@ -231,6 +240,12 @@ impl RunOptions {
     /// Size memory for symbol `name` taking `value`.
     pub fn memory_sizing_hint(mut self, name: impl Into<String>, value: i64) -> Self {
         self.memory_sizing_hints.insert(name.into(), value);
+        self
+    }
+
+    /// Set knob `name` to `value` while the model is prepared.
+    pub fn knob(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.knobs.insert(name.into(), value.into());
         self
     }
 
@@ -524,6 +539,7 @@ pub enum DatumType {
     F16 = 0x32,
     F32 = 0x34,
     F64 = 0x38,
+    BF16 = 0x62,
     #[cfg(feature = "complex")]
     ComplexI16 = 0x42,
     #[cfg(feature = "complex")]
@@ -543,7 +559,7 @@ impl DatumType {
         use DatumType::*;
         match &self {
             Bool | U8 | I8 => 1,
-            U16 | I16 | F16 => 2,
+            U16 | I16 | F16 | BF16 => 2,
             U32 | I32 | F32 => 4,
             U64 | I64 | F64 => 8,
             #[cfg(feature = "complex")]
@@ -575,7 +591,7 @@ impl DatumType {
 
     pub fn is_float(&self) -> bool {
         use DatumType::*;
-        *self == F16 || *self == F32 || *self == F64
+        *self == F16 || *self == BF16 || *self == F32 || *self == F64
     }
 }
 
@@ -662,5 +678,6 @@ impl_datum_type!(i16, DatumType::I16);
 impl_datum_type!(i32, DatumType::I32);
 impl_datum_type!(i64, DatumType::I64);
 impl_datum_type!(half::f16, DatumType::F16);
+impl_datum_type!(half::bf16, DatumType::BF16);
 impl_datum_type!(f32, DatumType::F32);
 impl_datum_type!(f64, DatumType::F64);

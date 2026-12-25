@@ -60,9 +60,10 @@ pub mod generic;
 pub mod knobs;
 pub mod multithread;
 pub mod topology;
+pub mod winograd_f16;
 pub use frame::weights::WeightType;
 pub use generic::{ScaleShiftAndRound, Scaler};
-use tract_data::internal::TensorView;
+use tract_data::internal::{TensorView, TensorViewMut};
 // An arch tree compiles when this build can run its kernels, and — for enumeration only —
 // when `foreign-inventory` asks for the others as well.
 #[cfg(any(target_arch = "x86_64", feature = "foreign-inventory"))]
@@ -134,10 +135,13 @@ impl BinOp {
 }
 
 /// A binary operation over two tensor views, writing its result over the left one. What the two
-/// binary layouts erase to -- [`by_scalar::ByScalarKer::bin`] broadcasts a one-element right
-/// operand, [`unicast::UnicastKer::bin`] walks a right operand of the same length -- so a caller
-/// holding one needs to know neither which layout nor which kernel answered.
-pub type BinFn = dyn Fn(&mut TensorView, &TensorView) -> TractResult<()> + Send + Sync;
+/// binary layouts erase to -- [`by_scalar::ByScalarKer::bin`] splits the left operand into as many
+/// equal blocks as the right one has items and broadcasts item `i` over block `i`,
+/// [`unicast::UnicastKer::bin`] walks the right operand in lockstep over each of the left one's
+/// consecutive right-operand-sized rows -- so a caller holding one needs to know neither which
+/// layout nor which kernel answered. Both views are read as contiguous slices: one call over many
+/// blocks or rows checks them once, rather than once per row.
+pub type BinFn = dyn Fn(&mut TensorViewMut, &TensorView) -> TractResult<()> + Send + Sync;
 use num_traits::*;
 use std::fmt::Debug;
 use std::ops::*;
@@ -170,6 +174,13 @@ impl LADatum for f16 {
     #[cfg(test)]
     fn strat() -> BoxedStrategy<Self> {
         f32::strat().prop_map(|f| f.as_()).boxed()
+    }
+}
+
+impl LADatum for bf16 {
+    #[cfg(test)]
+    fn strat() -> BoxedStrategy<Self> {
+        f32::strat().prop_map(bf16::from_f32).boxed()
     }
 }
 

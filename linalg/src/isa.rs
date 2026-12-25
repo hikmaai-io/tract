@@ -73,9 +73,13 @@ pub enum Isa {
     ArmNeon,
     Aarch64Fp16,
     Aarch64DotProd,
+    /// FEAT_BF16: BFDOT, a bf16 pair dot product into f32 lanes, and the bf16 conversions.
+    Aarch64Bf16,
     Aarch64Sve2,
     Aarch64Sme,
     Aarch64Sme2,
+    /// FEAT_SME_F16F16: the non-widening f16 outer product and multi-vector FMLA into ZA.H.
+    Aarch64SmeF16F16,
     Aarch64AppleAmx,
     X86_64Avx,
     X86_64Avx2,
@@ -84,6 +88,8 @@ pub enum Isa {
     X86_64Avx512f,
     X86_64Avx512Vnni,
     X86_64Avx512Fp16,
+    /// AVX512_BF16: VDPBF16PS, a bf16 pair dot product into f32 lanes, and the bf16 conversions.
+    X86_64Avx512Bf16,
     X86_64AvxVnni,
     X86_64AmxInt8,
     X86_64AmxBf16,
@@ -100,7 +106,7 @@ pub enum Isa {
 }
 
 impl Isa {
-    pub const ALL: [Isa; 27] = [
+    pub const ALL: [Isa; 30] = [
         Isa::Arm,
         Isa::Aarch64,
         Isa::X86_64,
@@ -109,9 +115,11 @@ impl Isa {
         Isa::ArmNeon,
         Isa::Aarch64Fp16,
         Isa::Aarch64DotProd,
+        Isa::Aarch64Bf16,
         Isa::Aarch64Sve2,
         Isa::Aarch64Sme,
         Isa::Aarch64Sme2,
+        Isa::Aarch64SmeF16F16,
         Isa::Aarch64AppleAmx,
         Isa::X86_64Avx,
         Isa::X86_64Avx2,
@@ -120,6 +128,7 @@ impl Isa {
         Isa::X86_64Avx512f,
         Isa::X86_64Avx512Vnni,
         Isa::X86_64Avx512Fp16,
+        Isa::X86_64Avx512Bf16,
         Isa::X86_64AvxVnni,
         Isa::X86_64AmxInt8,
         Isa::X86_64AmxBf16,
@@ -141,9 +150,11 @@ impl Isa {
             Isa::ArmNeon => "neon",
             Isa::Aarch64Fp16 => "fp16",
             Isa::Aarch64DotProd => "dotprod",
+            Isa::Aarch64Bf16 => "bf16",
             Isa::Aarch64Sve2 => "sve2",
             Isa::Aarch64Sme => "sme",
             Isa::Aarch64Sme2 => "sme2",
+            Isa::Aarch64SmeF16F16 => "sme-f16f16",
             Isa::Aarch64AppleAmx => "apple-amx",
             Isa::X86_64Avx => "avx",
             Isa::X86_64Avx2 => "avx2",
@@ -152,6 +163,7 @@ impl Isa {
             Isa::X86_64Avx512f => "avx512f",
             Isa::X86_64Avx512Vnni => "avx512vnni",
             Isa::X86_64Avx512Fp16 => "avx512fp16",
+            Isa::X86_64Avx512Bf16 => "avx512bf16",
             Isa::X86_64AvxVnni => "avxvnni",
             Isa::X86_64AmxInt8 => "amx-int8",
             Isa::X86_64AmxBf16 => "amx-bf16",
@@ -192,6 +204,8 @@ impl Isa {
             // A native-f16 kernel beats the f32 round-trip a plain AVX-512 core is left with,
             // so this sits a step above the set it extends.
             Isa::X86_64Avx512Fp16 => 4,
+            // Same for a native-bf16 kernel against the bf16 panel widening to f32.
+            Isa::X86_64Avx512Bf16 => 4,
             Isa::X86_64AmxInt8 | Isa::X86_64AmxBf16 => 5,
             // riscv: the vector unit, then the width the wide tiles need on top of it, then
             // native f16, which the parts wide enough to want it are the ones that ship.
@@ -201,9 +215,9 @@ impl Isa {
             // arm: NEON is the armv7 step above bare VFP, and baseline on aarch64 where the
             // ladder continues through the matrix extensions.
             Isa::ArmNeon => 1,
-            Isa::Aarch64Fp16 | Isa::Aarch64DotProd => 2,
+            Isa::Aarch64Fp16 | Isa::Aarch64DotProd | Isa::Aarch64Bf16 => 2,
             Isa::Aarch64Sve2 => 3,
-            Isa::Aarch64Sme | Isa::Aarch64Sme2 => 4,
+            Isa::Aarch64Sme | Isa::Aarch64Sme2 | Isa::Aarch64SmeF16F16 => 4,
             Isa::Aarch64AppleAmx => 5,
             // relaxed-simd brings the fused multiply-add the baseline proposal lacks.
             Isa::Wasm32Simd128 => 0,
@@ -226,9 +240,11 @@ impl Isa {
             Isa::Aarch64
             | Isa::Aarch64Fp16
             | Isa::Aarch64DotProd
+            | Isa::Aarch64Bf16
             | Isa::Aarch64Sve2
             | Isa::Aarch64Sme
             | Isa::Aarch64Sme2
+            | Isa::Aarch64SmeF16F16
             | Isa::Aarch64AppleAmx => Arch::Aarch64,
             Isa::X86_64
             | Isa::X86_64Avx
@@ -238,6 +254,7 @@ impl Isa {
             | Isa::X86_64Avx512f
             | Isa::X86_64Avx512Vnni
             | Isa::X86_64Avx512Fp16
+            | Isa::X86_64Avx512Bf16
             | Isa::X86_64AvxVnni
             | Isa::X86_64AmxInt8
             | Isa::X86_64AmxBf16 => Arch::X86_64,

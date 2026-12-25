@@ -13,11 +13,17 @@ Sonos' neural-network inference engine.
 
 tract loads ONNX and NNEF models, optimises them, and runs them anywhere —
 from embedded ARM CPUs to NVIDIA / Apple GPUs, in the browser via
-WebAssembly, or on a Linux / macOS / Windows workstation. It is used in
+WebAssembly, on a Linux / macOS / Windows workstation, or on QNX 8.0. It is used in
 production at Sonos for wake-word and streaming speech-recognition
 workloads, and also runs LLM, text-to-image, and classical CV models with
 a particular focus on the *translate-once / ship-tiny-runtime* story
 enabled by its NNEF-based intermediate format (tract-OPL).
+
+To see it run without installing anything, [demo.tract.rs](https://demo.tract.rs) has live
+demos in the browser: text-to-image, streaming speech recognition, wake-word detection,
+text-to-speech, OCR and camera models, on the GPU through WebGPU or on the CPU, with tract
+compiled to WebAssembly. Inputs and prompts stay on the visitor's machine. Their source is in
+[`examples/`](examples/).
 
 ## Quick start
 
@@ -43,6 +49,7 @@ internal crates (`tract-core`, `tract-nnef`, `tract-onnx`, ...) are not
 stable surface and shouldn't be depended on directly.
 
 For Python, see the [`tract`](https://pypi.org/project/tract/) package on PyPI.
+For Go, see [`go.riptides.io/tract`](https://pkg.go.dev/go.riptides.io/tract), maintained outside this repository.
 
 ## Examples
 
@@ -77,6 +84,20 @@ pip install tract
 
 The API mirrors the Rust pipeline: load a model, set input facts, optimise, then run.
 Documentation: [sonos.github.io/tract](https://sonos.github.io/tract). Source lives in [`api/py/`](api/py/).
+
+## Go
+
+[`go.riptides.io/tract`](https://pkg.go.dev/go.riptides.io/tract) is a Go binding of tract's C API
+(`api/ffi`), with prebuilt static libraries for linux/amd64, linux/arm64,
+darwin/arm64 and windows/amd64, so a Go program links tract in without a Rust
+toolchain:
+
+```sh
+go get go.riptides.io/tract
+```
+
+It is maintained by Riptides outside this repository, at
+[riptideslabs/tract-go](https://github.com/riptideslabs/tract-go).
 
 ## Runtimes
 
@@ -172,6 +193,14 @@ tract still loads TF1 frozen graphs and supports the operator set needed
 for the classical CV and wake-word models that originally drove its design
 (Inception v3, Snips wake words, ...). TensorFlow 2 is not directly
 supported — convert to ONNX first.
+
+## Supported versions
+
+0.23.x is the current release line. 0.22.x and 0.21.x get security fixes only,
+and **0.21.x reaches its end of life on 2027-03-31**: users of 0.21 should move
+to 0.23 before then (see the migration notes in [CHANGELOG.md](CHANGELOG.md)).
+[SECURITY.md](SECURITY.md) lists the supported lines and how to report a
+vulnerability.
 
 ## License
 

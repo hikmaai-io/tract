@@ -201,7 +201,7 @@ template [[host_name("bin_ops::add_1row_f16")]] [[kernel]]     \
 bin_op_1row_t bin_op_1row<half4, Add>;                         \
 template [[host_name("bin_ops::sub_1row_f16")]] [[kernel]]     \
 bin_op_1row_t bin_op_1row<half4, Sub>;                         \
-template [[host_name("bin_ops::dib_1row_f16")]] [[kernel]]     \
+template [[host_name("bin_ops::div_1row_f16")]] [[kernel]]     \
 bin_op_1row_t bin_op_1row<half4, Div>;                         \
 template [[host_name("bin_ops::mul_1row_f16")]] [[kernel]]     \
 bin_op_1row_t bin_op_1row<half4, Mul>;                         \
@@ -210,13 +210,41 @@ bin_op_1row_t bin_op_1row<half4, Mul>;                         \
 template [[host_name("bin_ops::" #name "_" #itname)]] [[kernel]]      \
 bin_op_t bin_op<itype, otype, op>;                            \
 
+// bf16 evaluates in f32 and rounds once. `bfloat` needs MSL 3.1; below it, no bf16 kernel exists
+// and the Rust side keeps bf16 nodes off the device.
+template <typename Op>
+struct ViaF32 {
+    template <typename T>
+    T operator()(T x, T y) {
+        return T(Op()(float(x), float(y)));
+    }
+};
+
+template <typename Op>
+struct ViaF32Bool {
+    template <typename T>
+    bool operator()(T x, T y) {
+        return Op()(float(x), float(y));
+    }
+};
+
+#if __METAL_VERSION__ >= 310
+#define INSTANTIATE_BF16(name, op) INSTANTIATE_BIN_OP(name, ViaF32<op>, bf16, bfloat, bfloat)
+#define INSTANTIATE_BF16_BOOL(name, op) INSTANTIATE_BIN_OP(name, ViaF32Bool<op>, bf16, bfloat, bool)
+#else
+#define INSTANTIATE_BF16(name, op)
+#define INSTANTIATE_BF16_BOOL(name, op)
+#endif
+
 #define INSTANTIATE_FLOAT(name, op)                     \
 INSTANTIATE_BIN_OP(name, op, f32, float, float)         \
-INSTANTIATE_BIN_OP(name, op, f16, half, half)          
+INSTANTIATE_BIN_OP(name, op, f16, half, half)           \
+INSTANTIATE_BF16(name, op)
 
 #define INSTANTIATE_FLOAT_BOOL(name, op)                \
 INSTANTIATE_BIN_OP(name, op, f32, float, bool)          \
-INSTANTIATE_BIN_OP(name, op, f16, half, bool)          
+INSTANTIATE_BIN_OP(name, op, f16, half, bool)           \
+INSTANTIATE_BF16_BOOL(name, op)
 
 #define INSTANTIATE_INTEGER(name, op)                    \
 INSTANTIATE_BIN_OP(name, op, u8,  uint8_t, uint8_t)      \
@@ -323,6 +351,25 @@ INSTANTIATE_BIN_OP(bitor, BitOr, bool, bool, bool)
 INSTANTIATE_BIN_OP(bitxor, BitXor, bool, bool, bool)
 
 INSTANTIATE_1ROW_BIN_OP()
+
+template <typename Op>
+struct ViaF32x4 {
+    template <typename T4>
+    T4 operator()(T4 x, T4 y) {
+        return T4(Op()(float4(x), float4(y)));
+    }
+};
+
+#if __METAL_VERSION__ >= 310
+template [[host_name("bin_ops::add_1row_bf16")]] [[kernel]]
+bin_op_1row_t bin_op_1row<bfloat4, ViaF32x4<Add>>;
+template [[host_name("bin_ops::sub_1row_bf16")]] [[kernel]]
+bin_op_1row_t bin_op_1row<bfloat4, ViaF32x4<Sub>>;
+template [[host_name("bin_ops::div_1row_bf16")]] [[kernel]]
+bin_op_1row_t bin_op_1row<bfloat4, ViaF32x4<Div>>;
+template [[host_name("bin_ops::mul_1row_bf16")]] [[kernel]]
+bin_op_1row_t bin_op_1row<bfloat4, ViaF32x4<Mul>>;
+#endif
 
 // --- Iff (select) kernel ---
 

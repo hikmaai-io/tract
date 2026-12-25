@@ -1,6 +1,8 @@
 use std::borrow::Borrow;
 use std::fmt::Debug;
 
+pub(crate) mod ocr_pruned_ffn;
+
 use crate::internal::*;
 use crate::ops::array::MultiBroadcastTo;
 use crate::tract_data::itertools::Itertools;
@@ -40,22 +42,54 @@ pub fn block_quant_aware_input_shape(fact: &TypedFact) -> TractResult<Cow<'_, [T
     }
 }
 
+/// Einstein summation over any number of inputs; the matmul family lowers through it.
+///
+/// `compute_dt` is the declared compute type: products and accumulators are at least that
+/// precise. `None` means the source did not say; it is resolved by
+/// [`crate::ops::default_compute_dt`] wherever a concrete type is needed (see
+/// [`EinSum::effective_compute_dt`]) and passed through unchanged by rewrites. On a
+/// non-quantized einsum, `out_dt` must equal the effective compute type.
 #[derive(Clone, Hash, PartialEq, Eq)]
 pub struct EinSum {
     pub axes: AxesMapping,
-    pub operating_dt: DatumType,
-    // if present, assume we're a binary op.
-    // 9 inputs are: A,B,bias, A0,Ascale, B0,BScale, C0,Cscale
-    pub q_params: Option<DatumType>,
+    pub compute_dt: Option<DatumType>,
+    pub out_dt: DatumType,
+    /// Quantized einsums are binary with 9 inputs: A, B, bias, A0, A scale, B0, B scale, C0,
+    /// C scale.
+    pub quantized: bool,
 }
 
 impl EinSum {
-    pub fn new(axes: AxesMapping, operating_dt: DatumType) -> EinSum {
-        EinSum { axes, operating_dt, q_params: None }
+    /// Einsum computing in `compute_dt`, which is also its output type.
+    pub fn new(axes: AxesMapping, compute_dt: DatumType) -> EinSum {
+        EinSum { axes, compute_dt: Some(compute_dt), out_dt: compute_dt, quantized: false }
     }
 
-    pub fn newq(axes: AxesMapping, operating_dt: DatumType, output_type: DatumType) -> EinSum {
-        EinSum { axes, operating_dt, q_params: Some(output_type) }
+    /// Einsum whose source does not state a compute type. `out_dt` is the type its inputs
+    /// resolve to under [`crate::ops::default_compute_dt`].
+    pub fn with_default_compute(axes: AxesMapping, out_dt: DatumType) -> EinSum {
+        EinSum { axes, compute_dt: None, out_dt, quantized: false }
+    }
+
+    pub fn newq(axes: AxesMapping, compute_dt: DatumType, out_dt: DatumType) -> EinSum {
+        EinSum { axes, compute_dt: Some(compute_dt), out_dt, quantized: true }
+    }
+
+    /// The declared compute type, or the default policy's choice for these inputs.
+    pub fn effective_compute_dt(
+        &self,
+        inputs: &[impl Borrow<TypedFact>],
+    ) -> TractResult<DatumType> {
+        match self.compute_dt {
+            Some(dt) => Ok(dt),
+            None => {
+                crate::ops::default_compute_dt(inputs.iter().map(|f| f.borrow()), self.quantized)
+            }
+        }
+    }
+
+    pub(crate) fn compute_dt_display(&self) -> String {
+        self.compute_dt.map(|dt| format!("{dt:?}")).unwrap_or_else(|| "default".to_string())
     }
 
     pub fn actual_input_shapes_from_facts<'m>(
@@ -124,20 +158,20 @@ impl EinSum {
         Ok(Some(patch))
     }
 
-    pub fn acceptable_accumulators(&self) -> TVec<DatumType> {
-        if self.operating_dt.is_integer() {
+    pub fn acceptable_accumulators(compute_dt: DatumType) -> TVec<DatumType> {
+        if compute_dt.is_integer() {
             tvec!(i32::datum_type())
-        } else if self.operating_dt == f16::datum_type() {
+        } else if compute_dt == f16::datum_type() {
             tvec!(f16::datum_type(), f32::datum_type())
         } else {
-            tvec!(self.operating_dt)
+            tvec!(compute_dt)
         }
     }
 }
 
 impl Debug for EinSum {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "EinSum {} ({:?})", self.axes, self.operating_dt)
+        write!(f, "EinSum {} ({})", self.axes, self.compute_dt_display())
     }
 }
 
@@ -147,9 +181,9 @@ impl Op for EinSum {
     }
 
     fn info(&self) -> TractResult<Vec<String>> {
-        let mut info = vec![format!("{} ({:?})", self.axes, self.operating_dt)];
-        if let Some(qp) = self.q_params {
-            info.push(format!("Quantized output: {qp:?}"));
+        let mut info = vec![format!("{} ({})", self.axes, self.compute_dt_display())];
+        if self.quantized {
+            info.push(format!("Quantized output: {:?}", self.out_dt));
         }
         Ok(info)
     }
@@ -177,10 +211,30 @@ impl EvalOp for EinSum {
             }
         }
 
-        let output = if let Some(qp) = self.q_params {
-            eval::eval_q(&self.axes, qp, inputs)
+        let output = if self.quantized {
+            eval::eval_q(&self.axes, self.out_dt, inputs)
         } else {
-            dispatch_numbers!(eval::eval_t(self.operating_dt)(&self.axes, inputs))
+            let facts = inputs
+                .iter()
+                .map(|t| {
+                    let fact = TypedFact::dt_shape(t.datum_type(), t.shape());
+                    Ok(match t.exotic_fact()? {
+                        Some(exotic) => fact.with_exotic_fact(exotic),
+                        None => fact,
+                    })
+                })
+                .collect::<TractResult<TVec<_>>>()?;
+            let compute_dt = self.effective_compute_dt(&facts)?;
+            let acc_dt = match compute_dt {
+                DatumType::F16 | DatumType::BF16 => DatumType::F32,
+                dt => dt,
+            };
+            let output = dispatch_numbers!(eval::eval_t(acc_dt)(&self.axes, inputs))?;
+            if acc_dt == compute_dt {
+                Ok(output)
+            } else {
+                Ok(output.cast_to_dt(compute_dt)?.into_owned())
+            }
         }?;
         Ok(tvec!(output.into_tvalue()))
     }
@@ -202,14 +256,18 @@ impl TypedOp for EinSum {
                     .is_ok()
             );
         }
-        if let Some(qp) = self.q_params {
+        if self.quantized {
             ensure!(inputs.len() == 9);
-            Ok(tvec!(qp.fact(eval::output_shape(&self.axes, &shapes[0..2])?)))
+            Ok(tvec!(self.out_dt.fact(eval::output_shape(&self.axes, &shapes[0..2])?)))
         } else {
-            Ok(tvec!(TypedFact::dt_shape(
-                self.operating_dt,
-                eval::output_shape(&self.axes, &shapes)?
-            )))
+            let compute_dt = self.effective_compute_dt(inputs)?;
+            ensure!(
+                self.out_dt == compute_dt,
+                "EinSum: out_dt ({:?}) must match compute_dt ({:?}) on a non-quantized einsum",
+                self.out_dt,
+                compute_dt
+            );
+            Ok(tvec!(TypedFact::dt_shape(self.out_dt, eval::output_shape(&self.axes, &shapes)?)))
         }
     }
 
@@ -338,7 +396,10 @@ impl TypedOp for EinSum {
                     .unwrap_or_else(|| 1.to_dim())
             })
             .product::<TDim>();
-        Ok(tvec!((Cost::FMA(self.operating_dt), oshape.iter().product::<TDim>() * ks)))
+        Ok(tvec!((
+            Cost::FMA(self.effective_compute_dt(inputs)?),
+            oshape.iter().product::<TDim>() * ks
+        )))
     }
 
     fn slice(
@@ -394,10 +455,9 @@ impl TypedOp for EinSum {
         };
         *interface = axes.into_iter().collect();
         let axes = AxesMapping::from_strs(&inputs, &outputs)?;
-        Ok(Some(AxisChangeConsequence {
-            substitute_op: Some(Box::new(EinSum { axes, ..self.clone() })),
-            wire_changes: tvec!((io, change.clone())),
-        }))
+        Ok(Some(
+            AxisChangeConsequence::substitute(EinSum { axes, ..self.clone() }).wire(io, change),
+        ))
     }
 
     fn declutter_with_session(
@@ -424,8 +484,8 @@ impl TypedOp for EinSum {
         node: &TypedNode,
     ) -> TractResult<Option<TypedModelPatch>> {
         rule_if!(
-            (self.q_params.is_none() && node.inputs.len() == 2)
-                || (self.q_params.is_some() && node.inputs.len() == 9)
+            (!self.quantized && node.inputs.len() == 2)
+                || (self.quantized && node.inputs.len() == 9)
         );
         // Some EinSums are introduced during codegen itself (e.g. ConvTranspose lowering
         // emits an EinSum + DeconvSum pair). Those don't get a chance to go through declutter
@@ -545,11 +605,12 @@ fn unit_k_to_broadcast_mul(
     model: &TypedModel,
     node: &TypedNode,
 ) -> TractResult<Option<TypedModelPatch>> {
-    if op.q_params.is_some() || node.inputs.len() != 2 {
+    if op.quantized || node.inputs.len() != 2 {
         return Ok(None);
     }
     let input_facts = model.node_input_facts(node.id)?;
     let input_shapes = op.actual_input_shapes_from_facts(&input_facts)?;
+    let compute_dt = op.effective_compute_dt(&input_facts)?;
     let k_axes: TVec<&Axis> = op
         .axes
         .iter_all_axes()
@@ -600,13 +661,13 @@ fn unit_k_to_broadcast_mul(
     let name = &node.name;
 
     for (slot, wire) in wires.iter_mut().enumerate() {
-        // Promote inputs to operating_dt so the result type matches EinSum::output_facts
-        // (e.g. i8 inputs with i32 operating_dt for an integer matmul that has been dequantized).
+        // Promote inputs to compute_dt so the result type matches EinSum::output_facts
+        // (e.g. i8 inputs with i32 compute_dt for an integer matmul that has been dequantized).
         let cur_dt = patch.outlet_fact(*wire)?.datum_type;
-        if cur_dt != op.operating_dt {
+        if cur_dt != compute_dt {
             *wire = patch.wire_node(
                 format!("{name}.cast_in{slot}"),
-                crate::ops::cast::cast(op.operating_dt),
+                crate::ops::cast::cast(compute_dt),
                 &[*wire],
             )?[0];
         }

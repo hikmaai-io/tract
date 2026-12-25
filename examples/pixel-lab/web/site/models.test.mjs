@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {MODELS, CAPTURES, model, capture, modelUrl, rvmRatio, rvmNetworkSize, rvmScale, formatR, frameShape, modelsFor, holdsUncertainMask} from './models.mjs';
+import {MODELS, CAPTURES, model, capture, modelUrl, rvmRatio, rvmNetworkSize, rvmScale, formatR, frameShape, modelsFor, holdsUncertainMask, offersF16, runsF16, sharesDeviceByDefault} from './models.mjs';
 
 test('every model is pinned and has a 16-pixel-aligned size', () => {
   assert.equal(new Set(MODELS.map(m => m.id)).size, MODELS.length);
@@ -38,6 +38,9 @@ test('every model is pinned and has a 16-pixel-aligned size', () => {
   assert.equal(model('pp-humanseg-v2').bytes, 3831310);
   assert.equal(model('pp-humanseg-v2').sha256, '6734ac175ca3c3d94bf1dfb7e253573c84a602b8b49d27499d256b73faa476f7');
   assert.equal(modelUrl(model('pp-humanseg-v2')), 'models/pp_humanseg_v2.onnx');
+  assert.equal(modelUrl(model('selfie-multiclass')), 'models/selfie_multiclass.onnx');
+  assert.equal(model('selfie-multiclass').bytes, 16304089);
+  assert.equal(model('selfie-multiclass').sha256, 'cd5b9ad028004bced4dab14b9910236a644842ed01b820e64eac99aa2559ae95');
   assert.equal(model('rvm').name, 'RVM MobileNetV3 fp16');
   assert.equal(model('rvm').bytes, 7503609);
   assert.equal(model('rvm').sha256, '84c01698359a946d2167152f378d27e59eaebc86666190ffd9b5642aba7e4e98');
@@ -51,7 +54,7 @@ test('every model is pinned and has a 16-pixel-aligned size', () => {
 
 test('the uncertain-mask hold is for the single-frame models', () => {
   for (const id of ['rvm', 'rvm-fp32']) assert.equal(holdsUncertainMask(model(id)), false);
-  for (const id of ['mediapipe', 'mediapipe-landscape', 'pp-humanseg-v2', 'modnet', 'lp-xs', 'lp-small', 'lp-medium', 'lp-large', 'lp-xl']) {
+  for (const id of ['mediapipe', 'mediapipe-landscape', 'selfie-multiclass', 'pp-humanseg-v2', 'modnet', 'lp-xs', 'lp-small', 'lp-medium', 'lp-large', 'lp-xl']) {
     assert.equal(holdsUncertainMask(model(id)), true);
   }
 });
@@ -93,13 +96,13 @@ test('the model menu follows the capture aspect', () => {
   assert.equal(frameShape(256, 256), 'square');
   assert.equal(frameShape(180, 320), 'portrait');
   assert.deepEqual(modelsFor(1280, 720).map(entry => entry.id), [
-    'mediapipe-landscape', 'pp-humanseg-v2', 'modnet',
+    'mediapipe-landscape', 'selfie-multiclass', 'pp-humanseg-v2', 'modnet',
     'lp-xs', 'lp-small', 'lp-medium', 'lp-large', 'lp-xl',
     'rvm', 'rvm-fp32',
   ]);
   assert.deepEqual(modelsFor(640, 360).map(entry => entry.id), modelsFor(1920, 1080).map(entry => entry.id));
-  assert.deepEqual(modelsFor(256, 256).map(entry => entry.id), ['mediapipe', 'rvm', 'rvm-fp32']);
-  assert.deepEqual(modelsFor(180, 320).map(entry => entry.id), ['rvm', 'rvm-fp32']);
+  assert.deepEqual(modelsFor(256, 256).map(entry => entry.id), ['mediapipe', 'selfie-multiclass', 'rvm', 'rvm-fp32']);
+  assert.deepEqual(modelsFor(180, 320).map(entry => entry.id), ['selfie-multiclass', 'rvm', 'rvm-fp32']);
   assert.throws(() => frameShape(0, 180), /size/);
 });
 
@@ -107,4 +110,18 @@ test('capture sizes are independent of the model size', () => {
   assert.deepEqual(CAPTURES.map(c => [c.width, c.height]), [[320, 180], [640, 360], [960, 540], [1280, 720], [1920, 1080]]);
   assert.equal(capture('640x360').width, 640);
   assert.throws(() => capture('4000x3000'), /Unsupported/);
+});
+
+test('f16 is an option for MediaPipe and MODNet and always on for Longpipe', () => {
+  assert.deepEqual(MODELS.filter(offersF16).map(m => m.id), ['mediapipe', 'mediapipe-landscape', 'modnet']);
+  assert.equal(runsF16(model('modnet'), false), false);
+  assert.equal(runsF16(model('modnet'), true), true);
+  assert.equal(runsF16(model('mediapipe'), undefined), false);
+  assert.equal(runsF16(model('lp-xs'), false), true);
+  assert.equal(runsF16(model('pp-humanseg-v2'), true), false);
+  assert.equal(runsF16(model('rvm'), true), false);
+});
+
+test('only the fast models share the GPU device by default', () => {
+  assert.deepEqual(MODELS.filter(sharesDeviceByDefault).map(m => m.id), ['mediapipe', 'mediapipe-landscape']);
 });

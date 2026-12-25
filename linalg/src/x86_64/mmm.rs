@@ -6,7 +6,8 @@ use crate::isa::IsaSet;
 use crate::mmm::{Query, Suitable};
 use crate::mmm_tiers::MmmTier;
 use crate::pack::PackedFormat;
-#[cfg(any(tract_avx512vnni, tract_avxvnni, tract_amx_int8))]
+#[cfg(tract_avx512bf16)]
+use crate::pack::PackedHalfPairs;
 use crate::pack::PackedI8K4;
 
 #[cfg(tract_amx_int8)]
@@ -91,12 +92,12 @@ MMMExternKernel!(x86_64; avx_mmm_f32_64x1<f32>(64,1)@(256,4) isa(X86_64Avx));
 /// packing group, whose 64x3 is the best matrix kernel at small `n`.
 const FMA_F32_PEER: fn() -> isize = || crate::isa::peer_of(Isa::X86_64Fma, Isa::X86_64Avx512f);
 
-MMMExternKernel!(x86_64; fma_mmm_f32_8x8 <f32>(8, 8)@(256,4) isa(X86_64Avx, X86_64Fma) boost(FMA_F32_PEER));
-MMMExternKernel!(x86_64; fma_mmm_f32_16x6<f32>(16,6)@(256,4) isa(X86_64Avx, X86_64Fma) boost(FMA_F32_PEER));
-MMMExternKernel!(x86_64; fma_mmm_f32_16x5<f32>(16,5)@(256,4) isa(X86_64Avx, X86_64Fma) boost(FMA_F32_PEER));
-MMMExternKernel!(x86_64; fma_mmm_f32_24x4<f32>(24,4)@(256,4) isa(X86_64Avx, X86_64Fma) boost(FMA_F32_PEER));
-MMMExternKernel!(x86_64; fma_mmm_f32_40x2<f32>(40,2)@(256,4) isa(X86_64Avx, X86_64Fma) boost(FMA_F32_PEER));
-MMMExternKernel!(x86_64; fma_mmm_f32_64x1<f32>(64,1)@(256,4) isa(X86_64Avx, X86_64Fma) boost(FMA_F32_PEER));
+MMMExternKernel!(x86_64; fma_mmm_f32_8x8 <f32>(8, 8)@(256,4) isa(X86_64Avx, X86_64Avx2, X86_64Fma) boost(FMA_F32_PEER));
+MMMExternKernel!(x86_64; fma_mmm_f32_16x6<f32>(16,6)@(256,4) isa(X86_64Avx, X86_64Avx2, X86_64Fma) boost(FMA_F32_PEER));
+MMMExternKernel!(x86_64; fma_mmm_f32_16x5<f32>(16,5)@(256,4) isa(X86_64Avx, X86_64Avx2, X86_64Fma) boost(FMA_F32_PEER));
+MMMExternKernel!(x86_64; fma_mmm_f32_24x4<f32>(24,4)@(256,4) isa(X86_64Avx, X86_64Avx2, X86_64Fma) boost(FMA_F32_PEER));
+MMMExternKernel!(x86_64; fma_mmm_f32_40x2<f32>(40,2)@(256,4) isa(X86_64Avx, X86_64Avx2, X86_64Fma) boost(FMA_F32_PEER));
+MMMExternKernel!(x86_64; fma_mmm_f32_64x1<f32>(64,1)@(256,4) isa(X86_64Avx, X86_64Avx2, X86_64Fma) boost(FMA_F32_PEER));
 
 pub fn pq40_r32() -> PackedBlockQuantFormat {
     PackedBlockQuantFormat::new(&Q4_0, 32, 16, false)
@@ -104,17 +105,39 @@ pub fn pq40_r32() -> PackedBlockQuantFormat {
 pub fn pq20t_r32() -> PackedBlockQuantFormat {
     PackedBlockQuantFormat::new(&Q2_0_T, 32, 0, false)
 }
-MMMExternKernel! { x86_64; fma_mmm_f32_32x1<f32>(32,1)@(256,4) isa(X86_64Avx, X86_64Fma, X86_64F16c)
+pub fn pq6k_r32() -> PackedBlockQuantFormat {
+    PackedBlockQuantFormat::new(&Q6_K, 32, 16, false)
+}
+pub fn pq4k_r32() -> PackedBlockQuantFormat {
+    PackedBlockQuantFormat::new(&Q4_K, 32, 16, false)
+}
+pub fn pq5k_r32() -> PackedBlockQuantFormat {
+    PackedBlockQuantFormat::new(&Q5_K, 32, 16, false)
+}
+pub fn pq80_r32() -> PackedBlockQuantFormat {
+    PackedBlockQuantFormat::new(&Q8_0, 32, 1, false)
+}
+MMMExternKernel! { x86_64; fma_mmm_f32_32x1<f32>(32,1)@(256,4) isa(X86_64Avx, X86_64Avx2, X86_64Fma, X86_64F16c)
     packing[1] = q40f32 => |k| k.with_packing_a(pq40_r32());
     packing[2] = q40f16 => |k| k.with_packing(pq40_r32(), f16::packing(1));
     packing[3] = f16f16 => |k| k.with_packing(f16::packing(32), f16::packing(1));
     packing[4] = f16f32 => |k| k.with_packing(f16::packing(32), f32::packing(1));
     packing[5] = f32f16 => |k| k.with_packing(f32::packing(32).align(256), f16::packing(1));
+    packing[6] = q4kf32 => |k| k.with_packing_a(pq4k_r32());
+    packing[7] = q4kf16 => |k| k.with_packing(pq4k_r32(), f16::packing(1));
+    packing[8] = q6kf32 => |k| k.with_packing_a(pq6k_r32());
+    packing[9] = q6kf16 => |k| k.with_packing(pq6k_r32(), f16::packing(1));
+    packing[10] = q80f32 => |k| k.with_packing_a(pq80_r32());
+    packing[11] = q80f16 => |k| k.with_packing(pq80_r32(), f16::packing(1));
+    packing[12] = q5kf32 => |k| k.with_packing_a(pq5k_r32());
+    packing[13] = q5kf16 => |k| k.with_packing(pq5k_r32(), f16::packing(1));
+    packing[14] = q20tf32 => |k| k.with_packing_a(pq20t_r32());
+    packing[15] = q20tf16 => |k| k.with_packing(pq20t_r32(), f16::packing(1));
 
     boost(FMA_F32_PEER)
     store(f16)
 }
-MMMExternKernel!(x86_64; fma_mmm_f32_32x3<f32>(32,3)@(256,4) isa(X86_64Avx, X86_64Fma)
+MMMExternKernel!(x86_64; fma_mmm_f32_32x3<f32>(32,3)@(256,4) isa(X86_64Avx, X86_64Avx2, X86_64Fma)
  packing[1] = f32f16 => |k| k.with_packing(f32::packing(32).align(256), f16::packing(3));
  packing[2] = f16f32 => |k| k.with_packing(f16::packing(32).align(256), f32::packing(3));
  packing[3] = f16f16 => |k| k.with_packing(f16::packing(32).align(256), f16::packing(3));
@@ -133,6 +156,55 @@ MMMExternKernel!(x86_64; avx512_mmm_f32_32x6 <f32>( 32, 6)@(512,4) isa(X86_64Avx
 MMMExternKernel!(x86_64; avx512_mmm_f32_32x5 <f32>( 32, 5)@(512,4) isa(X86_64Avx512f));
 MMMExternKernel!(x86_64; avx512_mmm_f32_48x4 <f32>( 48, 4)@(512,4) isa(X86_64Avx512f));
 MMMExternKernel!(x86_64; avx512_mmm_f32_64x3 <f32>( 64, 3)@(512,4) isa(X86_64Avx512f));
+
+// bf16 x bf16 into f32 accumulators with VDPBF16PS, both operands packed by K pairs. The
+// instruction treats bf16 subnormals as zero and flushes subnormal results: that is the
+// platform's native bf16 behaviour, as for any bf16 hardware path. Packing 0 is the plain f32
+// loop of the avx512 kernel of the same shape, never preferred over it: these kernels only
+// win the bf16 queries no other kernel can serve.
+#[cfg(tract_avx512bf16)]
+MMMExternKernel! { x86_64; avx512bf16_mmm_f32_32x6<f32>(32, 6)@(512,4) isa(X86_64Avx512f, X86_64Avx512Bf16)
+    packing[1] = bf16bf16 => |k| k.with_packing(PackedHalfPairs::bf16(32), PackedHalfPairs::bf16(6));
+    boost(|| crate::isa::NEVER_PREFERRED)
+    store(bf16)
+}
+#[cfg(tract_avx512bf16)]
+MMMExternKernel! { x86_64; avx512bf16_mmm_f32_128x1<f32>(128, 1)@(512,4) isa(X86_64Avx512f, X86_64Avx512Bf16)
+    packing[1] = bf16bf16 => |k| k.with_packing(PackedHalfPairs::bf16(128), PackedHalfPairs::bf16(1));
+    boost(|| crate::isa::NEVER_PREFERRED)
+    store(bf16)
+}
+
+/// bf16 weights against bf16 activations: the VDPBF16PS GEMV for a single column, the tile
+/// otherwise.
+#[cfg(tract_avx512bf16)]
+fn avx512bf16_preferred(
+    _isa: &IsaSet,
+    dt: DatumType,
+    query: &Query,
+    _suitable: &[Suitable],
+) -> Option<&'static str> {
+    let bf16_weights = query.weight == crate::WeightType::Plain(DatumType::BF16);
+    if dt != DatumType::F32 || !bf16_weights || query.activation != DatumType::BF16 {
+        return None;
+    }
+    Some(if query.n == Some(1) {
+        avx512bf16_mmm_f32_128x1.name.as_str()
+    } else {
+        avx512bf16_mmm_f32_32x6.name.as_str()
+    })
+}
+
+#[cfg(tract_avx512bf16)]
+inventory::submit! {
+    MmmTier {
+        arch: Some(Arch::X86_64),
+        precedence: 9,
+        name: "avx512bf16",
+        applies: |isa| isa.has(Isa::X86_64Avx512f) && isa.has(Isa::X86_64Avx512Bf16),
+        preferred: avx512bf16_preferred,
+    }
+}
 MMMExternKernel!(x86_64; avx512_mmm_f32_80x2 <f32>( 80, 2)@(512,4) isa(X86_64Avx512f));
 
 // 128-bit VEX i32 sibling of avx2_mmm_i32_8x8 for the avx-without-avx2 tier:
@@ -145,7 +217,7 @@ MMMExternKernel! { x86_64; avx_mmm_i32_8x4<i32>(8,4)@(256,4) isa(X86_64Avx)
 }
 
 MMMExternKernel! { x86_64; avx2_mmm_i32_8x8<i32>(8,8)@(256,4) isa(X86_64Avx2)
-    packing[1] = i8i8 => |k| k.with_packing(PackedFormat::new(DatumType::I8, 8, 256), PackedFormat::new(DatumType::I8, 8, 4));
+    packing[1] = i8i8 => |k| k.with_packing(PackedI8K4::new(8), PackedI8K4::new(8));
 
     store(i8)
 }
@@ -633,7 +705,8 @@ inventory::submit! {
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
     use super::*;
-    use crate::frame::mmm::{AsInputValue, FusedSpec};
+    use crate::frame::mmm::{AsInputValue, EagerPackedInput, FusedSpec, PanelExtractInput};
+    use crate::x86_64::panel_extract::packed_32_bf16_to_f32;
     use tract_data::internal::*;
 
     /// f16 weights holding signed zeros, subnormals, the largest finite f16 and negatives, with
@@ -647,6 +720,20 @@ mod tests {
             let a: Vec<f32> = (0..m * k).map(|i| specials[i % specials.len()]).collect();
             let b: Vec<f32> = (0..k).map(|i| ((i % 7) as f32 - 3.0) / 4.0).collect();
             PackedPackedProblem::frame(&*avx512_mmm_f32_128x1, 1, m, 1, a, b).check()?;
+        }
+        Ok(())
+    }
+
+    /// The largest products two i8 can make, summed over k: the pairwise i16 products must neither
+    /// saturate nor wrap, k off the K=4 block included.
+    #[test]
+    fn avx2_8x8_i8i8_extreme_values() -> TractResult<()> {
+        use crate::frame::mmm::tests::packed_packed::PackedPackedProblem;
+        for k in [1usize, 2, 3, 4, 7, 64] {
+            for (a, b) in [(-128f32, -128f32), (-128., 127.), (127., -128.), (127., 127.)] {
+                let (a, b) = (vec![a; 8 * k], vec![b; 8 * k]);
+                PackedPackedProblem::kernel(&*avx2_mmm_i32_8x8, 1, a, b).check()?;
+            }
         }
         Ok(())
     }
@@ -673,6 +760,160 @@ mod tests {
         assert!(mmm.nr() == 1 && mmm.mr() <= 32 && pe.is_none(), "m=32 got {}", mmm.name());
         let (mmm, _, _) = dispatch.pick(&f16_weights(768, 256)).unwrap();
         assert_eq!(mmm.name(), avx512_mmm_f32_128x1.name.as_str());
+    }
+
+    /// bf16 weights against bf16 activations pick the VDPBF16PS GEMV at n=1 and its tile
+    /// otherwise, odd K included, and match the f32 product of the same bf16 values. Their
+    /// bf16 store, with a bf16 operand added in, matches that product rounded to bf16, border
+    /// tiles included. Plain f32 matmuls never pick them.
+    #[cfg(tract_avx512bf16)]
+    #[test]
+    fn bf16_activations_run_on_vdpbf16ps() -> TractResult<()> {
+        if !crate::isa::native().has(Isa::X86_64Avx512Bf16) {
+            return Ok(());
+        }
+        let dispatch = crate::MmmDispatch::native();
+        let (m, k) = (150usize, 45usize);
+        for (n, expected) in [
+            (1usize, avx512bf16_mmm_f32_128x1.name.as_str()),
+            (8, avx512bf16_mmm_f32_32x6.name.as_str()),
+        ] {
+            let query = |weight: DatumType, activation| Query {
+                weight: weight.into(),
+                activation,
+                accumulators: tvec!(DatumType::F32),
+                store: Some(DatumType::F32),
+                allow_extractor: true,
+                m: Some(m),
+                k: Some(k),
+                n: Some(n),
+            };
+            let f32_pick = dispatch.pick(&query(DatumType::F32, DatumType::F32)).unwrap();
+            assert!(!f32_pick.0.name().starts_with("avx512bf16"), "f32 got {}", f32_pick.0.name());
+            let (mmm, packing, pe) = dispatch
+                .pick(&query(DatumType::BF16, DatumType::BF16))
+                .context("no kernel for bf16 x bf16")?;
+            assert_eq!(mmm.name(), expected);
+            assert!(pe.is_none());
+            let a: Vec<f32> = (0..m * k).map(|i| ((i * 7 % 23) as f32 - 11.0) / 8.0).collect();
+            let b: Vec<f32> = (0..k * n).map(|i| ((i * 5 % 13) as f32 - 6.0) / 4.0).collect();
+            let a = tract_ndarray::Array2::from_shape_vec((m, k), a)?.into_tensor();
+            let b = tract_ndarray::Array2::from_shape_vec((k, n), b)?.into_tensor();
+            let (pack_a, pack_b) = &mmm.packings()[packing];
+            let pa = pack_a.prepare_one(&*a.cast_to_dt(DatumType::BF16)?, 1, 0)?;
+            let pb = pack_b.prepare_one(&*b.cast_to_dt(DatumType::BF16)?, 0, 1)?;
+            let mut c = Tensor::zero::<f32>(&[m, n])?;
+            unsafe {
+                let store = mmm.c_view(Some(0), Some(1)).wrap(&mut c.view_mut());
+                mmm.run(
+                    m,
+                    n,
+                    &[
+                        FusedSpec::AddMatMul {
+                            a: AsInputValue::Borrowed(&*pa),
+                            b: AsInputValue::Borrowed(&*pb),
+                            packing,
+                        },
+                        FusedSpec::Store(store),
+                    ],
+                )?;
+            }
+            let expected = a
+                .to_plain_array_view::<f32>()?
+                .into_dimensionality::<tract_ndarray::Ix2>()?
+                .dot(&b.to_plain_array_view::<f32>()?.into_dimensionality::<tract_ndarray::Ix2>()?)
+                .into_tensor();
+            c.close_enough(&expected, Approximation::Close)
+                .with_context(|| format!("n={n} {}", mmm.name()))?;
+
+            let d: Vec<f32> = (0..m * n).map(|i| ((i * 3 % 17) as f32 - 8.0) / 2.0).collect();
+            let d = tract_ndarray::Array2::from_shape_vec((m, n), d)?.into_tensor();
+            let d_bf16 = d.cast_to_dt(DatumType::BF16)?.into_owned();
+            let mut c_bf16 = Tensor::zero_dt(DatumType::BF16, &[m, n])?;
+            unsafe {
+                let view = mmm.c_view(Some(0), Some(1));
+                mmm.run(
+                    m,
+                    n,
+                    &[
+                        FusedSpec::AddMatMul {
+                            a: AsInputValue::Borrowed(&*pa),
+                            b: AsInputValue::Borrowed(&*pb),
+                            packing,
+                        },
+                        FusedSpec::AddUnicast(view.wrap_read(&d_bf16.view())),
+                        FusedSpec::Store(view.wrap(&mut c_bf16.view_mut())),
+                    ],
+                )?;
+            }
+            let expected_bf16 = (expected.into_plain_array::<f32>()?
+                + d.to_plain_array_view::<f32>()?)
+            .into_tensor()
+            .cast_to_dt(DatumType::BF16)?
+            .into_owned();
+            c_bf16
+                .close_enough(&expected_bf16, Approximation::Exact)
+                .with_context(|| format!("bf16 store, n={n} {}", mmm.name()))?;
+        }
+        Ok(())
+    }
+
+    /// bf16 weights against f32 activations reach an f32 kernel through the bf16 panel
+    /// extractor, and the product matches the f32 one on bf16-exact weights.
+    #[test]
+    fn bf16_weights_run_through_extractor() -> TractResult<()> {
+        if !is_x86_feature_detected!("avx2") {
+            return Ok(());
+        }
+        let dispatch = crate::MmmDispatch::native();
+        let (m, k) = (70usize, 48usize);
+        for n in [1usize, 8] {
+            let query = Query {
+                weight: DatumType::BF16.into(),
+                activation: DatumType::F32,
+                accumulators: tvec!(DatumType::F32),
+                store: Some(DatumType::F32),
+                allow_extractor: true,
+                m: Some(m),
+                k: Some(k),
+                n: Some(n),
+            };
+            let (mmm, packing, pe) = dispatch.pick(&query).context("no kernel for bf16 weights")?;
+            let pe = pe.context("bf16 weights picked without an extractor")?;
+            assert_eq!(pe.name, packed_32_bf16_to_f32.name);
+            let a: Vec<f32> = (0..m * k).map(|i| ((i * 7 % 23) as f32 - 11.0) / 8.0).collect();
+            let b: Vec<f32> = (0..k * n).map(|i| ((i * 5 % 13) as f32 - 6.0) / 4.0).collect();
+            let a = tract_ndarray::Array2::from_shape_vec((m, k), a)?.into_tensor();
+            let b = tract_ndarray::Array2::from_shape_vec((k, n), b)?.into_tensor();
+            let packed_a = pe.from.prepare_one(&*a.cast_to_dt(DatumType::BF16)?, 1, 0)?;
+            let data = packed_a.downcast_ref::<EagerPackedInput>().unwrap().clone();
+            let a_input = PanelExtractInput { format: pe.clone(), data };
+            let pb = mmm.packings()[packing].1.prepare_one(&b, 0, 1)?;
+            let mut c = Tensor::zero::<f32>(&[m, n])?;
+            unsafe {
+                let store = mmm.c_view(Some(0), Some(1)).wrap(&mut c.view_mut());
+                mmm.run(
+                    m,
+                    n,
+                    &[
+                        FusedSpec::AddMatMul {
+                            a: AsInputValue::Borrowed(&a_input),
+                            b: AsInputValue::Borrowed(&*pb),
+                            packing,
+                        },
+                        FusedSpec::Store(store),
+                    ],
+                )?;
+            }
+            let expected = a
+                .to_plain_array_view::<f32>()?
+                .into_dimensionality::<tract_ndarray::Ix2>()?
+                .dot(&b.to_plain_array_view::<f32>()?.into_dimensionality::<tract_ndarray::Ix2>()?)
+                .into_tensor();
+            c.close_enough(&expected, Approximation::Close)
+                .with_context(|| format!("n={n} {}", mmm.name()))?;
+        }
+        Ok(())
     }
 
     #[test]
@@ -718,8 +959,7 @@ mod tests {
         let c_spec = unsafe { ker.c_from_data_and_strides(4, (spatial * n) as isize, 1) };
 
         unsafe {
-            let c_view = c_backing.view_mut();
-            let c = c_spec.wrap(&c_view);
+            let c = c_spec.wrap(&mut c_backing.view_mut());
             let ops: TVec<FusedSpec> = tvec!(
                 FusedSpec::AddMatMul {
                     a: AsInputValue::Borrowed(&*pa0),
@@ -732,17 +972,15 @@ mod tests {
         }
 
         unsafe {
-            let c_view = c_backing.view_mut();
-            let c_for_unicast = c_spec.wrap(&c_view);
-            let c_for_store = c_spec.wrap(&c_view);
+            let c = c_spec.wrap(&mut c_backing.view_mut());
             let ops: TVec<FusedSpec> = tvec!(
                 FusedSpec::AddMatMul {
                     a: AsInputValue::Borrowed(&*pa1),
                     b: AsInputValue::Borrowed(&*pb1),
                     packing: 0,
                 },
-                FusedSpec::AddUnicast(c_for_unicast),
-                FusedSpec::Store(c_for_store),
+                FusedSpec::AddUnicast(c),
+                FusedSpec::Store(c),
             );
             ker.run(m, n, &ops)?;
         }

@@ -17,6 +17,23 @@ def runtime_for_name(name: str):
     check(lib.tract_runtime_for_name(str(name).encode("utf-8"), byref(runtime)))
     return Runtime(runtime)
 
+def _knob_value(value: Union[str, int, float, bool]) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+def set_global_knob(name: str, value: Union[str, int, float, bool]) -> None:
+    """
+    Set knob ``name`` to ``value`` for the whole process.
+
+    The environment variable of the same name and a deployment config (``TRACT_CONFIG``) still
+    win over it, so a deployer can retune what the application chose. Set it before preparing any
+    model: some knobs are read once. A name no knob carries, a value that does not parse as the
+    knob's type, or a second value for a knob already set raises. For a knob that tunes one
+    model, prefer :meth:`RunOptions.knob`. Knob names are not part of the stable API.
+    """
+    check(lib.tract_set_global_knob(str(name).encode("utf-8"), _knob_value(value).encode("utf-8")))
+
 class RunOptions:
     """
     Options for :meth:`Runtime.prepare`.
@@ -30,8 +47,16 @@ class RunOptions:
         runnable = tract.runtime_for_name("metal").prepare(model, options)
     """
 
-    def __init__(self, *, memory_sizing_hints: Optional[Dict[str, int]] = None):
+    def __init__(
+        self,
+        *,
+        memory_sizing_hints: Optional[Dict[str, int]] = None,
+        knobs: Optional[Dict[str, Union[str, int, float, bool]]] = None,
+    ):
         self._memory_sizing_hints = dict(memory_sizing_hints) if memory_sizing_hints else {}
+        self._knobs = {}
+        for name, value in (knobs or {}).items():
+            self.knob(name, value)
 
     def memory_sizing_hint(self, name: str, value: int) -> "RunOptions":
         """
@@ -43,9 +68,21 @@ class RunOptions:
         self._memory_sizing_hints[name] = value
         return self
 
+    def knob(self, name: str, value: Union[str, int, float, bool]) -> "RunOptions":
+        """
+        Set knob ``name`` to ``value`` while the model is prepared. Returns self for chaining.
+
+        Only knobs read at that time are accepted: preparing fails on a name no knob carries, a
+        knob that only takes a process-wide value, one read when the model is loaded, or a value
+        that does not parse as the knob's type. Set a knob read at load with
+        :func:`set_global_knob`. Knob names are not part of the stable API.
+        """
+        self._knobs[name] = _knob_value(value)
+        return self
+
     def to_json(self) -> str:
         """Serialize to the JSON the runtime expects."""
-        return json.dumps({"memory_sizing_hints": self._memory_sizing_hints})
+        return json.dumps({"memory_sizing_hints": self._memory_sizing_hints, "knobs": self._knobs})
 
 class Runtime:
     """

@@ -227,7 +227,11 @@ impl Parameters {
                         &mut *location.read()?,
                     ))?
                 } else {
-                    nnef.proto_model_for_read(&mut *location.read()?)?
+                    match location {
+                        Location::Fs(path) => nnef.proto_model_for_path(path)?,
+                        #[cfg(not(target_family = "wasm"))]
+                        _ => nnef.proto_model_for_read(&mut *location.read()?)?,
+                    }
                 };
                 for (ix, name) in proto_model.doc.graph_def.parameters.iter().enumerate() {
                     #[allow(unused_imports)]
@@ -721,6 +725,13 @@ impl Parameters {
         }
         stage!("incorporate", inference_model -> inference_model, |m:InferenceModel| m.incorporate());
         stage!("type", inference_model -> typed_model, |m:InferenceModel| { let mut m = m.into_typed()?; m.compact()?; Ok(m) });
+        for path in matches.get_many::<String>("link-safetensors").into_iter().flatten() {
+            let source =
+                std::sync::Arc::new(tract_nnef::safetensors::SafetensorsSource::open(path)?);
+            stage!("link-weights", typed_model -> typed_model, move |m: TypedModel| {
+                tract_core::transform::LinkWeights(source.clone()).transform_into(m)
+            });
+        }
         stage!("declutter", typed_model -> typed_model, |mut m:TypedModel| {
             if matches.get_flag("label-wires") {
                 for node in 0..m.nodes().len() {
@@ -759,13 +770,6 @@ impl Parameters {
                 stage!("pulse-to-type", pulsed_model -> typed_model, |m:PulsedModel| m.into_typed());
                 stage!("pulse-declutter", typed_model -> typed_model, |m:TypedModel| m.into_decluttered());
             }
-        }
-        for path in matches.get_many::<String>("link-safetensors").into_iter().flatten() {
-            let source =
-                std::sync::Arc::new(tract_nnef::safetensors::SafetensorsSource::open(path)?);
-            stage!("link-weights", typed_model -> typed_model, move |m: TypedModel| {
-                tract_core::transform::LinkWeights(source.clone()).transform_into(m)
-            });
         }
         let mut transforms: Vec<&str> = matches
             .get_many::<String>("transform")
@@ -1302,6 +1306,7 @@ pub(crate) fn http_client() -> TractResult<reqwest::blocking::Client> {
     let mut root_store = RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
+    #[allow(deprecated)]
     let config =
         ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
             .with_safe_default_protocol_versions()?

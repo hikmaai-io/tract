@@ -4,6 +4,7 @@ use crate::{LibraryName, MetalStream};
 use anyhow::ensure;
 use metal::{MTLSize, NSUInteger};
 use tract_core::internal::*;
+use tract_gpu::ops::clamped_swiglu::GpuClampedSwiGlu;
 use tract_gpu::ops::routing::gate_code;
 use tract_gpu::tensor::DeviceTensor;
 use tract_transformers::ops::moe_ffn::GateMode;
@@ -146,7 +147,36 @@ pub fn dispatch_route_select_f32(
     Ok(())
 }
 
-pub fn dispatch_clamped_swiglu_f32(
+fn is_clamped_swiglu_dt(dt: DatumType) -> bool {
+    matches!(dt, DatumType::F32 | DatumType::F16) || crate::kernels::is_metal_bf16(dt)
+}
+
+fn metal_clamped_swiglu(
+    gate: &DeviceTensor,
+    up: &DeviceTensor,
+    alpha: f32,
+    limit: f32,
+    output: &DeviceTensor,
+) -> TractResult<()> {
+    crate::with_metal_stream(|stream| {
+        dispatch_clamped_swiglu(stream, gate, up, alpha, limit, output)
+    })
+}
+
+crate::register_metal_op!(tract_core::ops::nn::ClampedSwiGlu, |source, node, op| {
+    let facts = source.node_input_facts(node.id)?;
+    Ok(GpuClampedSwiGlu::from_tract_core(
+        op,
+        &facts,
+        "Metal",
+        metal_clamped_swiglu,
+        is_clamped_swiglu_dt,
+    )
+    .map(|op| Box::new(op) as _))
+});
+
+/// `ClampedSwiGlu` of `gate` and `up`, both f32, f16 or bf16 alike, into an f32 `output`.
+pub fn dispatch_clamped_swiglu(
     stream: &MetalStream,
     gate: &DeviceTensor,
     up: &DeviceTensor,
@@ -158,14 +188,16 @@ pub fn dispatch_clamped_swiglu_f32(
     stream.retain_tensor(up);
     stream.retain_tensor(output);
 
-    ensure!(gate.datum_type() == f32::datum_type());
-    ensure!(up.datum_type() == f32::datum_type());
+    let dt = gate.datum_type();
+    ensure!(is_clamped_swiglu_dt(dt));
+    ensure!(up.datum_type() == dt);
     ensure!(output.datum_type() == f32::datum_type());
     ensure!(gate.shape() == up.shape());
     ensure!(gate.shape() == output.shape());
 
     let len = gate.len() as u32;
-    let pipeline = stream.load_pipeline(LibraryName::MoeOps, "clamped_swiglu_f32")?;
+    let kernel = format!("clamped_swiglu_{}", DeviceTensor::tname(dt)?);
+    let pipeline = stream.load_pipeline(LibraryName::MoeOps, &kernel)?;
     let group_width = pipeline.max_total_threads_per_threadgroup().min(256).min(len as u64).max(1);
     let grid_width = (len as u64).div_ceil(group_width);
     let command_buffer = stream.command_buffer();
@@ -186,7 +218,7 @@ pub fn dispatch_clamped_swiglu_f32(
 }
 
 /// Weighted sum of token-major f32 `route_values [T * k, D]` by f32 `route_weights [T * k]`,
-/// `k` routes per token, into an f32 or f16 `output [T, D]`.
+/// `k` routes per token, into an f32, f16 or bf16 `output [T, D]`.
 pub fn dispatch_routed_combine(
     stream: &MetalStream,
     route_values: &DeviceTensor,
@@ -197,17 +229,16 @@ pub fn dispatch_routed_combine(
     let _retained = stream.retain_for_dispatch(&[route_values, route_weights, output]);
     ensure!(route_values.rank() == 2 && route_values.datum_type() == f32::datum_type());
     ensure!(route_weights.rank() == 1 && route_weights.datum_type() == f32::datum_type());
-    ensure!(matches!(output.datum_type(), DatumType::F32 | DatumType::F16));
+    ensure!(
+        matches!(output.datum_type(), DatumType::F32 | DatumType::F16)
+            || crate::kernels::is_metal_bf16(output.datum_type())
+    );
     let d_model = *output.shape().last().context("output has no feature axis")?;
     let token_count = output.shape()[..output.rank() - 1].iter().product::<usize>();
     ensure!(route_values.shape() == [token_count * k, d_model]);
     ensure!(route_weights.shape() == [token_count * k]);
-    let kernel = if output.datum_type() == f32::datum_type() {
-        "routed_combine_f32"
-    } else {
-        "routed_combine_f16"
-    };
-    let pipeline = stream.load_pipeline(LibraryName::MoeOps, kernel)?;
+    let kernel = format!("routed_combine_{}", DeviceTensor::tname(output.datum_type())?);
+    let pipeline = stream.load_pipeline(LibraryName::MoeOps, &kernel)?;
     let total = output.len() as u64;
     let command_buffer = stream.command_buffer();
     command_buffer.encode(|encoder| {

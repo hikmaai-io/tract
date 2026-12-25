@@ -4,8 +4,7 @@ use std::collections::HashSet;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::num::NonZeroU64;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use tract_core::tract_linalg::block_quant::BlockQuantStorage;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -26,6 +25,8 @@ compile_error!(
 use crate::kernels::shaders::{
     EntryPoint, GRID_LIMIT, LayoutKind, ModuleKey, PipelineKey, ShaderDtype,
 };
+use crate::launch_tape::TapeSlot;
+use crate::pipeline::Pipeline;
 use crate::tensor::WgpuTensor;
 
 pub const UNIFORM_ALIGN: u64 = 256;
@@ -36,15 +37,15 @@ const UNIFORM_SLOTS: u64 = 256;
 const UNIFORM_BYTES: u64 = UNIFORM_ALIGN * UNIFORM_SLOTS;
 const WORKGROUP: u32 = 64;
 
-static DISPATCH_CAPTURE: AtomicBool = AtomicBool::new(false);
-
 std::thread_local! {
+    static DISPATCH_CAPTURE: Cell<bool> = const { Cell::new(false) };
     static DISPATCH_LABELS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Record kernel labels passed to [`WgpuQueue::dispatch_grid`]. Off by default.
+/// Record kernel labels passed to [`WgpuQueue::dispatch_grid`] on the calling
+/// thread. Off by default.
 pub fn set_dispatch_capture(on: bool) {
-    DISPATCH_CAPTURE.store(on, Ordering::Relaxed);
+    DISPATCH_CAPTURE.with(|c| c.set(on));
 }
 
 /// Labels recorded since the previous take.
@@ -87,6 +88,34 @@ pub fn with_wgpu_queue<R>(f: impl FnOnce(&WgpuQueue) -> TractResult<R>) -> Tract
     })
 }
 
+/// Compiles the pipelines `run` dispatches to, without dispatching them, so that a later run
+/// does not wait for them. What `run` computes is left undefined: its outputs and any state it
+/// advanced are not to be used. In a browser the pipelines compile concurrently and the future
+/// resolves once they are ready.
+pub async fn compile_pipelines(run: impl FnOnce() -> TractResult<()>) -> TractResult<()> {
+    with_wgpu_queue(|q| q.flush())?;
+    #[cfg(target_arch = "wasm32")]
+    crate::wasm_record::tract_begin_compile();
+    with_wgpu_queue(|q| {
+        q.compiling.set(true);
+        Ok(())
+    })?;
+    let ran = run();
+    let flushed = with_wgpu_queue(|q| {
+        let flushed = q.flush();
+        q.compiling.set(false);
+        flushed
+    });
+    #[cfg(target_arch = "wasm32")]
+    let compiled = wasm_bindgen_futures::JsFuture::from(crate::wasm_record::tract_end_compile())
+        .await
+        .map_err(|e| anyhow!("Compiling pipelines: {e:?}"));
+    ran.and(flushed)?;
+    #[cfg(target_arch = "wasm32")]
+    compiled?;
+    Ok(())
+}
+
 /// Cache behaviour, for the ignored probes: bind groups and pooled buffers
 /// found versus built.
 pub static CACHE_STATS: [std::sync::atomic::AtomicUsize; 5] = [
@@ -101,20 +130,47 @@ fn bump(i: usize) {
     CACHE_STATS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-fn context_slot() -> &'static OnceLock<WgpuContext> {
-    static INSTANCE: OnceLock<WgpuContext> = OnceLock::new();
+fn context_slot() -> &'static Mutex<Option<WgpuContext>> {
+    static INSTANCE: Mutex<Option<WgpuContext>> = Mutex::new(None);
     &INSTANCE
 }
 
 /// Whether this process has created its wgpu context (and so holds a live device).
 pub fn wgpu_context_created() -> bool {
-    context_slot().get().is_some()
+    context_slot().lock().unwrap().is_some()
 }
 
 fn install_context(ctxt: WgpuContext) -> TractResult<WgpuContext> {
     let _ = tract_gpu::device::set_context(Box::new(ctxt.clone()));
-    let _ = context_slot().set(ctxt.clone());
-    Ok(context_slot().get().cloned().unwrap_or(ctxt))
+    *context_slot().lock().unwrap() = Some(ctxt.clone());
+    Ok(ctxt)
+}
+
+/// Drop this thread's queue, then the process wgpu context, so
+/// [`wgpu_context_async`] can build a new device after a loss. Existing GPU
+/// tensors and pipelines are invalid afterward.
+pub fn clear_wgpu_context() {
+    release_thread_queue();
+    *context_slot().lock().unwrap() = None;
+    *tract_gpu::device::DEVICE_CONTEXT.lock().unwrap() = None;
+}
+
+/// Install a fresh context after [`clear_wgpu_context`], replacing the
+/// tract-gpu device slot as well.
+pub fn replace_wgpu_context(ctxt: WgpuContext) -> TractResult<WgpuContext> {
+    let _ = tract_gpu::device::replace_context(Box::new(ctxt.clone()));
+    *context_slot().lock().unwrap() = Some(ctxt.clone());
+    Ok(ctxt)
+}
+
+/// Drop the queue cached on this thread while the thread is still alive, so
+/// its buffers are freed instead of leaked from the TLS destructor.
+fn release_thread_queue() {
+    WGPU_QUEUE.with(|cell| {
+        if let Some(mut queue) = cell.borrow_mut().take() {
+            queue.release_gpu_objects();
+        }
+    });
 }
 
 /// Native: creates the adapter synchronously. Wasm: panics unless
@@ -127,8 +183,8 @@ pub fn wgpu_context() -> WgpuContext {
 /// As [`wgpu_context`], reporting a host with no usable adapter instead of
 /// panicking, which is what `Runtime::check` needs to answer.
 pub fn try_wgpu_context() -> TractResult<WgpuContext> {
-    if let Some(ctxt) = context_slot().get() {
-        return Ok(ctxt.clone());
+    if let Some(ctxt) = context_slot().lock().unwrap().clone() {
+        return Ok(ctxt);
     }
     #[cfg(target_arch = "wasm32")]
     bail!(
@@ -141,8 +197,8 @@ pub fn try_wgpu_context() -> TractResult<WgpuContext> {
         // the tract-gpu and wgpu slots independently, so they could keep different ones.
         static INIT: Mutex<()> = Mutex::new(());
         let _guard = INIT.lock().unwrap();
-        if let Some(ctxt) = context_slot().get() {
-            return Ok(ctxt.clone());
+        if let Some(ctxt) = context_slot().lock().unwrap().clone() {
+            return Ok(ctxt);
         }
         install_context(WgpuContext::new()?)
     }
@@ -151,11 +207,20 @@ pub fn try_wgpu_context() -> TractResult<WgpuContext> {
 /// One-shot async device init. Safe to call from wasm `wasm_bindgen` async
 /// startup; subsequent [`wgpu_context`] calls are free.
 pub async fn wgpu_context_async() -> TractResult<WgpuContext> {
-    if let Some(ctxt) = context_slot().get() {
-        return Ok(ctxt.clone());
+    if let Some(ctxt) = context_slot().lock().unwrap().clone() {
+        return Ok(ctxt);
     }
     let ctxt = WgpuContext::new_async().await?;
     install_context(ctxt)
+}
+
+/// Build a new device and install it after a loss ([`clear_wgpu_context`] first).
+/// Tensors, pipelines and the calling thread's queue from the old device are
+/// dropped. Other threads still holding a queue must not use it.
+pub async fn wgpu_context_rebind() -> TractResult<WgpuContext> {
+    clear_wgpu_context();
+    let ctxt = WgpuContext::new_async().await?;
+    replace_wgpu_context(ctxt)
 }
 
 #[derive(Clone)]
@@ -169,12 +234,12 @@ struct WgpuContextInner {
     shader_f16: bool,
     subgroup_caps: crate::kernels::subgroup::SubgroupCaps,
     modules: RwLock<HashMap<ModuleKey, wgpu::ShaderModule>>,
-    pipelines: RwLock<HashMap<PipelineKey, (Arc<wgpu::ComputePipeline>, u32)>>,
+    pipelines: RwLock<HashMap<PipelineKey, (Arc<Pipeline>, u32)>>,
     /// Keyed by [`ProgramKey`], the pair of hashes of whatever names a
     /// generated program: a frame looks these up once per dispatch, and
     /// formatting a string for each of them was a measurable share of the
     /// host time under wasm.
-    chain_pipelines: RwLock<HashMap<ProgramKey, (Arc<wgpu::ComputePipeline>, u32)>>,
+    chain_pipelines: RwLock<HashMap<ProgramKey, (Arc<Pipeline>, u32)>>,
     layouts: RwLock<HashMap<LayoutKind, (wgpu::BindGroupLayout, wgpu::PipelineLayout)>>,
     bind_groups: Mutex<HashMap<BindGroupKey, (Arc<wgpu::BindGroup>, u32)>>,
     /// Staging buffers for downloads, each with whether a download still
@@ -185,11 +250,12 @@ struct WgpuContextInner {
 }
 
 tract_core::declare_knob!(
-    scopable TRACT_WGPU_FRAME_BUDGET_MB,
+    prepare TRACT_WGPU_FRAME_BUDGET_MB,
     usize,
     256,
     "Megabytes of buffers a frame may allocate before what it recorded so far is submitted, so \
-     later allocations can reuse buffers the frame no longer holds. 0 never submits early."
+     later allocations can reuse buffers the frame no longer holds. 0 never submits early. \
+     Read when a model is prepared."
 );
 
 /// The buffers one pool position has been handed, oldest first.
@@ -202,6 +268,29 @@ type PartitionSet = Vec<Arc<Box<dyn OwnedDeviceTensor>>>;
 type PlanPartitions = (Weak<u64>, Vec<PartitionSet>);
 
 /// Frees a staging buffer when the download holding it ends, however it ends.
+struct QueueSink<'a> {
+    queue: &'a wgpu::Queue,
+    buffer: &'a wgpu::Buffer,
+    piece: Vec<u8>,
+    offset: usize,
+}
+
+impl WeightSink for QueueSink<'_> {
+    fn buffer(&mut self, _remaining: usize) -> TractResult<&mut [u8]> {
+        Ok(&mut self.piece)
+    }
+
+    fn filled(&mut self, len: usize) -> TractResult<()> {
+        ensure!(self.offset.is_multiple_of(4), "Only the last piece of a weight may be unaligned");
+        let padded = len.next_multiple_of(4);
+        self.piece[len..padded].fill(0);
+        self.queue.write_buffer(self.buffer, self.offset as u64, &self.piece[..padded]);
+        with_wgpu_queue(|q| q.count_upload(len as u64))?;
+        self.offset += len;
+        Ok(())
+    }
+}
+
 struct Release(Arc<std::sync::atomic::AtomicBool>);
 
 impl Drop for Release {
@@ -278,6 +367,7 @@ impl WgpuContext {
                 memory_hints: wgpu::MemoryHints::Performance,
                 trace: wgpu::Trace::Off,
                 experimental_features: experimental,
+                default_queue: wgpu::QueueDescriptor { label: None },
             })
             .await
             .map_err(|e| anyhow!("request_device failed: {e}"))
@@ -313,7 +403,7 @@ impl WgpuContext {
             base |= wgpu::Features::TIMESTAMP_QUERY;
         }
 
-        let want = crate::kernels::TRACT_WGPU_SUBGROUPS.get();
+        let want = !crate::kernels::TRACT_DISABLE_WGPU_SUBGROUPS.get();
         #[cfg(target_arch = "wasm32")]
         crate::kernels::subgroup::prepare_wasm_request(want);
 
@@ -413,8 +503,6 @@ impl WgpuContext {
         };
         #[cfg(target_arch = "wasm32")]
         crate::wasm_record::tract_install_record_hooks();
-        #[cfg(not(target_arch = "wasm32"))]
-        ctxt.preload_pipelines()?;
         Ok(ctxt)
     }
 
@@ -456,14 +544,6 @@ impl WgpuContext {
 
     pub fn timestamps(&self) -> bool {
         self.inner.device.features().contains(wgpu::Features::TIMESTAMP_QUERY)
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn preload_pipelines(&self) -> TractResult<()> {
-        for key in crate::kernels::all_pipeline_keys(self.shader_f16()) {
-            let _ = self.pipeline(key);
-        }
-        Ok(())
     }
 
     pub fn layout(
@@ -524,7 +604,7 @@ impl WgpuContext {
     /// Handles come out of the caches behind an `Arc`: on the web backend a
     /// `wgpu` handle clone is two calls into JavaScript, and a frame clones
     /// each dispatch's pipeline and bind group several times over.
-    pub fn pipeline(&self, key: PipelineKey) -> TractResult<Arc<wgpu::ComputePipeline>> {
+    pub fn pipeline(&self, key: PipelineKey) -> TractResult<Arc<Pipeline>> {
         {
             let cache = self.inner.pipelines.read().map_err(|e| anyhow!("{e}"))?;
             if let Some((p, id)) = cache.get(&key) {
@@ -542,17 +622,18 @@ impl WgpuContext {
         let entry = key.entry.name();
         let id = self.next_gpu_id();
         let label = format!("tp{id}");
-        let pipeline =
-            self.inner.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let device = self.inner.device.clone();
+        let pipeline = Pipeline::new(move || {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(&label),
                 layout: Some(&pl),
                 module: &module,
                 entry_point: Some(&entry),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 cache: None,
-            });
+            })
+        });
         LAST_PIPE_ID.with(|c| c.set(id));
-        let pipeline = Arc::new(pipeline);
         cache.insert(key, (pipeline.clone(), id));
         Ok(pipeline)
     }
@@ -565,7 +646,7 @@ impl WgpuContext {
         layout: LayoutKind,
         entry: EntryPoint,
         source: impl FnOnce() -> String,
-    ) -> TractResult<Arc<wgpu::ComputePipeline>> {
+    ) -> TractResult<Arc<Pipeline>> {
         let key = ProgramKey::of(&key);
         {
             let cache = self.inner.chain_pipelines.read().map_err(|e| anyhow!("{e}"))?;
@@ -579,24 +660,27 @@ impl WgpuContext {
             LAST_PIPE_ID.with(|c| c.set(*id));
             return Ok(p.clone());
         }
-        let module = self.inner.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(layout.label()),
-            source: wgpu::ShaderSource::Wgsl(source().into()),
-        });
+        let source = source();
+        let entry = entry.name();
         let (_bgl, pl) = self.layout(layout)?;
         let id = self.next_gpu_id();
         let label = format!("tp{id}");
-        let pipeline =
-            self.inner.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let device = self.inner.device.clone();
+        let pipeline = Pipeline::new(move || {
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(layout.label()),
+                source: wgpu::ShaderSource::Wgsl(source.as_str().into()),
+            });
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(&label),
                 layout: Some(&pl),
                 module: &module,
-                entry_point: Some(&entry.name()),
+                entry_point: Some(&entry),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 cache: None,
-            });
+            })
+        });
         LAST_PIPE_ID.with(|c| c.set(id));
-        let pipeline = Arc::new(pipeline);
         cache.insert(key, (pipeline.clone(), id));
         Ok(pipeline)
     }
@@ -607,7 +691,10 @@ impl WgpuContext {
         buffers: &[&WgpuBuffer],
         uniform: &wgpu::Buffer,
     ) -> TractResult<Arc<wgpu::BindGroup>> {
-        ensure!(kind != LayoutKind::Ingest, "Ingest layout binds a texture; use bind_group_ingest");
+        ensure!(
+            kind != LayoutKind::Ingest && kind != LayoutKind::IngestExternal,
+            "Ingest layouts bind a texture; use bind_group_ingest or bind_group_ingest_external"
+        );
         ensure!(buffers.len() <= 8, "bind group has {} buffers, max 8", buffers.len());
         let mut ids = [0u64; 8];
         for (i, b) in buffers.iter().enumerate() {
@@ -691,6 +778,33 @@ impl WgpuContext {
         })))
     }
 
+    /// Bind an imported external texture for one ingest dispatch. Not cached: every
+    /// import is a new texture that expires with its source.
+    pub fn bind_group_ingest_external(
+        &self,
+        texture: &wgpu::ExternalTexture,
+        output: &wgpu::Buffer,
+        uniform: &wgpu::Buffer,
+    ) -> TractResult<Arc<wgpu::BindGroup>> {
+        let (bgl, _) = self.layout(LayoutKind::IngestExternal)?;
+        let entries = [
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::ExternalTexture(texture),
+            },
+            wgpu::BindGroupEntry { binding: 1, resource: output.as_entire_binding() },
+            uniform_entry(2, uniform),
+        ];
+        let id = self.next_gpu_id();
+        let label = format!("tb{id}");
+        LAST_BG_ID.with(|c| c.set(id));
+        Ok(Arc::new(self.inner.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(&label),
+            layout: &bgl,
+            entries: &entries,
+        })))
+    }
+
     /// Bind a one-shot ingest upload without retaining it in the frame cache.
     pub(crate) fn bind_group_ingest_buffer(
         &self,
@@ -718,14 +832,7 @@ impl WgpuContext {
     /// the queue rather than a buffer mapped at creation, which in the browser would stage a full
     /// copy of a multi-gigabyte weight in the wasm heap.
     pub fn create_storage_buffer(&self, bytes: &[u8]) -> wgpu::Buffer {
-        let buffer = self.inner.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("tract-wgpu-storage"),
-            size: bytes.len().next_multiple_of(4).max(4) as u64,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_SRC
-                | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let buffer = self.new_storage_buffer(bytes.len());
         let whole = bytes.len() & !3;
         if whole > 0 {
             self.inner.queue.write_buffer(&buffer, 0, &bytes[..whole]);
@@ -736,6 +843,35 @@ impl WgpuContext {
             self.inner.queue.write_buffer(&buffer, whole as u64, &tail);
         }
         buffer
+    }
+
+    fn new_storage_buffer(&self, len: usize) -> wgpu::Buffer {
+        self.inner.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("tract-wgpu-storage"),
+            size: len.next_multiple_of(4).max(4) as u64,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    /// A storage buffer holding a named weight, written through the queue a piece at a time:
+    /// the host holds one piece and what the queue stages before its frame budget submits, and
+    /// the weight itself stays unloaded.
+    fn upload_named(&self, named: &NamedStorage) -> TractResult<wgpu::Buffer> {
+        const PIECE: usize = 64 << 20;
+        let len = named.byte_len();
+        let buffer = self.new_storage_buffer(len);
+        let mut sink = QueueSink {
+            queue: &self.inner.queue,
+            buffer: &buffer,
+            piece: vec![0; len.next_multiple_of(4).clamp(4, PIECE)],
+            offset: 0,
+        };
+        named.stream_bytes(&mut sink)?;
+        ensure!(sink.offset == len, "Weight {:?} streamed short", named.name());
+        Ok(buffer)
     }
 
     /// Starts a new allocation sequence. Called when the queue flushes, which
@@ -920,18 +1056,16 @@ impl DeviceContext for WgpuContext {
     }
 
     fn tensor_to_device(&self, tensor: TValue) -> TractResult<Box<dyn OwnedDeviceTensor>> {
-        let view = tensor.view();
         ensure!(
-            DeviceTensor::is_supported_dt(view.datum_type()),
+            DeviceTensor::is_supported_dt(tensor.datum_type()),
             "Tensor of {:?} is not copied. No device buffer can be allocated for it.",
-            view.datum_type(),
+            tensor.datum_type(),
         );
-        if let Some(bqs) = view
-            .tensor
+        if let Some(bqs) = tensor
             .storage_as::<BlockQuantStorage>()
             .filter(|bqs| crate::kernels::matmul_bq::bq_format(bqs.format()).is_some())
         {
-            let shape = view.shape();
+            let shape = tensor.shape();
             let (packed, group) = crate::kernels::matmul_bq::repack_weight(
                 bqs.value().as_bytes(),
                 bqs.format(),
@@ -948,20 +1082,31 @@ impl DeviceContext for WgpuContext {
             with_wgpu_queue(|q| q.count_upload(packed.len() as u64))?;
             return Ok(Box::new(WgpuTensor {
                 buffer,
-                datum_type: view.datum_type(),
+                datum_type: tensor.datum_type(),
                 shape: shape.into(),
-                strides: view.strides().into(),
+                strides: tensor.strides().into(),
                 exotic_fact: Some(Box::new(fact)),
             }));
         }
-        let data_bytes = view.tensor.as_bytes();
-        let buffer = Arc::new(self.wrap_storage(self.create_storage_buffer(data_bytes)));
-        with_wgpu_queue(|q| q.count_upload(data_bytes.len() as u64))?;
+        let buffer = if let Some(named) = tensor.storage_as::<NamedStorage>() {
+            Arc::new(self.wrap_storage(self.upload_named(named)?))
+        } else if let Some(winograd) = tensor.storage_as::<crate::rewrite_rules::WinogradWeights>()
+        {
+            let u = winograd.compute()?;
+            let buffer = Arc::new(self.wrap_storage(self.create_storage_buffer(u.as_bytes())));
+            with_wgpu_queue(|q| q.count_upload(u.as_bytes().len() as u64))?;
+            buffer
+        } else {
+            let data_bytes = tensor.as_bytes();
+            let buffer = Arc::new(self.wrap_storage(self.create_storage_buffer(data_bytes)));
+            with_wgpu_queue(|q| q.count_upload(data_bytes.len() as u64))?;
+            buffer
+        };
         Ok(Box::new(WgpuTensor {
             buffer,
-            datum_type: view.datum_type(),
-            shape: view.shape().into(),
-            strides: view.strides().into(),
+            datum_type: tensor.datum_type(),
+            shape: tensor.shape().into(),
+            strides: tensor.strides().into(),
             exotic_fact: None,
         }))
     }
@@ -1024,9 +1169,10 @@ impl DeviceContext for WgpuContext {
     }
 }
 
+#[derive(Clone)]
 struct Dispatch {
     label: &'static str,
-    pipeline: Arc<wgpu::ComputePipeline>,
+    pipeline: Arc<Pipeline>,
     bind_group: Arc<wgpu::BindGroup>,
     #[allow(dead_code)]
     pipe_id: u32,
@@ -1034,6 +1180,29 @@ struct Dispatch {
     bg_id: u32,
     dynamic_offset: u32,
     groups: [u32; 3],
+}
+
+/// The launches of one run, in order, each with its uniform block.
+pub(crate) struct TapedLaunches {
+    launches: Vec<(Dispatch, Vec<u8>)>,
+    /// Held so that the pool gives their buffers to nothing else.
+    _tensors: Vec<DeviceTensor>,
+    uniform: wgpu::Buffer,
+}
+
+impl std::fmt::Debug for TapedLaunches {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TapedLaunches").field("launches", &self.launches.len()).finish()
+    }
+}
+
+/// A tape being recorded. Bytes crossing between host and device spoil it: a replay launches
+/// kernels only.
+#[derive(Default)]
+struct Recording {
+    launches: Vec<(Dispatch, Vec<u8>)>,
+    tensors: Vec<DeviceTensor>,
+    spoiled: bool,
 }
 
 /// GPU time attributed to one kernel family over a run.
@@ -1068,6 +1237,9 @@ pub(crate) struct ExportSlot {
 
 pub struct WgpuQueue {
     context: WgpuContext,
+    /// Set once GPU objects have been released or leaked, so [`Drop`] does not
+    /// take the uniform buffer a second time.
+    released: Cell<bool>,
     encoder: RefCell<Option<wgpu::CommandEncoder>>,
     pending: RefCell<Vec<Dispatch>>,
     uniform_staging: RefCell<Vec<u8>>,
@@ -1096,14 +1268,24 @@ pub struct WgpuQueue {
     /// Whether an upload was written since the last submission.
     upload_pending: Cell<bool>,
     frame_budget: Cell<Option<u64>>,
+    /// The frame budget, in bytes, of the plan running on this thread, captured
+    /// when it was prepared. Outside a plan the budget comes from the knob.
+    plan_frame_budget: Cell<Option<u64>>,
     frames_submitted: Cell<u64>,
     profile: Cell<bool>,
+    /// Set by [`compile_pipelines`]: dispatches are dropped instead of recorded.
+    compiling: Cell<bool>,
     profiled: RefCell<Vec<(&'static str, u32)>>,
     queries: RefCell<Option<Queries>>,
     uniform: ManuallyDrop<wgpu::Buffer>,
     uniform_cursor: Cell<u64>,
     retained: RefCell<Vec<DeviceTensor>>,
     retained_textures: RefCell<Vec<wgpu::Texture>>,
+    retained_tapes: RefCell<Vec<Arc<TapedLaunches>>>,
+    recording: RefCell<Option<Recording>>,
+    /// What this thread knows of each taped runnable, by the address of its token, which the
+    /// weak reference keeps from being reused.
+    tapes: RefCell<HashMap<usize, (Weak<()>, TapeSlot)>>,
     staging: RefCell<Option<wgpu::Buffer>>,
     pub(crate) ingest: RefCell<Option<IngestSlot>>,
     pub(crate) export_group: RefCell<Option<ExportSlot>>,
@@ -1225,6 +1407,7 @@ impl WgpuQueue {
         });
         Ok(Self {
             context,
+            released: Cell::new(false),
             encoder: RefCell::new(None),
             pending: RefCell::new(vec![]),
             uniform_staging: RefCell::new(vec![]),
@@ -1235,14 +1418,19 @@ impl WgpuQueue {
             frame_bytes: Cell::new(0),
             upload_pending: Cell::new(false),
             frame_budget: Cell::new(None),
+            plan_frame_budget: Cell::new(None),
             frames_submitted: Cell::new(0),
             profile: Cell::new(false),
+            compiling: Cell::new(false),
             profiled: RefCell::new(vec![]),
             queries: RefCell::new(None),
             uniform: ManuallyDrop::new(uniform),
             uniform_cursor: Cell::new(0),
             retained: RefCell::new(vec![]),
             retained_textures: RefCell::new(vec![]),
+            retained_tapes: RefCell::new(vec![]),
+            recording: RefCell::new(None),
+            tapes: RefCell::new(HashMap::new()),
             staging: RefCell::new(None),
             ingest: RefCell::new(None),
             export_group: RefCell::new(None),
@@ -1259,20 +1447,52 @@ impl WgpuQueue {
 
     /// wgpu-core buffer drop takes a TLS snatch lock. Doing that from this
     /// thread-local's destructor panics (`cannot access a Thread Local Storage
-    /// value during or after destruction`). Leak GPU objects; the device lives
-    /// in a process-level `OnceLock` for the rest of the run.
+    /// value during or after destruction`). Leak GPU objects on that path.
+    /// [`clear_wgpu_context`] releases them first, while the thread is alive.
     fn leak_gpu_objects(&mut self) {
+        if self.released.replace(true) {
+            return;
+        }
         std::mem::forget(self.encoder.replace(None));
         std::mem::forget(self.staging.replace(None));
+        std::mem::forget(self.queries.replace(None));
         std::mem::forget(self.ingest.replace(None));
         std::mem::forget(self.export_group.replace(None));
         std::mem::forget(std::mem::take(&mut *self.retained.borrow_mut()));
         std::mem::forget(std::mem::take(&mut *self.retained_textures.borrow_mut()));
+        std::mem::forget(std::mem::take(&mut *self.retained_tapes.borrow_mut()));
+        std::mem::forget(self.recording.replace(None));
+        std::mem::forget(std::mem::take(&mut *self.tapes.borrow_mut()));
         std::mem::forget(std::mem::take(&mut *self.buffer_slots.borrow_mut()));
         std::mem::forget(std::mem::take(&mut *self.partition_sets.borrow_mut()));
         std::mem::forget(std::mem::take(&mut *self.repacked.borrow_mut()));
         unsafe {
             std::mem::forget(ManuallyDrop::take(&mut self.uniform));
+        }
+    }
+
+    /// Drop GPU objects while this thread is still running. [`Drop`] only
+    /// leaks them, because that path also runs during TLS destruction.
+    fn release_gpu_objects(&mut self) {
+        if self.released.replace(true) {
+            return;
+        }
+        drop(self.encoder.borrow_mut().take());
+        self.pending.borrow_mut().clear();
+        drop(self.staging.borrow_mut().take());
+        drop(self.queries.borrow_mut().take());
+        drop(self.ingest.borrow_mut().take());
+        drop(self.export_group.borrow_mut().take());
+        self.retained.borrow_mut().clear();
+        self.retained_textures.borrow_mut().clear();
+        self.retained_tapes.borrow_mut().clear();
+        drop(self.recording.borrow_mut().take());
+        self.tapes.borrow_mut().clear();
+        self.buffer_slots.borrow_mut().clear();
+        self.partition_sets.borrow_mut().clear();
+        self.repacked.borrow_mut().clear();
+        unsafe {
+            drop(ManuallyDrop::take(&mut self.uniform));
         }
     }
 
@@ -1365,6 +1585,7 @@ impl WgpuQueue {
     pub fn count_upload(&self, bytes: u64) -> TractResult<()> {
         self.frame_bytes.set(self.frame_bytes.get() + bytes);
         self.upload_pending.set(true);
+        self.spoil_recording();
         if self.submit_past_budget() {
             self.context.poll_wait()?;
         }
@@ -1375,11 +1596,22 @@ impl WgpuQueue {
         self.repacked.borrow().get(key).cloned()
     }
 
+    /// Whether [`compile_pipelines`] is running a model on this thread.
+    pub(crate) fn compiling(&self) -> bool {
+        self.compiling.get()
+    }
+
     pub fn store_repacked(&self, key: RepackKey, packed: DeviceTensor) {
+        if self.compiling.get() {
+            return;
+        }
         self.repacked.borrow_mut().insert(key, packed);
     }
 
     pub fn retain_tensor(&self, t: &DeviceTensor) {
+        if let Some(recording) = self.recording.borrow_mut().as_mut() {
+            recording.tensors.push(t.clone());
+        }
         self.retained.borrow_mut().push(t.clone());
     }
 
@@ -1436,7 +1668,7 @@ impl WgpuQueue {
     pub fn dispatch(
         &self,
         label: &'static str,
-        pipeline: &Arc<wgpu::ComputePipeline>,
+        pipeline: &Arc<Pipeline>,
         bind_group: &Arc<wgpu::BindGroup>,
         dynamic_offset: u32,
         n_elements: u64,
@@ -1454,7 +1686,7 @@ impl WgpuQueue {
     pub fn dispatch_grid(
         &self,
         label: &'static str,
-        pipeline: &Arc<wgpu::ComputePipeline>,
+        pipeline: &Arc<Pipeline>,
         bind_group: &Arc<wgpu::BindGroup>,
         dynamic_offset: u32,
         groups: [u32; 3],
@@ -1462,10 +1694,7 @@ impl WgpuQueue {
         if groups.contains(&0) {
             return Ok(());
         }
-        if DISPATCH_CAPTURE.load(Ordering::Relaxed) {
-            DISPATCH_LABELS.with(|labels| labels.borrow_mut().push(label));
-        }
-        self.pending.borrow_mut().push(Dispatch {
+        let dispatch = Dispatch {
             label,
             pipeline: pipeline.clone(),
             bind_group: bind_group.clone(),
@@ -1473,15 +1702,82 @@ impl WgpuQueue {
             bg_id: LAST_BG_ID.with(|c| c.get()),
             dynamic_offset,
             groups,
-        });
+        };
+        if let Some(recording) = self.recording.borrow_mut().as_mut() {
+            let at = dynamic_offset as usize;
+            let params = self.uniform_staging.borrow()[at..at + UNIFORM_ALIGN as usize].to_vec();
+            recording.launches.push((dispatch.clone(), params));
+        }
+        self.queue_dispatch(dispatch);
         self.submit_past_budget();
+        Ok(())
+    }
+
+    fn queue_dispatch(&self, dispatch: Dispatch) {
+        if DISPATCH_CAPTURE.with(Cell::get) {
+            DISPATCH_LABELS.with(|labels| labels.borrow_mut().push(dispatch.label));
+        }
+        self.pending.borrow_mut().push(dispatch);
+    }
+
+    /// Runs `f` and tapes the launches it queues on this thread, whether or not it submits them.
+    /// There is no tape when `f` launches nothing or moves bytes between host and device.
+    pub(crate) fn tape_launches<R>(
+        &self,
+        f: impl FnOnce() -> TractResult<R>,
+    ) -> TractResult<(R, Option<TapedLaunches>)> {
+        ensure!(self.recording.borrow().is_none(), "A launch tape is already being recorded");
+        *self.recording.borrow_mut() = Some(Recording::default());
+        let out = f();
+        let recording = self.recording.take().context("The launch tape recording was lost")?;
+        let out = out?;
+        if recording.spoiled || recording.launches.is_empty() {
+            return Ok((out, None));
+        }
+        let taped = TapedLaunches {
+            launches: recording.launches,
+            _tensors: recording.tensors,
+            uniform: self.uniform().clone(),
+        };
+        Ok((out, Some(taped)))
+    }
+
+    fn spoil_recording(&self) {
+        if let Some(recording) = self.recording.borrow_mut().as_mut() {
+            recording.spoiled = true;
+        }
+    }
+
+    pub(crate) fn take_tape_slot(&self, token: &Arc<()>) -> Option<TapeSlot> {
+        self.tapes.borrow_mut().remove(&Arc::as_ptr(token).addr()).map(|(_, slot)| slot)
+    }
+
+    pub(crate) fn set_tape_slot(&self, token: &Arc<()>, slot: TapeSlot) {
+        let slot = (Arc::downgrade(token), slot);
+        self.tapes.borrow_mut().insert(Arc::as_ptr(token).addr(), slot);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tapes_held(&self) -> usize {
+        let tapes = self.tapes.borrow();
+        tapes.values().filter(|(_, slot)| matches!(slot, TapeSlot::Taped(..))).count()
+    }
+
+    /// Queues the launches of `tape` behind the work already pending.
+    pub(crate) fn replay_launches(&self, tape: &Arc<TapedLaunches>) -> TractResult<()> {
+        ensure!(tape.uniform == *self.uniform(), "Launch tape recorded on another thread");
+        for (dispatch, params) in &tape.launches {
+            let dynamic_offset = self.alloc_uniform(params)?;
+            self.queue_dispatch(Dispatch { dynamic_offset, ..dispatch.clone() });
+        }
+        self.retained_tapes.borrow_mut().push(tape.clone());
         Ok(())
     }
 
     /// Submits what the frame recorded once it has allocated or uploaded past its budget, and
     /// says whether it did.
     fn submit_past_budget(&self) -> bool {
-        let budget = match self.frame_budget.get() {
+        let budget = match self.plan_frame_budget.get().or(self.frame_budget.get()) {
             Some(b) => b,
             None => {
                 let b = TRACT_WGPU_FRAME_BUDGET_MB.get() as u64 * (1 << 20);
@@ -1505,6 +1801,12 @@ impl WgpuQueue {
         if pending.is_empty() {
             return;
         }
+        if self.compiling.get() {
+            for d in &pending {
+                d.pipeline.get();
+            }
+            return;
+        }
         if self.profile.get() {
             self.drain_profiled(&pending);
             return;
@@ -1519,7 +1821,7 @@ impl WgpuQueue {
                 timestamp_writes: None,
             });
             for d in &pending {
-                pass.set_pipeline(&d.pipeline);
+                pass.set_pipeline(d.pipeline.get());
                 pass.set_bind_group(0, &*d.bind_group, &[d.dynamic_offset]);
                 pass.dispatch_workgroups(d.groups[0], d.groups[1], d.groups[2]);
             }
@@ -1564,6 +1866,7 @@ impl WgpuQueue {
         dst: &wgpu::Buffer,
         copy_len: u64,
     ) -> TractResult<()> {
+        self.spoil_recording();
         self.upload_uniforms();
         self.drain_pending();
         self.encoder().copy_buffer_to_buffer(src, offset, dst, 0, copy_len);
@@ -1589,7 +1892,7 @@ impl WgpuQueue {
                     end_of_pass_write_index: Some(base + 1),
                 }),
             });
-            pass.set_pipeline(&d.pipeline);
+            pass.set_pipeline(d.pipeline.get());
             pass.set_bind_group(0, &*d.bind_group, &[d.dynamic_offset]);
             pass.dispatch_workgroups(d.groups[0], d.groups[1], d.groups[2]);
         }
@@ -1612,10 +1915,15 @@ impl WgpuQueue {
         self.upload_pending.set(false);
         self.retained.borrow_mut().clear();
         self.retained_textures.borrow_mut().clear();
+        self.retained_tapes.borrow_mut().clear();
         self.uniform_cursor.set(0);
         self.slot_cursor.borrow_mut().clear();
         self.frame_bytes.set(0);
         self.frame_budget.set(None);
+    }
+
+    pub(crate) fn set_plan_frame_budget(&self, bytes: Option<u64>) {
+        self.plan_frame_budget.set(bytes);
     }
 
     /// Submissions so far, early ones included.
@@ -1627,6 +1935,7 @@ impl WgpuQueue {
     pub fn flush(&self) -> TractResult<()> {
         self.submit_frame();
         self.partition_sets.borrow_mut().retain(|_, (plan, _)| plan.strong_count() > 0);
+        self.tapes.borrow_mut().retain(|_, (runnable, _)| runnable.strong_count() > 0);
         self.context.poll_wait()?;
         self.context.trim_bind_groups();
         Ok(())
@@ -1638,6 +1947,7 @@ impl WgpuQueue {
         offset: u64,
         copy_len: u64,
     ) -> TractResult<()> {
+        self.spoil_recording();
         {
             let mut staging = self.staging.borrow_mut();
             let need_new = staging.as_ref().map(|b| b.size() < copy_len).unwrap_or(true);
@@ -1758,7 +2068,7 @@ impl Drop for WgpuQueue {
     }
 }
 
-/// Identifies one blocked-matmul weight packing: the buffer it was read from,
+/// Identifies one weight packing: the buffer it was read from,
 /// where in that buffer, and the shape it was written as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RepackKey {
@@ -1766,6 +2076,16 @@ pub struct RepackKey {
     pub offset: usize,
     pub k: usize,
     pub n: usize,
+    pub layout: RepackLayout,
+}
+
+/// What a packing writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RepackLayout {
+    /// `k x n`, the second matmul operand transposed.
+    Transposed,
+    /// Convolution weights as contiguous 8x8 blocks, see `kernels::coop_conv`.
+    CoopConv { taps: usize },
 }
 
 #[derive(Clone)]

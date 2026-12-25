@@ -2,7 +2,8 @@ use std::fmt::Debug;
 use std::marker::PhantomData;
 
 use tract_data::TractResult;
-use tract_data::internal::TensorView;
+use tract_data::internal::ensure;
+use tract_data::internal::{TensorView, TensorViewMut};
 
 use crate::frame::element_wise_helper::TempBuffer;
 use crate::{BinFn, LADatum};
@@ -145,10 +146,23 @@ where
     fn nr() -> usize;
     fn run(a: &mut [T], b: &[T]);
     fn bin() -> Box<BinFn> {
-        Box::new(|a: &mut TensorView, b: &TensorView| {
-            let a_slice = a.as_slice_mut()?;
-            let b_slice = b.as_slice()?;
-            UnicastImpl::<Self, T>::new().run(a_slice, b_slice)
+        Box::new(|a: &mut TensorViewMut, b: &TensorView| {
+            let a = a.as_slice_mut::<T>()?;
+            let b = b.as_slice::<T>()?;
+            if a.is_empty() {
+                return Ok(());
+            }
+            ensure!(
+                !b.is_empty() && a.len().is_multiple_of(b.len()),
+                "unicast: {} items are not whole rows of {}",
+                a.len(),
+                b.len()
+            );
+            let kernel = UnicastImpl::<Self, T>::new();
+            for row in a.chunks_mut(b.len()) {
+                kernel.run(row, b)?;
+            }
+            Ok(())
         })
     }
 }
@@ -175,8 +189,8 @@ where
             let mut buffers = buffers.borrow_mut();
             buffers.0.ensure(nr * T::datum_type().size_of(), alignment_bytes);
             buffers.1.ensure(nr * T::datum_type().size_of(), alignment_bytes);
-            let tmp_a = std::slice::from_raw_parts_mut(buffers.0.buffer as *mut T, nr);
-            let tmp_b = std::slice::from_raw_parts_mut(buffers.1.buffer as *mut T, nr);
+            let tmp_a = std::slice::from_raw_parts_mut(buffers.0.as_mut_ptr() as *mut T, nr);
+            let tmp_b = std::slice::from_raw_parts_mut(buffers.1.as_mut_ptr() as *mut T, nr);
             let mut compute_via_temp_buffer = |a: &mut [T], b: &[T]| {
                 tmp_a[..a.len()].copy_from_slice(a);
                 tmp_b[..b.len()].copy_from_slice(b);
@@ -257,10 +271,10 @@ pub mod test {
         crate::setup_test_logger();
         let vec_a: Vec<T> = a.iter().copied().map(|x| x.as_()).collect();
         // We allocate a tensor to ensure allocation is done with alignement
-        let mut a = unsafe { Tensor::from_slice_align(vec_a.as_slice(), vector_size()).unwrap() };
+        let mut a = Tensor::from_slice_align(vec_a.as_slice(), vector_size()).unwrap();
         let vec_b: Vec<T> = b.iter().copied().map(|x| x.as_()).collect();
         // We allocate a tensor to ensure allocation is done with alignement
-        let b = unsafe { Tensor::from_slice_align(vec_b.as_slice(), vector_size()).unwrap() };
+        let b = Tensor::from_slice_align(vec_b.as_slice(), vector_size()).unwrap();
         crate::frame::unicast::test::test_unicast::<K, _>(
             a.try_as_plain_ram_mut().unwrap().as_slice_mut::<T>().unwrap(),
             b.try_as_plain_ram().unwrap().as_slice::<T>().unwrap(),

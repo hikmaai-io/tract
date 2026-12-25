@@ -11,6 +11,7 @@ use crate::ops::array::PadMode;
 use crate::ops::binary::TypedBinOp;
 use crate::ops::cast::cast;
 use crate::ops::cnn::PaddingSpec::*;
+use crate::ops::cnn::Patch;
 use crate::ops::cnn::conv::block_quant::{BlockQuantIntoShape, SplitGroupBlockQuant};
 use crate::ops::cnn::conv::lazy_im2col::LazyIm2Col;
 use crate::ops::cnn::conv::lazy_im2col::LazyIm2colParams;
@@ -36,19 +37,55 @@ use crate::ops::nn::{BaseDataShape, DataFormat, DataShape};
 use tract_linalg::mmm::{MMMInputFormat, MatMatMul, Query};
 use tract_linalg::pack::{PackedFormat, PackedI8K4};
 
-#[derive(Debug, Clone, new, Hash, PartialEq, Eq)]
+/// Convolution of `input` by `kernel`, plus `bias`. Quantized convolutions take six more
+/// inputs: the zero points and scales of the input, the kernel and the output.
+///
+/// The type fields follow [`EinSum`]'s:
+/// - `compute_dt` is the accumulation type; `None` leaves it to
+///   [`crate::ops::default_compute_dt`]: the input type for floats, i32 when quantized. Only that
+///   default is implemented, so an explicit value must match it.
+/// - `out_dt` is the output type: the input type for floats. When quantized, either the i32
+///   accumulator (the output quantization inputs are then ignored) or a quantized type, whose
+///   parameters are ignored in favour of the output quantization inputs.
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub struct Conv {
     pub pool_spec: PoolSpec,
     pub kernel_fmt: KernelFormat,
     pub group: usize,
-    // None -> floats
-    // Some(I32) -> output is I32 (use quantized kernels, but output will be i32). last 2 Q inputs
-    // are ignored
-    // Some(QXX) -> quantized XX, but parameters are ignored (I8, U8, or I32) in favor of last 2 Q inputs
-    pub q_params: Option<DatumType>,
+    pub compute_dt: Option<DatumType>,
+    pub out_dt: DatumType,
+    pub quantized: bool,
 }
 
 impl Conv {
+    /// A float convolution producing `out_dt`, its input type, with the compute type
+    /// unspecified.
+    pub fn with_default_compute(
+        pool_spec: PoolSpec,
+        kernel_fmt: KernelFormat,
+        group: usize,
+        out_dt: DatumType,
+    ) -> Conv {
+        Conv { pool_spec, kernel_fmt, group, compute_dt: None, out_dt, quantized: false }
+    }
+
+    /// A quantized convolution, accumulating in i32 and producing `out_dt`.
+    pub fn newq(
+        pool_spec: PoolSpec,
+        kernel_fmt: KernelFormat,
+        group: usize,
+        out_dt: DatumType,
+    ) -> Conv {
+        Conv {
+            pool_spec,
+            kernel_fmt,
+            group,
+            compute_dt: Some(i32::datum_type()),
+            out_dt,
+            quantized: true,
+        }
+    }
+
     pub fn input_channels(&self) -> usize {
         self.pool_spec.input_channels
     }
@@ -172,10 +209,10 @@ impl Conv {
         name: &str,
         wires: &[OutletId],
     ) -> TractResult<TVec<OutletId>> {
-        ensure!(self.q_params.is_some());
+        ensure!(self.quantized);
         use crate::ops::matmul::quant as qmm;
 
-        let c_dt = self.q_params.unwrap();
+        let c_dt = self.out_dt;
         let &[mut x, mut kernel, bias, mut x0, x_scale, mut k0, mut k_scale, y0, y_scale] = wires
         else {
             bail!("Wrong number of inputs")
@@ -459,7 +496,27 @@ impl Conv {
         let mut geo = geo.to_concrete(&input_shape)?.into_owned();
         let mut input_shape: DataShape = self.pool_spec.data_format.shape(input_shape.into())?;
         let padding = self.pool_spec.computed_padding(input_shape.hw_dims());
-        if padding.iter().any(|axis| axis.pad_before != 0 || axis.pad_after != 0) {
+        let padded = padding.iter().any(|axis| axis.pad_before != 0 || axis.pad_after != 0);
+        let taps = geo.patch.standard_layout_data_field.len();
+        let r = mmm.packings()[packing].1.r();
+        // x86 and Apple cores gain from the unpadded read even on aliasing planes.
+        let aliasing =
+            !cfg!(any(target_arch = "x86", target_arch = "x86_64", target_vendor = "apple"))
+                && geo.patch.spec.strides.iter().all(|&s| s == 1)
+                && unpadded_planes_alias(
+                    &tract_linalg::cache::cache_info(),
+                    input_shape.c_stride() * x_fact.datum_type.size_of(),
+                    self.input_channels() / self.group,
+                );
+        let axis_tap_masks =
+            if padded && taps <= 64 && r <= 64 && !x_fact.datum_type.is_quantized() && !aliasing {
+                let masks = axis_tap_masks(&geo.patch);
+                Some(masks).filter(|masks| mostly_interior(masks, taps, r))
+            } else {
+                None
+            };
+        let masked = axis_tap_masks.is_some();
+        if padded && !masked {
             let mut pads = vec![(0, 0); x_fact.rank()];
             for (ix, ax) in padding.iter().enumerate() {
                 pads[input_shape.h_axis() + ix] = (ax.pad_before, ax.pad_after);
@@ -508,7 +565,24 @@ impl Conv {
                 )
             })?
             .clone();
-        let params = LazyIm2colParams { packer, n_byte_offsets, k_byte_offsets };
+        let axis_tap_masks = axis_tap_masks.unwrap_or_default();
+        let all = u64::MAX >> (64 - taps.clamp(1, 64));
+        let axis_interior = axis_tap_masks
+            .iter()
+            .map(|axis| {
+                let start = axis.iter().position(|m| *m == all).unwrap_or(axis.len());
+                let end = axis.iter().rposition(|m| *m == all).map_or(start, |e| e + 1);
+                start..end.max(start)
+            })
+            .collect();
+        let params = LazyIm2colParams {
+            packer,
+            n_byte_offsets,
+            k_byte_offsets,
+            taps,
+            axis_tap_masks,
+            axis_interior,
+        };
         let x = model.wire_node(
             format!("{name}.lazyIm2col"),
             LazyIm2Col { params: Arc::new(params), group: self.group, group_stride_bytes },
@@ -692,7 +766,7 @@ impl Conv {
     /// per output point, a stride along W of at most `MAX_DIRECT_SPATIAL_W_STRIDE`, the kernels it
     /// needs, and an output row of at least `MIN_DIRECT_SPATIAL_W` points.
     fn can_direct_spatial(&self, input_fact: &TypedFact) -> bool {
-        if self.q_params.is_some()
+        if self.quantized
             || input_fact.datum_type != f32::datum_type()
             || self.pool_spec.data_format != crate::ops::nn::DataFormat::NCHW
             || self.group != 1
@@ -755,6 +829,84 @@ impl Conv {
         Ok(model.wire_node(name, op, &[x, kernel[0], bias])?[0])
     }
 
+    /// The Winograd F(2,3) form of this convolution, in f16 transforms and f16 products, when it
+    /// is f16 with an f16 or unspecified compute type, NCHW, group 1, batch 1, 3x3,
+    /// unit stride and dilation, symmetric padding, with constant kernel and bias, enough channels
+    /// and output points for the transforms to pay, and an f16 matrix kernel on this host.
+    fn winograd_f16(
+        &self,
+        model: &TypedModel,
+        node: &TypedNode,
+    ) -> TractResult<Option<super::WinogradF16Conv>> {
+        let input_fact = model.outlet_fact(node.inputs[0])?;
+        let spec = &self.pool_spec;
+        if self.quantized
+            || self.group != 1
+            || input_fact.datum_type != f16::datum_type()
+            || self.out_dt != f16::datum_type()
+            || self.compute_dt.is_some_and(|dt| dt != f16::datum_type())
+            || !matches!(spec.data_format, DataFormat::NCHW | DataFormat::CHW)
+            || spec.kernel_shape.as_slice() != [3, 3]
+            || spec.strides().as_ref() != [1, 1]
+            || spec.dilations().as_ref() != [1, 1]
+            || TRACT_DISABLE_WINOGRAD_F16.get()
+        {
+            return Ok(None);
+        }
+        let Some(shape) = input_fact.shape.as_concrete() else { return Ok(None) };
+        let (ci, co) = (self.input_channels(), self.output_channels());
+        let data = spec.data_format.shape(shape)?;
+        let pads = spec.computed_padding(data.hw_dims());
+        if data.n().is_some_and(|n| *n != 1)
+            || pads.iter().any(|p| p.pad_before != p.pad_after || p.pad_before > 2)
+            || pads.iter().any(|p| p.convoluted == 0)
+            || ci * co < MIN_WINOGRAD_CHANNEL_PRODUCT
+            || data.hw_dims().iter().product::<usize>() < MIN_WINOGRAD_POINTS
+        {
+            return Ok(None);
+        }
+        let geo = tract_linalg::winograd_f16::Geometry {
+            in_h: data.hw_dims()[0],
+            in_w: data.hw_dims()[1],
+            pad_h: pads[0].pad_before,
+            pad_w: pads[1].pad_before,
+            out_h: pads[0].convoluted,
+            out_w: pads[1].convoluted,
+        };
+        if !tract_linalg::winograd_f16::WinogradF16Conv::supported((ci, co), &geo) {
+            return Ok(None);
+        }
+        let konst = |ix: usize| model.outlet_fact(node.inputs[ix]).map(|f| f.konst.clone());
+        let (Some(kernel), Some(bias)) = (konst(1)?, konst(2)?) else { return Ok(None) };
+        if !kernel.is_plain() || !bias.is_plain() {
+            return Ok(None);
+        }
+        let Ok(kernel) = kernel.cast_to::<f32>() else { return Ok(None) };
+        let Ok(kernel) = kernel.to_plain_array_view::<f32>() else { return Ok(None) };
+        let kernel = match self.kernel_fmt {
+            KernelFormat::OIHW => kernel,
+            KernelFormat::HWIO => kernel.permuted_axes(vec![3, 2, 0, 1]),
+            KernelFormat::OHWI => kernel.permuted_axes(vec![0, 3, 1, 2]),
+        };
+        let kernel: Vec<f32> = kernel.iter().copied().collect();
+        let Ok(bias) = bias.cast_to::<f32>() else { return Ok(None) };
+        let Ok(bias) = bias.try_as_plain_ram() else { return Ok(None) };
+        let Ok(bias) = bias.as_slice::<f32>() else { return Ok(None) };
+        if bias.len() != co {
+            return Ok(None);
+        }
+        let Ok(plan) = tract_linalg::winograd_f16::WinogradF16Conv::new(
+            &kernel,
+            bias,
+            (ci, co),
+            geo,
+            TRACT_WINOGRAD_BLOCK_KIB.get().max(1) << 10,
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some(super::WinogradF16Conv { plan: Arc::new(plan), geo, co }))
+    }
+
     /// Eligibility for the direct register-blocked conv (see `blocked.rs`):
     /// f32 NCHW, kernel width 1 (extent on H only), unit stride/dilation on the
     /// contiguous W axis, grouped with a *small* number of out-channels per group
@@ -773,7 +925,7 @@ impl Conv {
         if !enabled {
             return None;
         }
-        if self.q_params.is_some() {
+        if self.quantized {
             return None;
         }
         if input_fact.datum_type != f32::datum_type() {
@@ -906,15 +1058,18 @@ impl Conv {
                 .with_extra_axis_occurency('I', InOut::In(1), 1)?;
 
             let bias_fact = input_facts[2];
-            let wire = if self.q_params.is_some() {
+            let wire = if self.quantized {
                 if bias_fact.rank() == 1 {
                     axes = axes.linking('O', (InOut::In(2), 0))?;
                 }
-                let op = EinSum { axes, operating_dt: i32::datum_type(), q_params: self.q_params };
+                let op = EinSum::newq(axes, i32::datum_type(), self.out_dt);
                 patch.wire_node(format!("{name}.einsum"), op, &taps)?[0]
             } else {
                 axes = axes.remove_slot(InOut::In(2))?;
-                let op = EinSum { axes, operating_dt: input_facts[0].datum_type, q_params: None };
+                let op = EinSum {
+                    compute_dt: self.compute_dt,
+                    ..EinSum::with_default_compute(axes, self.out_dt)
+                };
                 let mut wire = patch.wire_node(format!("{name}.einsum"), op, &taps[0..2])?[0];
 
                 if !bias_fact.konst.as_ref().map(|f| f.is_zero()).transpose()?.unwrap_or(false) {
@@ -984,7 +1139,7 @@ impl Conv {
         model: &TypedModel,
         node: &TypedNode,
     ) -> TractResult<Option<TypedModelPatch>> {
-        rule_if!(self.q_params.is_none());
+        rule_if!(!self.quantized);
         rule_if!(self.group == 1);
         rule_if_let!(&[succ_outlet] = &*node.outputs[0].successors);
         let succ = model.node(succ_outlet.node);
@@ -1090,6 +1245,11 @@ impl EvalOp for Conv {
     op_out_of_plan!();
 
     fn eval(&self, _ctx: &EvalContext, inputs: TVec<TValue>) -> TractResult<TVec<TValue>> {
+        if inputs[0].datum_type() == DatumType::BF16 {
+            return crate::ops::cast::eval_op_bf16_through_f32(inputs, |inputs| {
+                self.eval(_ctx, inputs)
+            });
+        }
         let mut model = TypedModel::default();
         let wire: TVec<OutletId> = inputs
             .iter()
@@ -1097,7 +1257,7 @@ impl EvalOp for Conv {
             .map(|(ix, v)| model.add_source(format!("source.{ix}"), v.datum_type().fact(v.shape())))
             .collect::<TractResult<_>>()?;
         let wire = unsafe {
-            if self.q_params.is_some() {
+            if self.quantized {
                 self.wire_as_quant_im2col(&mut model, "im2col-adhoc", &wire)?
             } else {
                 self.wire_as_im2col_pair(&mut model, "im2col-adhoc", &wire)?
@@ -1110,13 +1270,20 @@ impl EvalOp for Conv {
 
 impl TypedOp for Conv {
     fn output_facts(&self, inputs: &[&TypedFact]) -> TractResult<TVec<TypedFact>> {
-        ensure!(self.q_params.is_some() || inputs[0].datum_type.is_float());
-        let q_inputs = if self.q_params.is_some() { 6 } else { 0 };
+        ensure!(self.quantized || inputs[0].datum_type.is_float());
+        let default_compute_dt =
+            crate::ops::default_compute_dt(inputs.iter().copied(), self.quantized)?;
+        ensure!(
+            self.compute_dt.is_none_or(|dt| dt == default_compute_dt),
+            "Convolution computes in {default_compute_dt:?}, got compute_dt {:?}",
+            self.compute_dt
+        );
+        let q_inputs = if self.quantized { 6 } else { 0 };
         ensure!(inputs[1].datum_type.is_number() || self.kernel_fmt == KernelFormat::OIHW);
         if inputs.len() != 3 + q_inputs {
             bail!("Wrong number of inputs: expected {} got {}", 3 + q_inputs, inputs.len());
         }
-        if self.q_params.is_some() {
+        if self.quantized {
             ensure!(inputs[2].datum_type == i32::datum_type());
             ensure!(inputs[3].datum_type == i32::datum_type());
             ensure!(inputs[4].datum_type.is_float());
@@ -1149,14 +1316,18 @@ impl TypedOp for Conv {
             inputs[2]
         );
         let mut fact = self.pool_spec.output_facts(inputs)?.remove(0);
-        if let Some(dt) = self.q_params {
-            fact.datum_type = dt;
-        } else {
+        if !self.quantized {
             ensure!(
                 inputs[1].is_exotic() || inputs[0].datum_type == inputs[1].datum_type,
                 "Convolution input, weights and bias must have the same type, got {inputs:?}",
-            )
+            );
+            ensure!(
+                self.out_dt == inputs[0].datum_type,
+                "Float convolution out_dt must be its input type, got {:?} for {inputs:?}",
+                self.out_dt
+            );
         }
+        fact.datum_type = self.out_dt;
         Ok(tvec!(fact))
     }
 
@@ -1191,7 +1362,7 @@ impl TypedOp for Conv {
                     .linking(repr, (InOut::Out(0), ix + h_axis))?;
             }
         }
-        if self.q_params.is_some() {
+        if self.quantized {
             for (qp_ix, qp) in inputs.iter().enumerate().skip(3) {
                 if qp.rank() == 1 {
                     axes = match qp_ix {
@@ -1256,31 +1427,6 @@ impl TypedOp for Conv {
         )))
     }
 
-    /// Depthwise convs run faster channel-last (channel-inner vectorised path),
-    /// so they advertise a c-to-last axis move on their input. `ChangeAxes`
-    /// applies it only if the whole graph can carry the layout — the format
-    /// swap is absorbed by `Conv::change_axes` and moves fold into neighbours;
-    /// when propagation is blocked (locked interfaces, ops without
-    /// `change_axes`), nothing changes. Below 16 channels the channel-inner
-    /// path cannot fill a vector, so W-inner stays the better default. Hosts
-    /// without a `depthwise_c_f32` kernel get no suggestion: their channel-last
-    /// path is scalar.
-    fn suggested_axis_changes(&self) -> TractResult<TVec<(InOut, AxisOp)>> {
-        if tract_linalg::routines::depthwise_c_f32().is_none() {
-            return Ok(tvec!());
-        }
-        let fmt = self.pool_spec.data_format;
-        let depthwise = self.group > 1
-            && self.group == self.input_channels()
-            && self.group == self.output_channels();
-        if !depthwise || self.q_params.is_some() || self.input_channels() < 16 || fmt.c_is_last() {
-            return Ok(tvec!());
-        }
-        let rank = self.pool_spec.rank() + 1 + fmt.has_n() as usize;
-        let c_axis = if fmt.has_n() { 1 } else { 0 };
-        Ok(tvec!((InOut::In(0), AxisOp::Move(c_axis, rank - 1))))
-    }
-
     fn change_axes(
         &self,
         model: &TypedModel,
@@ -1291,10 +1437,7 @@ impl TypedOp for Conv {
         rule_if!(io != InOut::In(1));
         if io == InOut::In(2) {
             rule_if!(matches!(change, AxisOp::Rm(_)));
-            return Ok(Some(AxisChangeConsequence {
-                substitute_op: Some(Box::new(self.clone())),
-                wire_changes: tvec!(),
-            }));
+            return Ok(Some(AxisChangeConsequence::substitute(self.clone())));
         }
         let full_input_shape = model.outlet_fact(node.inputs[0])?.shape.to_tvec();
         let shape = self.pool_spec.data_format.shape(full_input_shape.clone())?;
@@ -1302,26 +1445,18 @@ impl TypedOp for Conv {
         // one is the inverse of disposing of it: the format gains its n.
         if shape.n_axis().is_none() && change == &AxisOp::Add(0) {
             let op = Conv { pool_spec: self.pool_spec.with_n_axis(), ..self.clone() };
-            return Ok(Some(AxisChangeConsequence {
-                substitute_op: Some(Box::new(op)),
-                wire_changes: tvec!(
-                    (InOut::In(0), change.clone()),
-                    (InOut::Out(0), change.clone())
-                ),
-            }));
+            return Ok(Some(
+                AxisChangeConsequence::substitute(op).wire_in(0, change).wire_out(0, change),
+            ));
         }
         // remove n
         if let Some(n) = shape.n_axis() {
             assert_eq!(n, 0);
             if change == &AxisOp::Rm(n) {
                 let op = Conv { pool_spec: self.pool_spec.dispose_n_axis(), ..self.clone() };
-                return Ok(Some(AxisChangeConsequence {
-                    substitute_op: Some(Box::new(op)),
-                    wire_changes: tvec!(
-                        (InOut::In(0), change.clone()),
-                        (InOut::Out(0), change.clone())
-                    ),
-                }));
+                return Ok(Some(
+                    AxisChangeConsequence::substitute(op).wire_in(0, change).wire_out(0, change),
+                ));
             }
             rule_if!(change.transform_axis(n).map(|axis| axis == 0).unwrap_or(false));
         }
@@ -1339,13 +1474,9 @@ impl TypedOp for Conv {
         if *change == axis_move {
             let mut new_op = self.clone();
             new_op.pool_spec.data_format = new_format;
-            return Ok(Some(AxisChangeConsequence {
-                substitute_op: Some(Box::new(new_op)),
-                wire_changes: tvec!(
-                    (InOut::In(0), change.clone()),
-                    (InOut::Out(0), change.clone())
-                ),
-            }));
+            return Ok(Some(
+                AxisChangeConsequence::substitute(new_op).wire_in(0, change).wire_out(0, change),
+            ));
         }
         // geo axis manips
         rule_if!(!model.node_input_facts(node.id)?[1].is_exotic());
@@ -1372,14 +1503,12 @@ impl TypedOp for Conv {
         };
         let pool_spec = self.pool_spec.change_geo_axes(&geo_adjusted)?;
         let new_op = Conv { pool_spec, ..self.clone() };
-        Ok(Some(AxisChangeConsequence {
-            substitute_op: Some(Box::new(new_op)),
-            wire_changes: tvec!(
-                (InOut::In(0), change.clone()),
-                (InOut::In(1), kernel_adjusted),
-                (InOut::Out(0), change.clone())
-            ),
-        }))
+        Ok(Some(
+            AxisChangeConsequence::substitute(new_op)
+                .wire_in(0, change)
+                .wire_in(1, &kernel_adjusted)
+                .wire_out(0, change),
+        ))
     }
 
     fn codegen(
@@ -1388,14 +1517,33 @@ impl TypedOp for Conv {
         node: &TypedNode,
     ) -> TractResult<Option<TypedModelPatch>> {
         let input_fact = model.outlet_fact(node.inputs[0])?;
+        if input_fact.datum_type == DatumType::BF16 {
+            let f32_op = Conv {
+                compute_dt: Some(f32::datum_type()),
+                out_dt: f32::datum_type(),
+                ..self.clone()
+            };
+            return crate::ops::cast::wire_bf16_through_f32(model, node, f32_op, &[]).map(Some);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if let Some(patch) = super::ocr_winograd_avx2::try_wire(self, model, node, input_fact)? {
+            return Ok(Some(patch));
+        }
         unsafe {
-            if self.q_params.is_some() {
+            if self.quantized {
                 let mut patch = TypedModelPatch::new("quantized-codegen");
                 let inputs = patch.taps(model, &node.inputs)?;
                 let wire = self
                     .wire_as_quant_im2col(&mut patch, &node.name, &inputs)
                     .context("in wire_as_quant_im2col")?;
                 patch.shunt_outside(model, node.id.into(), wire[0])?;
+                patch.obliterate(node.id)?;
+                Ok(Some(patch))
+            } else if let Some(op) = self.winograd_f16(model, node)? {
+                let mut patch = TypedModelPatch::new("winograd-f16");
+                let input = patch.tap_model(model, node.inputs[0])?;
+                let wire = patch.wire_node(&node.name, op, &[input])?[0];
+                patch.shunt_outside(model, OutletId::new(node.id, 0), wire)?;
                 patch.obliterate(node.id)?;
                 Ok(Some(patch))
             } else if let Some(op) = self.try_blocked_conv(input_fact) {
@@ -1460,6 +1608,67 @@ impl TypedOp for Conv {
     as_op!();
 }
 
+/// Per spatial axis and output coordinate along it, the kernel taps whose input coordinate on
+/// that axis lands inside the unpadded input, tap `t` as bit `t`. At most 64 taps.
+fn axis_tap_masks(patch: &Patch) -> Vec<Vec<u64>> {
+    let input = &patch.spec.input_shape;
+    let strides = &patch.spec.strides;
+    (0..patch.output_shape.len())
+        .map(|ax| {
+            (0..patch.output_shape[ax])
+                .map(|o| {
+                    patch.data_field.outer_iter().enumerate().fold(0u64, |mask, (t, rel)| {
+                        let at = (o * strides[ax]) as isize + rel[ax];
+                        mask | (((at >= 0 && at < input[ax] as isize) as u64) << t)
+                    })
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Whether at most a quarter of the `r`-wide panels over the output points of `axis_tap_masks`
+/// have a point with a tap outside the input. Border panels take a checked gather, so a small
+/// feature map, all border, gathers faster from a padded copy, which is cheap at that size.
+fn mostly_interior(axis_tap_masks: &[Vec<u64>], taps: usize, r: usize) -> bool {
+    use crate::ops::cnn::conv::lazy_im2col::point_tap_masks;
+    let points: usize = axis_tap_masks.iter().map(|axis| axis.len()).product();
+    let mut masks = vec![0u64; r];
+    let panels = points.div_ceil(r);
+    let border = (0..panels)
+        .filter(|p| {
+            let range = p * r..((p + 1) * r).min(points);
+            point_tap_masks(axis_tap_masks, taps, range.clone(), &mut masks[..range.len()])
+        })
+        .count();
+    border * 4 <= panels
+}
+
+/// Whether a stride-1 lazy im2col gathering `channels` channel planes `plane_bytes` apart straight
+/// from the unpadded input would thrash the L2, making the padded copy, whose planes are not page
+/// multiples, the better source. Each panel reads every plane at the same in-page offset, so
+/// page-multiple planes compete for the same L2 sets. The threshold is `l2 / alignment` channels,
+/// the alignment being the largest power of two dividing the plane, capped by the L1 way span
+/// (planes colliding in L1 too halve what L2 must hold) and at least a page. Without a detected
+/// L1 and L2 geometry the threshold is `TRACT_LAZY_IM2COL_ALIAS_MIN_CHANNELS` (32, which covers a
+/// 256 KiB L2).
+fn unpadded_planes_alias(
+    cache: &tract_linalg::cache::CacheInfo,
+    plane_bytes: usize,
+    channels: usize,
+) -> bool {
+    if plane_bytes == 0 || !plane_bytes.is_multiple_of(4096) {
+        return false;
+    }
+    if cache.l1_data == 0 || cache.l1_data_ways == 0 || cache.l2 == 0 {
+        let min = TRACT_LAZY_IM2COL_ALIAS_MIN_CHANNELS.get();
+        return min > 0 && channels >= min;
+    }
+    let way_span = cache.l1_data / cache.l1_data_ways;
+    let shared_alignment = (plane_bytes & plane_bytes.wrapping_neg()).min(way_span).max(4096);
+    channels >= cache.l2 / shared_alignment
+}
+
 /// Default minimum kernel volume for picking LazyIm2col over eager Im2col.
 ///
 /// LazyIm2col has per-output-position gather indirection overhead; eager Im2col has
@@ -1482,36 +1691,63 @@ const MAX_DIRECT_SPATIAL_K: usize = 64;
 /// reads its inputs one point at a time, where im2col packs each input once.
 const MAX_DIRECT_SPATIAL_W_STRIDE: usize = 2;
 
+/// Smallest `input channels x output channels` for which Winograd's input and output transforms
+/// cost less than the multiplications they save.
+const MIN_WINOGRAD_CHANNEL_PRODUCT: usize = 1024;
+
+/// Fewest input points a Winograd convolution takes.
+const MIN_WINOGRAD_POINTS: usize = 4096;
+
 crate::declare_knob!(
-    scopable TRACT_DISABLE_DIRECT_SPATIAL,
+    prepare TRACT_WINOGRAD_BLOCK_KIB,
+    usize,
+    512,
+    "Working set, in KiB, of a block of tile rows of a Winograd convolution: the transformed input and the products."
+);
+
+crate::declare_knob!(
+    prepare TRACT_DISABLE_WINOGRAD_F16,
+    bool,
+    false,
+    "Disable the Winograd F(2,3) f16 convolution, falling back to im2col and a matrix product."
+);
+
+crate::declare_knob!(
+    prepare TRACT_DISABLE_DIRECT_SPATIAL,
     bool,
     false,
     "Disable the direct spatial convolution, falling back to im2col and a matrix product."
 );
 
 crate::declare_knob!(
-    scopable TRACT_ENABLE_BLOCKED_CONV,
+    prepare TRACT_ENABLE_BLOCKED_CONV,
     bool,
     false,
     "Force-enable the direct blocked convolution on native targets (on by default on wasm)."
 );
 crate::declare_knob!(
-    scopable TRACT_DISABLE_BLOCKED_CONV,
+    prepare TRACT_DISABLE_BLOCKED_CONV,
     bool,
     false,
     "Force-disable the direct blocked convolution on wasm targets (off by default on native)."
 );
 crate::declare_knob!(
-    scopable TRACT_LAZY_IM2COL_MIN_KERNEL,
+    prepare TRACT_LAZY_IM2COL_MIN_KERNEL,
     usize,
     DEFAULT_LAZY_IM2COL_MIN_KERNEL,
     "Minimum convolution kernel volume before lazy im2col is preferred over eager."
 );
 crate::declare_knob!(
-    scopable TRACT_LAZY_IM2COL_MAX_EAGER_BYTES,
+    prepare TRACT_LAZY_IM2COL_MAX_EAGER_BYTES,
     usize,
     DEFAULT_LAZY_IM2COL_MAX_EAGER_BYTES,
     "Eager-im2col scratch-size ceiling, in bytes, above which lazy im2col is preferred."
+);
+crate::declare_knob!(
+    prepare TRACT_LAZY_IM2COL_ALIAS_MIN_CHANNELS,
+    usize,
+    32,
+    "Input channels from which a stride-1 lazy im2col keeps the Pad over page-multiple channel planes when the cache geometry is unknown; 0 never keeps it."
 );
 
 fn lazy_im2col_min_kernel() -> usize {
@@ -1619,7 +1855,9 @@ mod test {
             },
             kernel_fmt: KernelFormat::OIHW,
             group: 1,
-            q_params: Some(i32::datum_type()),
+            compute_dt: Some(i32::datum_type()),
+            out_dt: i32::datum_type(),
+            quantized: true,
         };
         let input = tvec!(
             rctensor4(&[[[[1u8, 2, 3], [4, 5, 6], [7, 8, 9]]]]),
@@ -1665,7 +1903,9 @@ mod test {
                 },
                 kernel_fmt: crate::ops::cnn::KernelFormat::OIHW,
                 group: 1,
-                q_params: None,
+                compute_dt: None,
+                out_dt: f32::datum_type(),
+                quantized: false,
             },
             &[wire[0], kernel, bias],
         )?;
@@ -1683,6 +1923,147 @@ mod test {
         Tensor::from_shape(shape, &data).unwrap()
     }
 
+    /// A padded NCHW conv run by lazy im2col matches a naive convolution, border panels and
+    /// row-straddling panels included. `unpadded` asserts it reads its input without a Pad,
+    /// which holds for maps wide enough that border panels stay rare at any panel width.
+    #[allow(clippy::too_many_arguments)]
+    fn check_padded_lazy(
+        half: bool,
+        unpadded: bool,
+        (ic, h, w): (usize, usize, usize),
+        oc: usize,
+        (kh, kw): (usize, usize),
+        padding: crate::ops::cnn::PaddingSpec,
+        stride: usize,
+        dilation: usize,
+        group: usize,
+    ) -> TractResult<()> {
+        let input = filled(&[1, ic, h, w], |i| ((i * 7 % 23) as f32 - 11.0) * 0.1);
+        let kernel = filled(&[oc, ic / group, kh, kw], |i| ((i * 5 % 13) as f32 - 6.0) * 0.1);
+        let spatial = Some(tvec![stride, stride]);
+        let dils = Some(tvec![dilation, dilation]);
+        let (model, got) = run_lazy(
+            NCHW,
+            &input,
+            &kernel,
+            padding.clone(),
+            spatial.clone(),
+            dils.clone(),
+            group,
+            ic,
+            oc,
+            tvec![kh, kw],
+            half,
+        )?;
+        assert!(
+            model.nodes().iter().any(|n| n.op_is::<LazyIm2Col>()),
+            "{ic}x{h}x{w} k{kh}x{kw} s{stride} g{group}: not run by lazy im2col"
+        );
+        if unpadded {
+            assert!(!model.nodes().iter().any(|n| n.op_is::<crate::ops::array::Pad>()), "padded");
+        }
+        let spec = PoolSpec {
+            data_format: NCHW,
+            kernel_shape: tvec![kh, kw],
+            padding,
+            dilations: dils,
+            strides: spatial,
+            input_channels: ic,
+            output_channels: oc,
+        };
+        let dims = spec.computed_padding(&[h, w]);
+        let (oh, ow) = (dims[0].convoluted, dims[1].convoluted);
+        let (ph, pw) = (dims[0].pad_before as isize, dims[1].pad_before as isize);
+        let x = input.to_plain_array_view::<f32>()?;
+        let k = kernel.to_plain_array_view::<f32>()?;
+        let (icg, ocg) = (ic / group, oc / group);
+        let mut want = vec![0f32; oc * oh * ow];
+        for o in 0..oc {
+            for oy in 0..oh {
+                for ox in 0..ow {
+                    let mut sum = 0f32;
+                    for c in 0..icg {
+                        for ky in 0..kh {
+                            for kx in 0..kw {
+                                let y = (oy * stride + ky * dilation) as isize - ph;
+                                let xx = (ox * stride + kx * dilation) as isize - pw;
+                                if y >= 0 && y < h as isize && xx >= 0 && xx < w as isize {
+                                    let ci = o / ocg * icg + c;
+                                    sum += x[[0, ci, y as usize, xx as usize]] * k[[o, c, ky, kx]];
+                                }
+                            }
+                        }
+                    }
+                    want[(o * oh + oy) * ow + ox] = sum;
+                }
+            }
+        }
+        let want = Tensor::from_shape(&[1, oc, oh, ow], &want)?;
+        got.close_enough(
+            &want,
+            if half { Approximation::VeryApproximate } else { Approximation::Approximate },
+        )
+    }
+
+    #[test]
+    fn padded_lazy_im2col_reads_unpadded_input() -> TractResult<()> {
+        use crate::ops::cnn::PaddingSpec::*;
+        // Eight or more input channels keep the 3x3 cases off the direct spatial path.
+        let pad1 = || Explicit(tvec![1, 1], tvec![1, 1]);
+        let asym = || Explicit(tvec![2, 0], tvec![0, 1]);
+        for half in [false, true] {
+            check_padded_lazy(half, true, (8, 24, 256), 5, (3, 3), SameUpper, 1, 1, 1)?;
+            check_padded_lazy(half, true, (8, 24, 256), 4, (3, 3), pad1(), 2, 1, 1)?;
+            check_padded_lazy(half, true, (8, 33, 513), 4, (3, 3), pad1(), 2, 1, 1)?;
+            check_padded_lazy(half, true, (3, 64, 256), 3, (5, 5), SameUpper, 1, 2, 1)?;
+            check_padded_lazy(half, true, (4, 24, 256), 6, (3, 3), pad1(), 1, 1, 2)?;
+            check_padded_lazy(half, true, (8, 24, 256), 4, (3, 3), asym(), 1, 1, 1)?;
+            check_padded_lazy(half, true, (2, 64, 256), 3, (7, 7), SameUpper, 1, 1, 1)?;
+            check_padded_lazy(half, false, (5, 20, 20), 7, (3, 3), SameUpper, 1, 1, 1)?;
+            check_padded_lazy(half, false, (4, 15, 17), 6, (3, 3), pad1(), 2, 1, 1)?;
+            check_padded_lazy(half, false, (4, 12, 9), 6, (3, 3), pad1(), 1, 1, 2)?;
+            check_padded_lazy(half, false, (2, 20, 20), 3, (9, 9), SameUpper, 1, 1, 1)?;
+        }
+        Ok(())
+    }
+
+    /// A stride-2 f16 conv with a 3x3 kernel gathers 16-bit panels at a 4-byte point step,
+    /// exercising the strided gather and its border panels.
+    #[test]
+    fn lazy_im2col_stride_two_f16_gather() -> TractResult<()> {
+        use crate::ops::cnn::PaddingSpec::*;
+        let pad1 = || Explicit(tvec![1, 1], tvec![1, 1]);
+        check_padded_lazy(true, false, (16, 40, 96), 16, (3, 3), pad1(), 2, 1, 1)?;
+        check_padded_lazy(true, false, (16, 33, 97), 8, (3, 3), pad1(), 2, 1, 1)?;
+        Ok(())
+    }
+
+    #[test]
+    fn unpadded_planes_alias_thresholds() {
+        use tract_linalg::cache::CacheInfo;
+        let a53 = |l2| CacheInfo { l1_data: 32 << 10, l1_data_ways: 4, l2, ..Default::default() };
+        let plane16 = 128 * 128 * 4;
+        let plane25 = 160 * 160 * 4;
+        let off_page = 161 * 161 * 4;
+        assert!(!unpadded_planes_alias(&a53(256 << 10), plane16, 16));
+        assert!(unpadded_planes_alias(&a53(256 << 10), plane16, 32));
+        assert!(!unpadded_planes_alias(&a53(256 << 10), plane25, 48));
+        assert!(unpadded_planes_alias(&a53(256 << 10), plane25, 64));
+        assert!(!unpadded_planes_alias(&a53(512 << 10), plane16, 32));
+        assert!(unpadded_planes_alias(&a53(512 << 10), plane16, 64));
+        assert!(!unpadded_planes_alias(&a53(512 << 10), plane25, 96));
+        assert!(unpadded_planes_alias(&a53(512 << 10), plane25, 128));
+        assert!(!unpadded_planes_alias(&a53(256 << 10), off_page, 512));
+        let unknown = CacheInfo::default();
+        assert!(!unpadded_planes_alias(&unknown, plane25, 16));
+        assert!(unpadded_planes_alias(&unknown, plane25, 32));
+        assert!(!unpadded_planes_alias(&unknown, off_page, 512));
+        let off =
+            tract_data::knobs::KnobScope::new([("TRACT_LAZY_IM2COL_ALIAS_MIN_CHANNELS", "0")])
+                .unwrap();
+        assert!(!off.enter(|| unpadded_planes_alias(&unknown, plane25, 512)));
+    }
+
     fn run_lazy(
         fmt: DataFormat,
         input: &Tensor,
@@ -1694,6 +2075,7 @@ mod test {
         ic: usize,
         oc: usize,
         kernel_shape: TVec<usize>,
+        half: bool,
     ) -> TractResult<(TypedModel, Tensor)> {
         let mut model = TypedModel::default();
         let wire = tvec!(model.add_source("input", f32::fact(input.shape().to_vec()))?);
@@ -1711,13 +2093,19 @@ mod test {
             },
             kernel_fmt: KernelFormat::OIHW,
             group,
-            q_params: None,
+            compute_dt: None,
+            out_dt: f32::datum_type(),
+            quantized: false,
         };
         let wire = model.wire_node("conv", op, &[wire[0], k, bias])?;
         model.select_output_outlets(&wire)?;
+        if half {
+            crate::transform::get_transform("f32_to_f16")?.unwrap().transform(&mut model)?;
+        }
         let model = model.into_optimized()?;
-        let out = model.clone().into_runnable()?.run(tvec!(input.clone().into_tvalue()))?;
-        Ok((model, (*out[0]).clone()))
+        let input = if half { input.cast_to::<f16>()?.into_owned() } else { input.clone() };
+        let out = model.clone().into_runnable()?.run(tvec!(input.into_tvalue()))?;
+        Ok((model, out[0].cast_to::<f32>()?.into_owned()))
     }
 
     /// 1x1 NCHW is an einsum. When the SME 32x32 kernel runs it, the activation
@@ -1754,7 +2142,7 @@ mod test {
         let input = filled(&[1, ic, h, w], |i| (i % 7) as f32 + 1.0);
         let kernel = filled(&[oc, ic, 1, 1], |i| (i % 5) as f32 - 2.0);
         let (model, out) =
-            run_lazy(NCHW, &input, &kernel, Valid, None, None, 1, ic, oc, tvec![1, 1])?;
+            run_lazy(NCHW, &input, &kernel, Valid, None, None, 1, ic, oc, tvec![1, 1], false)?;
         let uses_sme = model.nodes().iter().any(|n| {
             n.op_as::<OptMatMul>()
                 .is_some_and(|op| op.mmm.iter().any(|m| m.name() == "sme_mmm_f32_32x32"))

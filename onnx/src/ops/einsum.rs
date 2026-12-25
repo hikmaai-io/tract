@@ -32,10 +32,10 @@ impl Expansion for EinSum {
             .map(|o| model.outlet_fact(*o).map(|f| f.rank()))
             .collect::<TractResult<TVec<_>>>()?;
         let expr = resolve_ellipsis(&self.expr, &ranks)?;
-        let operating_dt = model.outlet_fact(inputs[0])?.datum_type;
+        let compute_dt = model.outlet_fact(inputs[0])?.datum_type;
         model.wire_node(
             prefix,
-            tract_core::ops::einsum::EinSum { axes: expr, operating_dt, q_params: None },
+            tract_core::ops::einsum::EinSum::with_default_compute(expr, compute_dt),
             inputs,
         )
     }
@@ -91,14 +91,15 @@ fn resolve_ellipsis(expr: &AxesMapping, ranks: &[usize]) -> TractResult<AxesMapp
         .iter()
         .enumerate()
         .filter_map(|(ix, rank)| {
-            if expr.axis_positions(InOut::In(ix), '*').is_ok() {
+            if expr.axis_positions(InOut::In(ix), '*').is_ok_and(|positions| !positions.is_empty())
+            {
                 Some(rank + 1 - expr.rank(InOut::In(ix)))
             } else {
                 None
             }
         })
         .collect();
-    let max_axes = *elipsed_axes.iter().max().unwrap();
+    let max_axes = elipsed_axes.iter().max().copied().unwrap_or(0);
     let axis_resolved: String = ('a'..)
         .filter(|l| expr.iter_all_axes().all(|axis| *l != axis.repr))
         .take(max_axes)
@@ -152,5 +153,17 @@ mod test {
         let resolved = resolve_ellipsis(&expr, &[4, 3])?;
         assert_eq!(resolved, "abgi,gih->abgh".parse().unwrap());
         Ok(())
+    }
+
+    #[test]
+    fn test_resolve_ellipsis_in_first_input_only() {
+        let expr: AxesMapping = "*j,jk->*k".parse().unwrap();
+        assert_eq!(resolve_ellipsis(&expr, &[3, 2]).unwrap().to_string(), "abj,jk->abk");
+    }
+
+    #[test]
+    fn test_resolve_ellipsis_in_output_only() {
+        let expr: AxesMapping = "ij->*ij".parse().unwrap();
+        assert_eq!(resolve_ellipsis(&expr, &[2]).unwrap().to_string(), "ij->ij");
     }
 }

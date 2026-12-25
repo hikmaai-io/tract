@@ -1,6 +1,7 @@
 use super::BroadcastKind;
 use super::utils::build_metal_grid_and_groups_for_el_wise_op;
 use crate::encoder::EncoderExt;
+use crate::kernels::is_metal_bf16;
 use crate::{LibraryName, MetalStream};
 use anyhow::ensure;
 use metal::{MTLSize, NSUInteger};
@@ -46,7 +47,7 @@ pub fn all_functions() -> Vec<String> {
 
 pub fn is_supported(mini_op: &dyn BinMiniOp, dt: DatumType) -> bool {
     ALL_OP_NAMES.contains(&mini_op.name().to_lowercase().as_str())
-        && (dt.is_number() || dt.is::<bool>())
+        && (DeviceTensor::is_supported_dt(dt) || is_metal_bf16(dt))
 }
 
 fn kernel_name(op_name: &str, dt: DatumType, use_row_kernel: bool) -> TractResult<String> {
@@ -60,7 +61,7 @@ fn kernel_name(op_name: &str, dt: DatumType, use_row_kernel: bool) -> TractResul
 
 fn can_use_row_kernel(mini_op: &dyn BinMiniOp, lhs: &DeviceTensor, rhs: &DeviceTensor) -> bool {
     let compatible_op = matches!(mini_op.name(), "Mul" | "Add" | "Div" | "Sub");
-    let compatible_type = matches!(lhs.datum_type(), DatumType::F16 | DatumType::F32);
+    let compatible_type = crate::transform::is_metal_float(lhs.datum_type());
     let rank = lhs.rank();
 
     compatible_op

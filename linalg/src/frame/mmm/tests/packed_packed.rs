@@ -1,5 +1,6 @@
 use crate::DatumType;
 use crate::WeightType;
+use crate::mmm::ker_item_size;
 use crate::mmm::tests::display_error;
 use crate::mmm::{AsInputValue, FusedKerSpec, FusedSpec, MatMatMul, MatMatMulKer, OutputStoreKer};
 use proptest::collection::vec;
@@ -113,6 +114,14 @@ macro_rules! mmm_packed_packed_tests {
                     let a = (0..13 * $ker.mr()).map(|i| (i % 5 + 1) as f32).collect_vec();
                     let b = (0..13 * $ker.nr()).map(|i| (i % 3 + 1) as f32).collect_vec();
                     PackedPackedProblem::kernel($ker, $packing, a, b).with_products(2).check()
+                }
+
+                #[test]
+                fn deep_k() -> TractResult<()> {
+                    let k = 769;
+                    let a = (0..k * $ker.mr()).map(|i| (i % 5) as f32 - 2.).collect_vec();
+                    let b = (0..k * $ker.nr()).map(|i| (i % 3) as f32 - 1.).collect_vec();
+                    t(a, b)
                 }
             }
 
@@ -360,7 +369,7 @@ impl<K: MatMatMulKer> PackedPackedProblem<K> {
 
         if self.frame_test.is_some() {
             unsafe {
-                let c = self.ker.c_view(Some(0), Some(1)).wrap(&v.view_mut());
+                let c = self.ker.c_view(Some(0), Some(1)).wrap(&mut v.view_mut());
                 let mut ops: TVec<FusedSpec> = (0..self.products)
                     .map(|_| FusedSpec::AddMatMul {
                         a: AsInputValue::Borrowed(&*pa),
@@ -376,7 +385,7 @@ impl<K: MatMatMulKer> PackedPackedProblem<K> {
                 ptr: v.as_bytes_mut().as_mut_ptr(),
                 row_byte_stride: (item_size * self.ker.nr()) as isize,
                 col_byte_stride: item_size as isize,
-                item_size,
+                item_size: ker_item_size(self.output_dt),
             };
 
             let add_mat_mul = FusedKerSpec::AddMatMul {

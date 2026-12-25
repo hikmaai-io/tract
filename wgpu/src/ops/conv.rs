@@ -23,7 +23,7 @@ pub fn translate_conv(
         input_facts.iter().all(|f| crate::utils::is_supported_fact(f))
             && matches!(input_facts[0].datum_type, DatumType::F16 | DatumType::F32)
             && conv.pool_spec.kernel_shape.len() == 2
-            && conv.q_params.is_none()
+            && !conv.quantized
     );
     let device_inputs = sync_inputs_if_required(target, node, mapping, DeviceSyncKind::ToDevice)?;
     wire_wgpu_conv(source, node, target, &device_inputs, conv).map(Some)
@@ -55,6 +55,7 @@ pub fn wire_wgpu_conv(
             packed_weights,
             packed_tile,
             pixel_packed,
+            vec4_loads: !crate::kernels::TRACT_DISABLE_WGPU_CONV_VEC4.get(),
         },
         &inputs[0..2],
     )?[0];
@@ -204,6 +205,9 @@ pub struct WgpuConv {
     pub(crate) packed_tile: Option<DirectTile>,
     /// `[co, 9, ci]` weights for the channels-last vec4 pixel kernel.
     pub(crate) pixel_packed: Option<Const>,
+    /// A 1x1 convolution whose reduction is contiguous may stage it through
+    /// `vec4` loads.
+    pub vec4_loads: bool,
 }
 
 impl Op for WgpuConv {
@@ -254,6 +258,7 @@ impl EvalOp for WgpuConv {
                 packed,
                 self.packed_tile,
                 pixel_packed,
+                self.vec4_loads,
             )?;
         }
         Ok(tvec!(output.into_tensor().into_tvalue()))

@@ -1,6 +1,6 @@
 [package]
 name = "tract-tensorflow"
-version = "0.23.11-pre"
+version = "0.23.13-pre"
 authors = ["Mathieu Poumeyrol <kali@zoy.org>"]
 license = "MIT OR Apache-2.0"
 description = "Tiny, no-nonsense, self contained, TensorFlow and ONNX inference"
@@ -9,7 +9,7 @@ keywords = [ "TensorFlow", "NeuralNetworks", "ONNX" ]
 categories = [ "science" ]
 autobenches = false
 edition = "2024"
-include = [ "/Cargo.toml", "/LICENSE*", "/src/**/*.rs", "/build-proto.rs", "/protos/**/*.proto", "/benches/*.pb", "/examples/**/*.rs", "/tests/**/*.rs", "/tests/**/*.pb" ]
+include = [ "/Cargo.toml", "/LICENSE*", "/src/**/*.rs", "/build-proto.rs", "/protos/**/*.proto", "/examples/**/*.rs", "/tests/**/*.rs", "/tests/**/*.pb" ]
 rust-version.workspace = true
 # build = "build-proto.rs"
 
@@ -20,11 +20,15 @@ maintenance = { status = "actively-developed" }
 bytes.workspace = true
 derive-new.workspace = true
 log.workspace = true
-memmap2.workspace = true
 prost.workspace = true
 prost-types.workspace = true
 tract-hir.workspace = true
 tract-pulse.workspace = true
+
+# memmap2 calls madvise(); QNX has posix_madvise() instead, so frozen graphs
+# are read rather than mapped there. See RazrFalcon/memmap2-rs#182.
+[target.'cfg(not(any(target_os = "qnx", target_os = "nto")))'.dependencies]
+memmap2.workspace = true
 
 # [build-dependencies]
 # protobuf-src = "1.0.5+3.19.3"
@@ -37,3 +41,7 @@ env_logger.workspace = true
 # [[bench]]
 # name = "conv"
 # harness = false
+
+# Older rustc, including the 1.91 MSRV CI job, does not know target_os = "qnx".
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("qnx"))'] }

@@ -20,6 +20,7 @@ fn datum_type(dtype: &str) -> TractResult<DatumType> {
         "F64" => DatumType::F64,
         "F32" => DatumType::F32,
         "F16" => DatumType::F16,
+        "BF16" => DatumType::BF16,
         "I64" => DatumType::I64,
         "I32" => DatumType::I32,
         "I16" => DatumType::I16,
@@ -147,6 +148,36 @@ impl WeightSource for SafetensorsSource {
         Ok(tensor)
     }
 
+    fn stream(
+        &self,
+        name: &str,
+        dt: DatumType,
+        shape: &[usize],
+        sink: &mut dyn WeightSink,
+    ) -> TractResult<()> {
+        let entry = self.tensors.get(name).with_context(|| format!("No tensor {name:?}"))?;
+        ensure!(
+            entry.datum_type == dt && entry.shape == shape,
+            "Tensor {name:?} is {:?} {:?}, expected {dt:?} {shape:?}",
+            entry.datum_type,
+            entry.shape
+        );
+        let len = shape.iter().product::<usize>() * dt.size_of();
+        let mut done = 0;
+        while done < len {
+            let buffer = sink.buffer(len - done)?;
+            ensure!(!buffer.is_empty(), "Weight sink handed out an empty buffer");
+            let piece = buffer.len().min(len - done);
+            self.reader.read_exact_at(
+                &mut buffer[..piece],
+                self.data_start + (entry.begin + done) as u64,
+            )?;
+            sink.filled(piece)?;
+            done += piece;
+        }
+        Ok(())
+    }
+
     fn contains(&self, name: &str) -> bool {
         self.tensors.contains_key(name)
     }
@@ -178,6 +209,25 @@ mod tests {
         Ok(std::fs::write(dir.join("weights.safetensors"), file)?)
     }
 
+    const GRAPH: &str = "version 1.0;\nextension tract_registry tract_core;\n\
+        graph network() -> (w, v) {\n  \
+        w = tract_core_named_weight(label = \"w\", shape = [2], datum_type = \"F16\");\n  \
+        u = tract_core_named_weight(label = \"u\", shape = [3], datum_type = \"I64\");\n  \
+        v = add(u, u);\n}\n";
+
+    fn linked(dir: &std::path::Path) -> TractResult<TypedModel> {
+        let proto = ProtoModel {
+            doc: parse_document(GRAPH)?,
+            tensors: Default::default(),
+            quantization: None,
+            resources: Default::default(),
+        };
+        let mut model = crate::nnef().model_for_proto_model(&proto)?;
+        let source = SafetensorsSource::open(dir.join("weights.safetensors"))?;
+        LinkWeights(Arc::new(source)).transform(&mut model)?;
+        Ok(model)
+    }
+
     /// Named weights load unread, take their bytes from the source they are linked to, and one
     /// the source does not have stays unread, failing the run that needs it.
     #[test]
@@ -185,20 +235,8 @@ mod tests {
         let dir = temp_dir::TempDir::new()?;
         let w = tensor1(&[f16::from_f32(1.5), f16::from_f32(-2.0)]);
         safetensors(dir.path(), &[("w", "F16", &w)])?;
-        let graph = "version 1.0;\nextension tract_registry tract_core;\n\
-            graph network() -> (w, v) {\n  \
-            w = tract_core_named_weight(label = \"w\", shape = [2], datum_type = \"F16\");\n  \
-            u = tract_core_named_weight(label = \"u\", shape = [3], datum_type = \"I64\");\n  \
-            v = add(u, u);\n}\n";
-        let proto = ProtoModel {
-            doc: parse_document(graph)?,
-            tensors: Default::default(),
-            quantization: None,
-            resources: Default::default(),
-        };
-        let mut model = crate::nnef().model_for_proto_model(&proto)?;
-        let source = SafetensorsSource::open(dir.path().join("weights.safetensors"))?;
-        LinkWeights(Arc::new(source)).transform(&mut model)?;
+        let model = tract_core::knobs::KnobScope::new([("TRACT_EAGER_WEIGHT_MAX_BYTES", "0")])?
+            .enter(|| linked(dir.path()))?;
         let weight = |label: &str| {
             model
                 .nodes()
@@ -217,6 +255,54 @@ mod tests {
         assert!(!weight("u").storage_as::<NamedStorage>().unwrap().is_materialized());
         let err = model.into_runnable()?.run(tvec!()).unwrap_err();
         assert!(format!("{err:?}").contains("\"u\" has no source"), "{err:?}");
+        Ok(())
+    }
+
+    /// A weight within the eager size is read when linked and becomes a plain constant.
+    #[test]
+    fn small_linked_weight_is_read_when_linked() -> TractResult<()> {
+        let dir = temp_dir::TempDir::new()?;
+        let w = tensor1(&[f16::from_f32(1.5), f16::from_f32(-2.0)]);
+        safetensors(dir.path(), &[("w", "F16", &w)])?;
+        let model = linked(dir.path())?;
+        let konst = model.nodes().iter().find(|n| n.name == "w").unwrap().op_as::<Const>().unwrap();
+        assert!(konst.val().has_plain_ram_storage());
+        assert_eq!(
+            konst.val().try_as_plain_ram()?.as_slice::<f16>()?,
+            w.try_as_plain_ram()?.as_slice::<f16>()?
+        );
+        Ok(())
+    }
+
+    struct Pieces {
+        buffer: Vec<u8>,
+        bytes: Vec<u8>,
+    }
+
+    impl WeightSink for Pieces {
+        fn buffer(&mut self, _remaining: usize) -> TractResult<&mut [u8]> {
+            Ok(&mut self.buffer)
+        }
+
+        fn filled(&mut self, len: usize) -> TractResult<()> {
+            self.bytes.extend_from_slice(&self.buffer[..len]);
+            Ok(())
+        }
+    }
+
+    /// A streamed weight arrives whole through buffers shorter than it, and stays unloaded.
+    #[test]
+    fn streamed_weight_is_not_kept() -> TractResult<()> {
+        let dir = temp_dir::TempDir::new()?;
+        let a = tensor1(&[7i64, 8]);
+        let w = tensor1(&(0..10).map(|i| f16::from_f32(i as f32)).collect::<Vec<_>>());
+        safetensors(dir.path(), &[("a", "I64", &a), ("w", "F16", &w)])?;
+        let source = Arc::new(SafetensorsSource::open(dir.path().join("weights.safetensors"))?);
+        let named = NamedStorage::new("w", DatumType::F16, &[10], Some(source));
+        let mut pieces = Pieces { buffer: vec![0; 3], bytes: vec![] };
+        named.stream_bytes(&mut pieces)?;
+        assert_eq!(pieces.bytes, w.as_bytes());
+        assert!(!named.is_materialized());
         Ok(())
     }
 }

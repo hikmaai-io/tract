@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use crate::internal::*;
-use crate::ops::matmul::de_block_quant::BlockQuantTransform;
+use crate::ops::matmul::de_block_quant::{BlockQuantConfig, BlockQuantTransform};
 use std::fmt::Debug;
 
 use tract_data::TractResult;
@@ -9,6 +9,9 @@ use tract_data::TractResult;
 use crate::floats::FloatPrecisionTranslator;
 use crate::ops::nn::TypedModel;
 
+/// Rule guard: `rule_if!(cond)` returns `Ok(None)` from the enclosing function when `cond` is
+/// false. For any body returning `TractResult<Option<_>>`: `declutter`, `fuse` and `codegen`
+/// hooks, `Rewriter` closures, matcher helpers.
 #[macro_export]
 macro_rules! rule_if {
     ($cond:expr) => {
@@ -18,6 +21,8 @@ macro_rules! rule_if {
     };
 }
 
+/// Rule guard: `rule_if_let!(Pat { x, .. } = expr)` binds the pattern's variables, or returns
+/// `Ok(None)` from the enclosing function when `expr` does not match. See [`rule_if!`].
 #[macro_export]
 macro_rules! rule_if_let {
     ($pat:pat = $expr:expr) => {
@@ -27,6 +32,8 @@ macro_rules! rule_if_let {
     };
 }
 
+/// Rule guard: `rule_if_some!(x = expr)` binds `x` to the content of an `Option`, or returns
+/// `Ok(None)` from the enclosing function when `expr` is `None`. See [`rule_if!`].
 #[macro_export]
 macro_rules! rule_if_some {
     ($pat:pat = $expr:expr) => {
@@ -314,10 +321,20 @@ impl ModelTransform for ForceScanExternalState {
 
 register_simple_model_transform!("force_scan_external_state", ForceScanExternalState);
 
+crate::declare_knob!(
+    load TRACT_EAGER_WEIGHT_MAX_BYTES,
+    usize,
+    65536,
+    "Bytes up to which a weight linked by name is read when linked, becoming a plain constant that \
+     declutter can fold: biases and norm parameters. Larger weights stay lazy. 0 keeps every \
+     linked weight lazy."
+);
+
 /// Links the weights known by their name to `source`: each [`NamedStorage`] constant whose
 /// name the source [contains](WeightSource::contains) is read from it from then on, the first
-/// time its bytes are needed. Weights of other names are left as they are, for another source;
-/// one still without a source when read is an error.
+/// time its bytes are needed. A weight of at most [`TRACT_EAGER_WEIGHT_MAX_BYTES`] is read now
+/// instead, and becomes a plain constant. Weights of other names are left as they are, for
+/// another source; one still without a source when read is an error.
 #[derive(Debug, Clone)]
 pub struct LinkWeights(pub Arc<dyn WeightSource>);
 
@@ -337,8 +354,12 @@ impl ModelTransform for LinkWeights {
             if !self.0.contains(named.name()) {
                 continue;
             }
-            let linked =
-                Const::new(named.with_source(self.0.clone()).into_tensor().into_arc_tensor())?;
+            let mut tensor = named.with_source(self.0.clone()).into_tensor();
+            if tensor.len() * tensor.datum_type().size_of() <= TRACT_EAGER_WEIGHT_MAX_BYTES.get() {
+                tensor.try_as_plain_ram()?;
+                tensor = tensor.into_plain_ram()?;
+            }
+            let linked = Const::new(tensor.into_arc_tensor())?;
             node.outputs[0].fact = linked.output_facts(&[])?.remove(0);
             node.op = Box::new(linked);
         }
@@ -429,7 +450,9 @@ impl ModelTransform for ExportScanState {
 
 register_simple_model_transform!("export_scan_state", ExportScanState);
 
-register_simple_model_transform!("block_quant", BlockQuantTransform);
+register_model_transform!("block_quant", BlockQuantConfig, |config| Ok(Box::new(
+    BlockQuantTransform::from_config(config)?
+)));
 
 #[derive(Debug, serde::Deserialize, Default)]
 pub struct SelectOutputsConfig {

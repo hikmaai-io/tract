@@ -8,6 +8,7 @@ use tract_core::ops::einsum::prefix_matmul::PrefixMatMul;
 use tract_core::ops::einsum::EinSum;
 use tract_core::ops::math::add;
 use tract_core::ops::nn::Softmax;
+use tract_core::ops::nn::SoftmaxKind;
 use tract_core::ops::nn::{CoordTransformer, Interpolator, Nearest, Reduce, Reducer, Resize};
 use tract_core::prelude::tract_itertools::Itertools;
 
@@ -23,6 +24,8 @@ use crate::tflite::BatchMatMulOptionsArgs;
 use crate::tflite::BuiltinOptions;
 use crate::tflite::ExpandDimsOptions;
 use crate::tflite::ExpandDimsOptionsArgs;
+use crate::tflite::LogSoftmaxOptions;
+use crate::tflite::LogSoftmaxOptionsArgs;
 use crate::tflite::ReducerOptions;
 use crate::tflite::ReducerOptionsArgs;
 use crate::tflite::ResizeBilinearOptions;
@@ -42,6 +45,7 @@ pub fn register_all(reg: &mut Registry) {
     reg.reg_to_tract(BuiltinOperator::MEAN, de_reduce_mean);
     reg.reg_to_tflite(ser_softmax);
     reg.reg_to_tract(BuiltinOperator::SOFTMAX, de_softmax);
+    reg.reg_to_tract(BuiltinOperator::LOG_SOFTMAX, de_log_softmax);
 
     reg.reg_to_tflite(ser_resize);
     reg.reg_to_tract(BuiltinOperator::RESIZE_BILINEAR, de_resize_bilinear);
@@ -80,7 +84,7 @@ fn de_batch_matmul(op: &mut DeserOp) -> TractResult<TVec<OutletId>> {
         axes.push(Axis::new(repr, 2, 1).input(0, ix).input(1, ix).output(0, ix));
     }
     let axes: AxesMapping = AxesMapping::new(2, 1, axes)?;
-    let einsum = EinSum { axes, q_params: None, operating_dt: a.datum_type };
+    let einsum = EinSum::with_default_compute(axes, a.datum_type);
     op.ctx.target.wire_node(op.prefix, einsum, op.inputs)
 }
 
@@ -95,7 +99,7 @@ fn de_fully_connected(op: &mut DeserOp) -> TractResult<TVec<OutletId>> {
     let mut inputs: TVec<OutletId> = op.inputs.into();
     let wires = if input.datum_type.is_float() {
         let axes = "BI,OI->BO".parse()?;
-        let einsum = EinSum { axes, q_params: None, operating_dt: input.datum_type };
+        let einsum = EinSum::with_default_compute(axes, input.datum_type);
         let mut wires = op.ctx.target.wire_node(op.prefix, einsum, &inputs[0..2])?;
         if inputs.len() == 3 {
             let bias = op.ctx.target.wire_node(
@@ -111,9 +115,19 @@ fn de_fully_connected(op: &mut DeserOp) -> TractResult<TVec<OutletId>> {
         }
         wires
     } else {
+        if bias.datum_type.is_quantized() {
+            inputs[2] = op.ctx.target.wire_node(
+                op.ctx.target.unique_name(format!("{}.bias", op.prefix)),
+                core::cast::cast(bias.datum_type.unquantized()),
+                &[inputs[2]],
+            )?[0];
+        }
         let qp = super::linearops_quantization_suport(op, &input, &mut inputs)?;
         let axes = "BI,OI,O,,,,,,->BO".parse()?;
-        let einsum = EinSum { axes, q_params: qp, operating_dt: i32::datum_type() };
+        let einsum = match qp {
+            Some(out_dt) => EinSum::newq(axes, i32::datum_type(), out_dt),
+            None => EinSum::new(axes, i32::datum_type()),
+        };
         op.ctx.target.wire_node(op.prefix, einsum, &inputs)?
     };
     super::wire_fused_activation(op, &wires, &options.fused_activation_function())
@@ -211,8 +225,19 @@ fn de_softmax(op: &mut DeserOp) -> TractResult<TVec<OutletId>> {
     let input = args_1!(op.facts()?);
     let options = builtin!(op, builtin_options_as_softmax_options);
     ensure!(options.beta() == 1.0);
-    let quant_output_dt = Some(input.datum_type).filter(|dt| !dt.is_float());
+    let quant_output_dt = Some(op.output_facts[0].datum_type).filter(|dt| !dt.is_float());
     let softmax = Softmax { axes: tvec!(input.rank() - 1), quant_output_dt, ..Softmax::default() };
+    op.ctx.target.wire_node(op.prefix, softmax, op.inputs)
+}
+
+fn de_log_softmax(op: &mut DeserOp) -> TractResult<TVec<OutletId>> {
+    let input = args_1!(op.facts()?);
+    ensure!(input.datum_type.is_float());
+    let softmax = Softmax {
+        axes: tvec!(input.rank() - 1),
+        kind: SoftmaxKind::LogSoftmax,
+        ..Softmax::default()
+    };
     op.ctx.target.wire_node(op.prefix, softmax, op.inputs)
 }
 
@@ -376,6 +401,9 @@ fn de_resize(
 }
 
 pub fn de_relu(op: &mut DeserOp) -> TractResult<TVec<OutletId>> {
+    if op.ctx.target.outlet_fact(op.inputs[0])?.datum_type.is_quantized() {
+        return super::element_wise::deser_with_output_type(op, core::nn::leaky_relu(0.0));
+    }
     let input = op.inputs[0];
     let zero = op.ctx.target.add_const(format!("{}.zero", op.prefix), tensor0(0f32))?;
     let wires = wire_cast(
@@ -393,6 +421,9 @@ pub fn de_relu(op: &mut DeserOp) -> TractResult<TVec<OutletId>> {
 }
 
 pub fn de_relu6(op: &mut DeserOp) -> TractResult<TVec<OutletId>> {
+    if op.ctx.target.outlet_fact(op.inputs[0])?.datum_type.is_quantized() {
+        return super::element_wise::deser_with_output_type(op, super::element_wise::relu6_f32());
+    }
     let input = de_relu(op)?[0];
     let six = op.ctx.target.add_const(format!("{}.six", op.prefix), tensor0(6f32))?;
     let wires = wire_cast(
@@ -565,6 +596,16 @@ fn ser_softmax(
     let input = builder.map_outlet(model, node.inputs[0])?;
     let output = builder.map_outlet(model, node.id.into())?;
     ensure!(&*op.axes == &[rank - 1]);
+    if op.kind == SoftmaxKind::LogSoftmax {
+        ensure!(op.quant_output_dt.is_none());
+        let options = LogSoftmaxOptions::create(builder.fb(), &LogSoftmaxOptionsArgs {});
+        return builder.write_op_with_options(
+            &[input],
+            &[output],
+            BuiltinOp::new(50, 1, BuiltinOperator::LOG_SOFTMAX, BuiltinOptions::LogSoftmaxOptions),
+            options.as_union_value(),
+        );
+    }
     let options = SoftmaxOptions::create(builder.fb(), &SoftmaxOptionsArgs { beta: 1f32 });
     builder.write_op_with_options(
         &[input],
@@ -719,5 +760,32 @@ mod reduce {
         let input = tensor2(&[[1f32, 2., 3.], [4., 5., 9.]]);
         let output = model.run(tvec!(input.into()))?;
         output[0].close_enough(&tensor1(&[2f32, 6.]), Approximation::Exact)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quantized_fully_connected_bias() -> TractResult<()> {
+        for (bytes, dynamic) in [
+            (include_bytes!("../../testdata/fc_constant.tflite").as_slice(), false),
+            (include_bytes!("../../testdata/fc_dynamic.tflite").as_slice(), true),
+        ] {
+            let model = crate::tflite().model_for_read(&mut &*bytes)?;
+            let x = tensor2(&[[3i8]]).cast_to_dt(model.input_fact(0)?.datum_type)?.into_owned();
+            let bias_dt = if dynamic { Some(model.input_fact(1)?.datum_type) } else { None };
+            let plan = model.into_optimized()?.into_runnable()?;
+            for bias in if dynamic { &[8i32, -4][..] } else { &[8][..] } {
+                let mut inputs = tvec!(x.clone().into_tvalue());
+                if let Some(dt) = bias_dt {
+                    inputs.push(tensor1(&[*bias]).cast_to_dt(dt)?.into_owned().into_tvalue());
+                }
+                let output = plan.run(inputs)?;
+                assert_eq!(output[0].try_as_plain_ram()?.as_slice::<i8>()?, &[(6 + bias) as i8]);
+            }
+        }
+        Ok(())
     }
 }

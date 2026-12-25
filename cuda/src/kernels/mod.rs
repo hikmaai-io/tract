@@ -16,10 +16,13 @@ pub(crate) mod launch_args;
 pub mod matmul;
 pub mod nn;
 pub mod routing;
+pub mod silu_mul;
 pub(crate) mod utils;
 
+use std::collections::HashMap;
 use std::env;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::OnceLock;
 
 use crate::ops::GgmlQuantQ81Fact;
@@ -28,9 +31,10 @@ use anyhow::{bail, ensure};
 use cudarc::driver::{CudaView, CudaViewMut};
 pub use iff::Iff;
 use tract_core::internal::ExoticFact;
-use tract_core::prelude::{TDim, TractResult};
+use tract_core::prelude::{DatumType, TDim, TractResult};
 use tract_core::tract_linalg::block_quant::{BlockQuant, BlockQuantFact, Q4_0, Q8_1};
 use tract_gpu::tensor::{DeviceTensor, OwnedDeviceTensor};
+use tract_gpu::weight_format::GpuWeightFormat;
 
 const MAX_THREADS: usize = 1024;
 const WARP_SIZE: usize = 32;
@@ -70,6 +74,27 @@ pub fn cubin_dir() -> &'static Path {
         .as_path()
 }
 
+/// The datum types CUDA device tensors and kernels take: the types shared by every GPU backend
+/// plus bf16. Each op still checks the types its kernels instantiate.
+pub const CUDA_DT: [DatumType; 12] = [
+    DatumType::Bool,
+    DatumType::F32,
+    DatumType::F16,
+    DatumType::BF16,
+    DatumType::I8,
+    DatumType::U8,
+    DatumType::I16,
+    DatumType::U16,
+    DatumType::I32,
+    DatumType::U32,
+    DatumType::I64,
+    DatumType::U64,
+];
+
+pub fn is_cuda_dt(dt: DatumType) -> bool {
+    CUDA_DT.contains(&dt)
+}
+
 const ELEMENT_WISE_OPS: &str = include_str!("cu/element_wise.cu");
 const BINARY_OPS: &str = include_str!("cu/binary.cu");
 const ARRAY_OPS: &str = include_str!("cu/array.cu");
@@ -90,9 +115,13 @@ fn cnn_ops() -> &'static str {
     CNN_OPS.get_or_init(conv_source::conv_library_source)
 }
 
-fn ggml_q_ternary_ops() -> &'static str {
-    static OPS: OnceLock<String> = OnceLock::new();
-    OPS.get_or_init(|| format!("#define GGML_Q_TERNARY\n{GGML_MM_MV_Q}"))
+/// The GGML quantized kernels instantiated for `format`, rendered once per format.
+fn ggml_q_ops(format: GpuWeightFormat) -> &'static str {
+    static OPS: OnceLock<Mutex<HashMap<GpuWeightFormat, &'static str>>> = OnceLock::new();
+    let mut ops = OPS.get_or_init(Default::default).lock().unwrap();
+    ops.entry(format).or_insert_with(|| {
+        String::leak(format!("{GGML_MM_MV_Q}\nINSTANTIATE_GGML_Q({})\n", format.name()))
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -105,8 +134,8 @@ pub enum LibraryName {
     GdnRecurrent,
     Routing,
     Ggml,
-    GgmlQ,
-    GgmlQTernary,
+    /// The GGML quantized kernels of one format, named by [`GpuWeightFormat::name`].
+    GgmlQ(GpuWeightFormat),
     Quant,
     FlashAttn,
     Fft,
@@ -126,8 +155,8 @@ fn fnv1a64(parts: &[&str]) -> u64 {
 
 impl LibraryName {
     // Libraries compiled when a CUDA context is created. Gated DeltaNet, the
-    // ternary GGML kernels and MoE routing are intentionally omitted: they are
-    // model-specific and compiled on first use.
+    // GGML kernels of formats other than Q4_0 and MoE routing are intentionally
+    // omitted: they are model-specific and compiled on first use.
     pub const EAGER: [LibraryName; 10] = [
         Self::FlashAttn,
         Self::ElementWise,
@@ -136,7 +165,7 @@ impl LibraryName {
         Self::NN,
         Self::Cnn,
         Self::Ggml,
-        Self::GgmlQ,
+        Self::GgmlQ(GpuWeightFormat::Q40),
         Self::Quant,
         Self::Fft,
     ];
@@ -151,8 +180,7 @@ impl LibraryName {
             Self::GdnRecurrent => GDN_RECURRENT,
             Self::Routing => ROUTING,
             Self::Ggml => GGML_MM_MV,
-            Self::GgmlQ => GGML_MM_MV_Q,
-            Self::GgmlQTernary => ggml_q_ternary_ops(),
+            Self::GgmlQ(format) => ggml_q_ops(*format),
             Self::Quant => GGML_QUANTIZE,
             Self::FlashAttn => FLASH_ATTN,
             Self::Fft => FFT_OPS,
@@ -162,6 +190,7 @@ impl LibraryName {
     /// The cache file in `dir` for this library compiled for `target`, a key naming everything
     /// besides the sources that shapes the cubin: GPU architecture, compiler and options.
     pub fn cubin_path(&self, dir: &Path, target: &str) -> PathBuf {
+        let hash = fnv1a64(&[target, COMMON_H, self.content()]);
         let basename = match self {
             Self::ElementWise => "element_wise",
             Self::Binary => "binary",
@@ -171,14 +200,14 @@ impl LibraryName {
             Self::GdnRecurrent => "gdn_recurrent",
             Self::Routing => "routing",
             Self::Ggml => "mm_mv",
-            Self::GgmlQ => "mm_mv_q",
-            Self::GgmlQTernary => "mm_mv_q20t",
+            Self::GgmlQ(format) => {
+                return dir.join(format!("mm_mv_{}_{hash}.cubin", format.name()));
+            }
             Self::Quant => "quantize",
             Self::FlashAttn => "flash_attn",
             Self::Fft => "fft",
         };
-        let hash = fnv1a64(&[target, COMMON_H, self.content()]);
-        dir.join(format!("{}_{}.cubin", basename, hash))
+        dir.join(format!("{basename}_{hash}.cubin"))
     }
 }
 

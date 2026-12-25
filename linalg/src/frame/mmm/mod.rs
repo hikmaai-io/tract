@@ -276,16 +276,8 @@ impl<K: MatMatMulKer> MatMatMul for K {
             if n == 1 && self.nr() == 1 {
                 run_with_scratch_space_vec(self, m, scratch, non_linear)
             } else {
-                let (mut prefer_col, mut prefer_row) = (0, 0);
-                for uop in non_linear.iter() {
-                    if let Some(col) = uop.prefer_col_outer() {
-                        prefer_col = col as usize;
-                        prefer_row = (!col) as usize;
-                    }
-                }
-                // k drives the cache-block size; read it from the first
-                // AddMatMul's packed input (0 if none → max block).
-                let k = matmul_k(non_linear);
+                // k drives the cache-block size (0 if no product → max block).
+                let k = scratch.matmul_k;
                 #[cfg(target_arch = "riscv64")]
                 crate::riscv64::refresh_tlb_before_matmul(m * n * k);
                 run_with_scratch_space_2d(
@@ -293,24 +285,13 @@ impl<K: MatMatMulKer> MatMatMul for K {
                     m,
                     n,
                     k,
-                    prefer_col > prefer_row,
+                    scratch.prefer_col_outer,
                     scratch,
                     non_linear,
                 )
             }
         }
     }
-}
-
-/// `k` of the first `AddMatMul` in `non_linear`, or 0 if there is none.
-fn matmul_k(non_linear: &[FusedSpec]) -> usize {
-    non_linear
-        .iter()
-        .find_map(|f| match f {
-            FusedSpec::AddMatMul { a, .. } => Some(a.k()),
-            _ => None,
-        })
-        .unwrap_or(0)
 }
 
 unsafe fn run_with_scratch_space_vec<K: MatMatMulKer>(
@@ -321,7 +302,7 @@ unsafe fn run_with_scratch_space_vec<K: MatMatMulKer>(
 ) -> TractResult<()> {
     unsafe {
         #[cfg(feature = "multithread-mm")]
-        let k = matmul_k(non_linear);
+        let k = scratch.matmul_k;
         match crate::multithread::current_tract_executor() {
             Executor::SingleThread => scratch.run_in_tls_scope(|scratch, tls| {
                 for ia in 0..m.divceil(ker.mr()) {
@@ -624,9 +605,14 @@ unsafe fn run_blocked<K: MatMatMulKer>(
         let elem = K::Acc::datum_type().size_of();
         let (mr, nr) = (ker.mr(), ker.nr());
         let (m_panels, n_panels) = (m.len(), n.len());
-        let l2_share = llc_share.min(crate::cache::cache_info().l2_sharers_or_one());
-        let blk = inner_block_edge(mr, nr, k, elem, m_panels, n_panels, col_outer, l2_share);
-        let blk_outer = outer_block_edge(mr, nr, k, elem, blk, m_panels, n_panels, llc_share);
+        let (blk, blk_outer, col_outer) = if scratch.extracts_a {
+            (usize::MAX, usize::MAX, false)
+        } else {
+            let l2_share = llc_share.min(crate::cache::cache_info().l2_sharers_or_one());
+            let blk = inner_block_edge(mr, nr, k, elem, m_panels, n_panels, col_outer, l2_share);
+            let blk_outer = outer_block_edge(mr, nr, k, elem, blk, m_panels, n_panels, llc_share);
+            (blk, blk_outer, col_outer)
+        };
         scratch.run_in_tls_scope(|scratch, tls| {
             for_each_blocked_tile(m, n, blk, blk_outer, col_outer, |ia, ib| {
                 scratch.run_one_tile(ker, non_linear, tls, ia, ib)
@@ -677,7 +663,7 @@ unsafe fn run_with_scratch_space_2d<K: MatMatMulKer>(
                 ker.nr(),
                 k,
                 K::Acc::datum_type().size_of(),
-                0,
+                matmat_gate_macs(m, n, k),
                 chunk,
             ),
             #[cfg(feature = "multithread-mm")]
@@ -689,7 +675,7 @@ unsafe fn run_with_scratch_space_2d<K: MatMatMulKer>(
                 ker.nr(),
                 k,
                 K::Acc::datum_type().size_of(),
-                0,
+                matmat_gate_macs(m, n, k),
                 chunk,
             ),
         }
@@ -858,9 +844,23 @@ fn chunk_grid(
     (n_panels_m.div_ceil(dr_m), n_panels_n.div_ceil(dr_n), dr_m, dr_n)
 }
 
+/// Multiply-accumulates of a matrix-matrix product that weigh as much as one of a
+/// matrix-vector product against
+/// [`crate::multithread::current_threading_mac_threshold`]. Matrix-matrix tiles run
+/// faster, on matrix units far faster, so the same count is a shorter run.
+#[cfg(feature = "multithread-mm")]
+const MATMAT_GATE_RATIO: usize = 4;
+
+/// The work an `m × n` product over `k` presents to the MAC gate.
+#[cfg(feature = "multithread-mm")]
+fn matmat_gate_macs(m: usize, n: usize, k: usize) -> usize {
+    m.saturating_mul(n).saturating_mul(k) / MATMAT_GATE_RATIO
+}
+
 /// Dispatch the `m_panels × n_panels` panel grid across the rayon path, split into
-/// the 2D chunk grid [`chunk_grid`] picks. Grids below
-/// [`crate::multithread::current_threading_panel_threshold`] run whole on the
+/// the 2D chunk grid [`chunk_grid`] picks. Grids below both
+/// [`crate::multithread::current_threading_panel_threshold`] panels and
+/// [`crate::multithread::current_threading_mac_threshold`] `macs` run whole on the
 /// calling thread instead.
 ///
 /// The closure receives **chunk bounds** (`ia_start, ia_end, ib_start, ib_end`)
@@ -1206,6 +1206,32 @@ mod blocked_walk_tests {
         };
         assert_eq!(work_items(64), 1);
         assert!(work_items(2048) > 1);
+    }
+
+    /// A matrix-matrix product under the panel gate threads only once it is heavy
+    /// enough for the matrix side of the MAC threshold. 1x50 panels of a 16x8 kernel
+    /// is a 16-channel convolution of a 20x20 image.
+    #[cfg(all(feature = "multithread-mm", not(target_family = "wasm")))]
+    #[test]
+    fn heavy_matmat_threads_below_the_panel_gate() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let work_items = |k: usize| {
+            let calls = AtomicUsize::new(0);
+            let macs = matmat_gate_macs(16, 400, k);
+            unsafe {
+                chunked_dispatch_rayon(Some(&pool), 1, 50, 16, 8, k, 2, macs, |_, _, _, _, _| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                })
+            }
+            .unwrap();
+            calls.into_inner()
+        };
+        assert_eq!(work_items(144), 1);
+        assert_eq!(work_items(1024), 1);
+        assert!(work_items(2304) > 1);
     }
 
     /// The gate is a property of the problem, not only of the machine. On a part

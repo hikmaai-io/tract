@@ -21,6 +21,7 @@ impl TryFrom<DataType> for DatumType {
             DataType::Int32 => Ok(DatumType::I32),
             DataType::Int64 => Ok(DatumType::I64),
             DataType::Float16 => Ok(DatumType::F16),
+            DataType::Bfloat16 => Ok(DatumType::BF16),
             DataType::Float => Ok(DatumType::F32),
             DataType::Double => Ok(DatumType::F64),
             DataType::String => Ok(DatumType::String),
@@ -102,13 +103,9 @@ pub(crate) fn resolve_external_data_path(model_dir: &Path, location: &str) -> Tr
     Ok(data_path)
 }
 
-fn get_external_resources(
-    provider: &dyn ModelDataResolver,
-    t: &TensorProto,
-    path: &str,
-) -> TractResult<Vec<u8>> {
-    let mut tensor_data: Vec<u8> = Vec::new();
-    trace!("number of external file needed for this tensor: {}", t.external_data.len());
+/// Where an external tensor's bytes are: its file relative to the model directory, the offset of
+/// its first byte, and its length when the proto states one.
+fn external_data_range(t: &TensorProto) -> TractResult<(&str, usize, Option<usize>)> {
     let location = t
         .external_data
         .iter()
@@ -132,11 +129,79 @@ fn get_external_resources(
         .map(|it| it.value.parse())
         .transpose()
         .context("Error while parsing length value on external data description")?;
+    Ok((location, offset, length))
+}
 
+fn get_external_resources(
+    provider: &dyn ModelDataResolver,
+    t: &TensorProto,
+    path: &str,
+) -> TractResult<Vec<u8>> {
+    let mut tensor_data: Vec<u8> = Vec::new();
+    trace!("number of external file needed for this tensor: {}", t.external_data.len());
+    let (location, offset, length) = external_data_range(t)?;
     trace!("external data detected: {location:?}, offset {offset:?}, length: {length:?}");
     provider.read_external(&mut tensor_data, path, location, offset, length)?;
     trace!("external file loaded");
     Ok(tensor_data)
+}
+
+/// The bytes of one external tensor, read from its file when the weight is needed. The location
+/// is resolved inside the model directory at each read, so a missing file only fails a read.
+#[derive(Debug)]
+struct ExternalSource {
+    model_dir: PathBuf,
+    location: String,
+    offset: u64,
+    length: Option<usize>,
+}
+
+impl ExternalSource {
+    fn open(&self, len: usize) -> TractResult<std::fs::File> {
+        use std::io::Seek;
+        ensure!(
+            self.length.is_none_or(|l| l == len),
+            "External data {:?} is {:?} bytes, expected {len}",
+            self.location,
+            self.length
+        );
+        let path = resolve_external_data_path(&self.model_dir, &self.location)?;
+        let mut file = std::fs::File::open(&path).with_context(|| format!("Opening {path:?}"))?;
+        file.seek(std::io::SeekFrom::Start(self.offset))?;
+        Ok(file)
+    }
+}
+
+impl WeightSource for ExternalSource {
+    fn load(&self, _name: &str, dt: DatumType, shape: &[usize]) -> TractResult<Tensor> {
+        let mut tensor = Tensor::zero_dt(dt, shape)?;
+        let mut file = self.open(tensor.as_bytes().len())?;
+        std::io::Read::read_exact(&mut file, tensor.as_bytes_mut())
+            .with_context(|| format!("Reading {:?}", self.location))?;
+        Ok(tensor)
+    }
+
+    fn stream(
+        &self,
+        _name: &str,
+        dt: DatumType,
+        shape: &[usize],
+        sink: &mut dyn WeightSink,
+    ) -> TractResult<()> {
+        let len = shape.iter().product::<usize>() * dt.size_of();
+        let mut file = self.open(len)?;
+        let mut done = 0;
+        while done < len {
+            let buffer = sink.buffer(len - done)?;
+            ensure!(!buffer.is_empty(), "Weight sink handed out an empty buffer");
+            let piece = buffer.len().min(len - done);
+            std::io::Read::read_exact(&mut file, &mut buffer[..piece])
+                .with_context(|| format!("Reading {:?}", self.location))?;
+            sink.filled(piece)?;
+            done += piece;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -182,6 +247,7 @@ fn create_tensor(shape: Vec<usize>, dt: DatumType, data: &[u8]) -> TractResult<T
             DatumType::I32 => Tensor::from_raw::<i32>(&shape, data),
             DatumType::I64 => Tensor::from_raw::<i64>(&shape, data),
             DatumType::F16 => Tensor::from_raw::<f16>(&shape, data),
+            DatumType::BF16 => Tensor::from_raw::<bf16>(&shape, data),
             DatumType::F32 => Tensor::from_raw::<f32>(&shape, data),
             DatumType::F64 => Tensor::from_raw::<f64>(&shape, data),
             DatumType::Bool => Ok(Tensor::from_raw::<u8>(&shape, data)?
@@ -216,13 +282,33 @@ fn is_external(t: &TensorProto) -> bool {
 }
 
 /// An external tensor as a weight known by its initializer name, its bytes left unread: see
-/// [`NamedStorage`]. `None` for a tensor whose data is in the proto.
-pub fn named_external_tensor(t: &TensorProto) -> TractResult<Option<Tensor>> {
+/// [`NamedStorage`]. Given the model directory, the weight reads its bytes from its external file
+/// when needed; without one it has no source. `None` for a tensor whose data is in the proto, and
+/// for bools, whose bytes need decoding (any non-zero byte is true).
+pub fn named_external_tensor(
+    t: &TensorProto,
+    model_dir: Option<&str>,
+) -> TractResult<Option<Tensor>> {
     if !t.raw_data.is_empty() || !is_external(t) {
         return Ok(None);
     }
     let (dt, shape) = datum_type_and_shape(t)?;
-    Ok(Some(NamedStorage::new(&t.name, dt, &shape, None).into_tensor()))
+    if dt == DatumType::Bool {
+        return Ok(None);
+    }
+    let source = match model_dir {
+        Some(dir) => {
+            let (location, offset, length) = external_data_range(t)?;
+            Some(Arc::new(ExternalSource {
+                model_dir: dir.into(),
+                location: location.to_string(),
+                offset: offset as u64,
+                length,
+            }) as Arc<dyn WeightSource>)
+        }
+        None => None,
+    };
+    Ok(Some(NamedStorage::new(&t.name, dt, &shape, source).into_tensor()))
 }
 
 pub fn load_tensor(
@@ -277,6 +363,11 @@ pub fn load_tensor(
                 t.int32_data.iter().map(|&x| f16::from_bits(x as u16)).collect(),
             )?
             .into(),
+            DatumType::BF16 => Array::from_shape_vec(
+                &*shape,
+                t.int32_data.iter().map(|&x| bf16::from_bits(x as u16)).collect(),
+            )?
+            .into(),
             DatumType::F32 => Array::from_shape_vec(&*shape, t.float_data.to_vec())?.into(),
             DatumType::F64 => Array::from_shape_vec(&*shape, t.double_data.to_vec())?.into(),
             DatumType::String => {
@@ -312,6 +403,52 @@ mod tests {
     #[test]
     fn unknown_elem_type_does_not_panic() {
         assert!(DataType::try_from(9999_i32).is_err());
+    }
+
+    #[test]
+    fn bf16_tensors_load_from_raw_and_int32_data() -> TractResult<()> {
+        let values = [bf16::from_f32(1.5), bf16::from_f32(-2.0), bf16::from_f32(256.0)];
+        let bits: Vec<u16> = values.iter().map(|v| v.to_bits()).collect();
+        let expected = tensor1(&values);
+        let raw = TensorProto {
+            dims: vec![3],
+            data_type: DataType::Bfloat16 as i32,
+            raw_data: bits.iter().flat_map(|b| b.to_le_bytes()).collect(),
+            ..TensorProto::default()
+        };
+        let typed = TensorProto {
+            dims: vec![3],
+            data_type: DataType::Bfloat16 as i32,
+            int32_data: bits.iter().map(|&b| b as i32).collect(),
+            ..TensorProto::default()
+        };
+        let resolver = crate::data_resolver::FopenDataResolver;
+        assert_eq!(load_tensor(&resolver, &raw, None)?, expected);
+        assert_eq!(load_tensor(&resolver, &typed, None)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn external_bool_bytes_read_as_zero_or_one() -> TractResult<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("bools.bin"), [0u8, 2, 0xff])?;
+        let entry = |key: &str, value: &str| crate::pb::StringStringEntryProto {
+            key: key.into(),
+            value: value.into(),
+        };
+        let proto = TensorProto {
+            dims: vec![3],
+            data_type: DataType::Bool as i32,
+            data_location: Some(tensor_proto::DataLocation::External as i32),
+            external_data: vec![entry("location", "bools.bin"), entry("length", "3")],
+            ..TensorProto::default()
+        };
+        let dir = dir.path().to_str().unwrap();
+        assert!(named_external_tensor(&proto, Some(dir))?.is_none());
+        let resolver = crate::data_resolver::FopenDataResolver;
+        let back = load_tensor(&resolver, &proto, Some(dir))?;
+        assert_eq!(back.try_as_plain_ram()?.as_bytes(), &[0, 1, 1]);
+        Ok(())
     }
 
     // Post-BF16 dtypes (FLOAT8E4M3FN .. FLOAT4E2M1) are now decoded by prost.

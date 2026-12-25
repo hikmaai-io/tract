@@ -6,17 +6,24 @@ mod depth_wise;
 mod direct_spatial;
 mod im2col;
 mod lazy_im2col;
-mod nhwc;
+#[cfg(target_arch = "aarch64")]
+mod ocr_depthwise9;
+#[cfg(target_arch = "x86_64")]
+mod ocr_winograd_avx2;
 mod q_sum_b;
+mod winograd_f16;
 
 use crate::internal::*;
 use crate::ops::cnn::Deconv;
 
 pub use self::blocked::BlockedConv;
 pub use self::conv::Conv;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) use self::depth_wise::{depthwise7_enabled, depthwise9_enabled};
 pub use self::direct_spatial::DirectSpatialConv;
 pub use self::im2col::Im2Col;
 pub(crate) use self::q_sum_b::QSumB;
+pub use self::winograd_f16::WinogradF16Conv;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Default)]
 pub enum KernelFormat {

@@ -6,6 +6,7 @@ use tract_core::ops::cnn::KernelFormat;
 use tract_core::ops::cnn::deconv::adjustments;
 use tract_hir::ops::cnn::PaddingSpec;
 use tract_hir::ops::nn::DataFormat;
+use tract_hir::prelude::tract_itertools::izip;
 use tract_hir::{internal::*, ops::cnn::PoolSpec};
 
 pub fn conv_transpose(
@@ -65,15 +66,14 @@ impl Expansion for ConvTranspose {
         s.equals(&outputs[0].shape[1], (self.group as i64) * inputs[1].shape[1].bex())?; // I
 
         s.given_2(&inputs[0].shape, &inputs[1].shape, move |s, x_shape, w_shape| {
-            if let (Ok(x_shape), Ok(w_shape)) = (
-                x_shape.iter().map(|d| d.to_usize()).collect::<Result<TVec<usize>, _>>(),
-                w_shape.iter().map(|d| d.to_usize()).collect::<Result<TVec<usize>, _>>(),
-            ) {
+            if let Ok(w_shape) =
+                w_shape.iter().map(|d| d.to_usize()).collect::<Result<TVec<usize>, _>>()
+            {
                 let y_shape = if let Some(output_shape) = &self.output_shape {
                     let mut y_shape = x_shape;
-                    y_shape[1] = w_shape[1] * self.group;
+                    y_shape[1] = (w_shape[1] * self.group).to_dim();
                     for (ix, d) in output_shape.iter().enumerate() {
-                        y_shape[ix + 2] = *d;
+                        y_shape[ix + 2] = d.to_dim();
                     }
                     y_shape
                 } else {
@@ -96,7 +96,6 @@ impl Expansion for ConvTranspose {
                         &self.adjustments.clone().unwrap_or_else(|| tvec!(0; x_shape.len() - 2 )),
                     )?
                 };
-                let y_shape = y_shape.iter().map(|x| x.to_dim()).collect::<TVec<TDim>>();
                 s.equals(&outputs[0].shape, y_shape)?;
             }
             Ok(())
@@ -161,27 +160,68 @@ impl Expansion for ConvTranspose {
             ci,
             co,
         );
+        let x_dt = target.outlet_fact(inputs[0])?.datum_type;
         let op = if let Some(output_shape) = &self.output_shape {
             let x_shape = &target.outlet_fact(inputs[0])?.shape;
-            let adjustments = adjustments(
-                &pool_spec,
-                &x_shape.as_concrete().context("expects concrete dim for deconv")?[2..],
+            let x_geo = &x_shape.as_concrete().context("expects concrete dim for deconv")?[2..];
+            let output_padding = self.adjustments.clone().unwrap_or_else(|| tvec!(0; x_geo.len()));
+            let (before, after) = izip!(
+                x_geo,
+                &pool_spec.kernel_shape,
                 output_shape,
-            )?;
-            tract_core::ops::cnn::Deconv::new(
+                pool_spec.strides().iter(),
+                pool_spec.dilations().iter(),
+                &output_padding,
+            )
+            .map(|(x, k, y, s, d, a)| {
+                let total = (s * (x - 1) + (k - 1) * d + 1 + a).saturating_sub(*y);
+                if self.padding_spec == PaddingSpec::SameUpper {
+                    (total / 2, total - total / 2)
+                } else {
+                    (total - total / 2, total / 2)
+                }
+            })
+            .unzip();
+            let pool_spec = PoolSpec { padding: PaddingSpec::Explicit(before, after), ..pool_spec };
+            let adjustments = adjustments(&pool_spec, x_geo, output_shape)?;
+            tract_core::ops::cnn::Deconv::with_default_compute(
                 pool_spec,
                 KernelFormat::OIHW,
                 adjustments,
                 self.group,
+                x_dt,
             )
         } else {
-            tract_core::ops::cnn::Deconv::new(
+            tract_core::ops::cnn::Deconv::with_default_compute(
                 pool_spec,
                 KernelFormat::OIHW,
                 self.adjustments.clone().unwrap_or_else(|| tvec!(0; kernel_shape.len() - 2)),
                 self.group,
+                x_dt,
             )
         };
         target.wire_node(prefix, op, &[inputs[0], kernel[0], bias])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn symbolic_spatial_input_types() -> TractResult<()> {
+        let mut model = InferenceModel::default();
+        let s = model.symbols.sym("S").to_dim();
+        let x_shape = tvec!(1.to_dim(), 24.to_dim(), s.clone() * 8, s.clone() * 8);
+        let x = model.add_source("x", f32::fact(x_shape).into())?;
+        let w = model.add_const("w", Tensor::zero::<f32>(&[24, 12, 2, 2])?)?;
+        let op =
+            ConvTranspose::new(PaddingSpec::Valid, Some(tvec!(2, 2)), None, None, None, 1, false);
+        let y = model.wire_node("deconv", expand(op), &[x, w])?;
+        model.select_output_outlets(&y)?;
+        model.analyse(false)?;
+        let shape = model.outlet_fact(y[0])?.shape.concretize();
+        assert_eq!(shape, Some(tvec!(1.to_dim(), 12.to_dim(), s.clone() * 16, s * 16)));
+        Ok(())
     }
 }

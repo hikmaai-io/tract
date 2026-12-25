@@ -6,24 +6,28 @@ use crate::context::cuda_context;
 use crate::ops::wire_cuda_conv;
 use crate::utils::as_ggml_q_fact;
 use crate::{kernels, ops, rewrite_rules};
-use DatumType::{F16, F32};
+use DatumType::{BF16, F16, F32};
 use tract_core::dyn_clone::clone_box;
 use tract_core::internal::*;
 use tract_core::model::translator::Translate;
 use tract_core::ops::cnn::conv::rewrite_kernel_conv_in_oihw;
 use tract_core::ops::cnn::conv::rewrite_kernel_deconv_in_oihw;
-use tract_core::ops::cnn::{Conv, Deconv, rewrite_conv_with_n_axis};
-use tract_core::ops::einsum::prefix_matmul::{PrefixMatMul, rewrite_einsum_to_prefix_matmul};
+use tract_core::ops::cnn::{
+    Conv, Deconv, rewrite_conv_drop_unit_spatial_axis, rewrite_conv_with_n_axis,
+};
+use tract_core::ops::einsum::prefix_matmul::{
+    PrefixMatMul, PrefixMatMulTarget, rewrite_einsum_to_prefix_matmul,
+};
 use tract_core::ops::konst::Const;
 
 tract_core::declare_knob!(
-    scopable TRACT_CUDA_FORCE_CPU,
+    prepare TRACT_CUDA_FORCE_CPU,
     String,
     String::new(),
     "Comma-separated node-name substrings forced onto the CPU instead of CUDA."
 );
 tract_core::declare_knob!(
-    scopable TRACT_CUDA_TRANSLATE_DEBUG,
+    prepare TRACT_CUDA_TRANSLATE_DEBUG,
     bool,
     false,
     "Log nodes that fail output-fact validation during CUDA translation."
@@ -35,6 +39,7 @@ use tract_gpu::ops::deconv::{GpuDeconv, wire_gpu_deconv};
 use tract_gpu::ops::group_norm::{
     GpuGroupNormApply, GpuGroupNormStats, GroupNormParams, wire_gpu_group_norm,
 };
+use tract_gpu::ops::nan_replace::GpuNanReplace;
 use tract_gpu::rewrite_rules::float_gather_indices::float_gather_nd_indices;
 use tract_gpu::rewrite_rules::layer_norm::fuse_layer_norm_affine;
 use tract_gpu::rewrite_rules::rewire_syncs::rewire_syncs;
@@ -46,7 +51,7 @@ use tract_gpu::rewrite_rules::scaled_masked_softmax::drop_unit_axes_of_scaled_ma
 use tract_gpu::sync::{
     DeviceSync, DeviceSyncKind, sync_inputs_if_required, sync_model_outputs_if_required,
 };
-use tract_gpu::tensor::{DeviceTensor, IntoDevice};
+use tract_gpu::tensor::IntoDevice;
 use tract_transformers::ops::sdpa::Sdpa;
 
 /// A registered translator that can convert a core op into a CUDA GPU op.
@@ -92,6 +97,16 @@ impl ModelTransform for CudaTransform {
     }
 }
 
+/// Layout costs on CUDA: the CPU constants, with the convolutions cuDNN only runs fast in NHWC pinned there, and
+/// depthwise convolutions preferring NHWC, where they run a dedicated kernel instead of cuDNN.
+const CUDA_LAYOUT_COSTS: tract_core::optim::cnn_layout::mincut::LayoutCosts =
+    tract_core::optim::cnn_layout::mincut::LayoutCosts {
+        nhwc_pin: Some(rewrite_rules::nhwc_conv),
+        depthwise: tract_core::optim::cnn_layout::mincut::DepthwisePreference::Nhwc,
+        depthwise_other: 4.0,
+        ..tract_core::optim::cnn_layout::mincut::LayoutCosts::CPU
+    };
+
 impl CudaTransform {
     pub fn transform_up_to_phase(
         &self,
@@ -100,6 +115,11 @@ impl CudaTransform {
     ) -> TractResult<()> {
         // Init CUDA Context if not done previously
         cuda_context();
+        tract_core::optim::cnn_layout::plan_with(
+            model,
+            tract_core::optim::cnn_layout::CnnLayout::Mincut,
+            &CUDA_LAYOUT_COSTS,
+        )?;
 
         rewire_sdpa_cuda(model)?;
         Rewriter::default()
@@ -109,7 +129,7 @@ impl CudaTransform {
             )
             .with_rule_for("lower_moe_ffn", kernels::routing::lower_moe_ffn)
             .rewrite(&(), model)?;
-        rewrite_einsum_to_prefix_matmul(model, false)?;
+        rewrite_einsum_to_prefix_matmul(model, PrefixMatMulTarget::Device)?;
         if stop_at_phase == 0 {
             return Ok(());
         }
@@ -120,6 +140,10 @@ impl CudaTransform {
             .with_rule_for("rewrite_kernel_conv_in_oihw", rewrite_kernel_conv_in_oihw)
             .with_rule_for("rewrite_kernel_deconv_in_oihw", rewrite_kernel_deconv_in_oihw)
             .with_rule_for("rewrite_conv_with_n_axis", rewrite_conv_with_n_axis)
+            .with_rule_for(
+                "rewrite_conv_drop_unit_spatial_axis",
+                rewrite_conv_drop_unit_spatial_axis,
+            )
             .with_rule_for(
                 "drop_unit_axes_of_scaled_masked_softmax",
                 drop_unit_axes_of_scaled_masked_softmax,
@@ -136,17 +160,25 @@ impl CudaTransform {
             .with_rule_for("fuse_scaled_rms_norm_in_cast", fuse_scaled_rms_norm_in_cast)
             .with_rule_for("fuse_scaled_rms_norm_out_cast", fuse_scaled_rms_norm_out_cast)
             .with_rule_for("split_multi_axis_reduce", split_multi_axis_reduce)
+            .with_rule_for(
+                "fold_gdn_beta_sigmoid",
+                tract_gpu::rewrite_rules::fold_gdn_beta_sigmoid::fold_gdn_beta_sigmoid,
+            )
             .rewrite(&(), model)?;
         Rewriter::default()
-            .with_rule_for("rewrite_conv_to_nhwc", rewrite_rules::rewrite_conv_to_nhwc)
+            .with_rule_for("rewrite_nhwc_kernel_to_ohwi", rewrite_rules::nhwc_kernel_to_ohwi)
             .rewrite(&(), model)?;
-        tract_gpu::rewrite_rules::conv_nhwc::propagate_nhwc(model)?;
 
         if stop_at_phase == 1 {
             return Ok(());
         }
 
-        *model = self.translate_model(model)?;
+        let translated = self.translate_model(model);
+        crate::with_cuda_stream(|stream| {
+            stream.release_upload_staging();
+            Ok(())
+        })?;
+        *model = translated?;
 
         if stop_at_phase == 2 {
             return Ok(());
@@ -154,6 +186,8 @@ impl CudaTransform {
 
         Rewriter::default()
             .with_rule_for("fuse_gemm_bias", rewrite_rules::fuse_gemm_bias)
+            .with_rule_for("fuse_silu_mul", rewrite_rules::fuse_silu_mul)
+            .with_rule_for("fold_apply_rope_casts", rewrite_rules::fold_apply_rope_casts)
             .rewrite(&(), model)?;
         // After elementwise fusion: only residual adds that stayed standalone
         // dispatches are worth absorbing into their norm consumer.
@@ -203,7 +237,7 @@ fn try_make_cuda_op(
     });
 
     let input_facts = source.node_input_facts(node.id)?;
-    rule_if!(input_facts.iter().all(|f| DeviceTensor::is_supported_dt(f.datum_type)));
+    rule_if!(input_facts.iter().all(|f| crate::kernels::is_cuda_dt(f.datum_type)));
 
     // Copy-based ops are fully generic (no backend-specific dispatch needed).
     if let Some(op) = tract_gpu::ops::copy_based::try_make_copy_based_op(source, node)? {
@@ -248,11 +282,11 @@ fn can_convert_to_cuda_gemm(facts: &[TypedFact]) -> bool {
         && facts[1].is_plain()
         && matches!(
             (facts[0].datum_type, facts[1].datum_type),
-            (F32, F32) | (F16, F16) | (F16, F32)
+            (F32, F32) | (F16, F16) | (F16, F32) | (F32, BF16) | (BF16, BF16)
         );
 
     regular_types_support
-        || (as_ggml_q_fact(&facts[1]).is_some() && matches!(facts[0].datum_type, F16 | F32))
+        || (as_ggml_q_fact(&facts[1]).is_some() && matches!(facts[0].datum_type, F16 | BF16 | F32))
 }
 
 fn convert_matmul_to_cuda(
@@ -292,7 +326,7 @@ fn convert_matmul_to_cuda(
         *act_outlet = target.wire_node(perm_act_name, perm_act_op, &[*act_outlet])?[0];
     }
 
-    if act_fact.datum_type == DatumType::F16 && as_ggml_q_fact(weight_fact).is_some() {
+    if matches!(act_fact.datum_type, F16 | BF16) && as_ggml_q_fact(weight_fact).is_some() {
         let in_cast_op = cuda_cast_new(DatumType::F32).unwrap();
         *act_outlet =
             target.wire_node(node.name.clone() + ".in_cast", in_cast_op, &[*act_outlet])?[0];
@@ -300,6 +334,20 @@ fn convert_matmul_to_cuda(
         let in_cast_op = cuda_cast_new(DatumType::F16).unwrap();
         *weights_outlet =
             target.wire_node(node.name.clone() + ".in_cast", in_cast_op, &[*weights_outlet])?[0];
+    } else if act_fact.datum_type == DatumType::F32 && weight_fact.datum_type == DatumType::BF16 {
+        let in_cast_op = cuda_cast_new(DatumType::F32).unwrap();
+        *weights_outlet =
+            target.wire_node(node.name.clone() + ".in_cast", in_cast_op, &[*weights_outlet])?[0];
+    } else if act_fact.datum_type == DatumType::BF16
+        && model.node_output_facts(node.id)?[0].datum_type != DatumType::BF16
+    {
+        // A wider declared output must not see the product rounded to bf16 first.
+        for (outlet, suffix) in
+            [(&mut *act_outlet, ".in_cast_a"), (&mut *weights_outlet, ".in_cast_w")]
+        {
+            let cast = cuda_cast_new(DatumType::F32).unwrap();
+            *outlet = target.wire_node(node.name.clone() + suffix, cast, &[*outlet])?[0];
+        }
     }
 
     if !transpose_weight {
@@ -458,9 +506,14 @@ fn convert_sdpa_to_cuda_flash_attn(
     // ----- casts
     let q_dt = qf.datum_type().unwrap();
     let kv_dt = kf.datum_type().unwrap();
-    mut_cast(target, &node.name, k, kv_dt, DatumType::F16, ".cast_k")?;
-    mut_cast(target, &node.name, v, kv_dt, DatumType::F16, ".cast_v")?;
-    mut_cast(target, &node.name, q, q_dt, DatumType::F16, ".cast_q")?;
+    let attn_dt = if q_dt == kv_dt && kernels::flash_attn::CudaFlashAttn::is_supported_dt(q_dt) {
+        q_dt
+    } else {
+        DatumType::F16
+    };
+    mut_cast(target, &node.name, k, kv_dt, attn_dt, ".cast_k")?;
+    mut_cast(target, &node.name, v, kv_dt, attn_dt, ".cast_v")?;
+    mut_cast(target, &node.name, q, q_dt, attn_dt, ".cast_q")?;
 
     // ----- rank normalize
     let mut added_head_axis = false;
@@ -473,7 +526,7 @@ fn convert_sdpa_to_cuda_flash_attn(
     // ----- mask: cast & reshape
     if let Some(mf) = mask_fact {
         let m = m_opt.unwrap();
-        mut_cast(target, &node.name, m, mf.datum_type().unwrap(), DatumType::F16, ".cast_m")?;
+        mut_cast(target, &node.name, m, mf.datum_type().unwrap(), attn_dt, ".cast_m")?;
         if mf.rank() != 4 {
             let ax = tract_gpu::ops::change_axes::GpuAxisOp::new(AxisOp::Add(1));
             *m = target.wire_node(name(&node.name, ".reshape_m"), ax, &[*m])?[0];
@@ -498,7 +551,7 @@ fn convert_sdpa_to_cuda_flash_attn(
         )?;
     }
 
-    if q_dt != DatumType::F16 {
+    if q_dt != attn_dt {
         out =
             target.wire_node(name(&node.name, ".cast_out"), cuda_cast_new(q_dt).unwrap(), &out)?;
     }
@@ -519,7 +572,6 @@ impl Translate<TypedFact, Box<dyn TypedOp>, TypedFact, Box<dyn TypedOp>> for Cud
         if let Some(op) = node.op_as::<PrefixMatMul>() {
             let facts: Vec<TypedFact> = input_facts.iter().map(|f| (*f).clone()).collect();
             if !op.transpose_c
-                && op.quantize_output.is_none()
                 && (can_convert_to_cuda_gemm(&facts)
                     || can_convert_to_cuda_gemm(&[facts[1].clone(), facts[0].clone()]))
             {
@@ -540,8 +592,8 @@ impl Translate<TypedFact, Box<dyn TypedOp>, TypedFact, Box<dyn TypedOp>> for Cud
             return sync_model_outputs_if_required(source, node, target, outlet_ids);
         }
         if let Some(conv) = node.op_as::<Conv>()
-            && input_facts.iter().all(|f| DeviceTensor::is_supported_dt(f.datum_type))
-            && matches!(input_facts[0].datum_type, F16 | F32)
+            && input_facts.iter().all(|f| crate::kernels::is_cuda_dt(f.datum_type))
+            && matches!(input_facts[0].datum_type, F16 | BF16 | F32)
         {
             let device_inputs =
                 sync_inputs_if_required(target, node, mapping, DeviceSyncKind::ToDevice)?;
@@ -584,7 +636,8 @@ impl Translate<TypedFact, Box<dyn TypedOp>, TypedFact, Box<dyn TypedOp>> for Cud
             return sync_model_outputs_if_required(source, node, target, outlet_ids);
         }
         if let Some(op) = node.op_as::<Deconv>()
-            && GpuDeconv::is_supported(op, &input_facts)
+            && GpuDeconv::is_supported_layout(op, &input_facts)
+            && matches!(input_facts[0].datum_type, F16 | BF16 | F32)
         {
             let device_inputs =
                 sync_inputs_if_required(target, node, mapping, DeviceSyncKind::ToDevice)?;
@@ -599,9 +652,24 @@ impl Translate<TypedFact, Box<dyn TypedOp>, TypedFact, Box<dyn TypedOp>> for Cud
                 wire_gpu_deconv(source, node, target, &device_inputs, deconv, bias_add)?;
             return sync_model_outputs_if_required(source, node, target, outlet_ids);
         }
+        // Only `x` goes to the device: the IsNan condition is left unused.
+        if let Some(value) = crate::kernels::nn::nan_replace_fill(source, node)? {
+            let mut input = mapping[&node.inputs[2]];
+            if target.outlet_fact(input)?.as_device_fact().is_none() {
+                input = target.wire_node(
+                    format!("{}.to-device-0", node.name),
+                    DeviceSync::new(DeviceSyncKind::ToDevice),
+                    &[input],
+                )?[0];
+            }
+            let op =
+                GpuNanReplace::new(value, "Cuda", crate::kernels::nn::cuda_nan_replace_dispatch);
+            let outlet_ids = target.wire_node(node.name.clone(), op, &[input])?;
+            return sync_model_outputs_if_required(source, node, target, outlet_ids);
+        }
         // Const: inline conversion, not a GPU op
         if let Some(op) = node.op_as::<Const>()
-            && DeviceTensor::is_supported_dt(op.val().datum_type())
+            && crate::kernels::is_cuda_dt(op.val().datum_type())
         {
             let device_inputs =
                 sync_inputs_if_required(target, node, mapping, DeviceSyncKind::ToDevice)?;
@@ -693,7 +761,7 @@ fn split_multi_axis_reduce(
     let mut axes = op.axes.clone();
     axes.sort();
     for (i, &axis) in axes.iter().rev().enumerate() {
-        let single = Reduce { axes: tvec![axis], reducer: op.reducer };
+        let single = Reduce::new(tvec![axis], op.reducer);
         wire = patch.wire_node(format!("{node_name}.axis_{i}"), single, &[wire])?[0];
     }
     patch.shunt_outside(model, node.id.into(), wire)?;
@@ -719,8 +787,7 @@ mod test {
             transpose_a: false,
             transpose_b: false,
             transpose_c: false,
-            quantize_output: None,
-            operating_dt: Some(DatumType::F32),
+            compute_dt: Some(DatumType::F32),
         };
 
         let matmul_out = model.wire_node("matmul", op, &[source_a, source_b])?;
@@ -756,8 +823,8 @@ mod tests {
             "sdpa",
             Sdpa {
                 scale: None,
-                datum_type: f32::datum_type(),
-                acc_datum_type: f32::datum_type(),
+                out_dt: f32::datum_type(),
+                compute_dt: Some(f32::datum_type()),
                 is_causal: false,
             },
             &[q, k, v],
@@ -809,8 +876,8 @@ mod tests {
             "sdpa",
             Sdpa {
                 scale: None,
-                datum_type: f16::datum_type(),
-                acc_datum_type: f32::datum_type(),
+                out_dt: f16::datum_type(),
+                compute_dt: Some(f32::datum_type()),
                 is_causal: false,
             },
             &[q, cached[0], cached[1]],
@@ -887,6 +954,48 @@ mod tests {
         Ok(())
     }
 
+    fn ramp(shape: &[usize]) -> TractResult<Tensor> {
+        let len = shape.iter().product::<usize>();
+        let values = (0..len).map(|i| ((i * 7 % 13) as f32 - 6.0) / 8.0).collect::<Vec<_>>();
+        Tensor::from_shape(shape, &values)?.cast_to_dt(DatumType::BF16).map(|t| t.into_owned())
+    }
+
+    #[test]
+    fn bf16_conv_over_a_unit_spatial_axis_runs_in_two_dimensions() -> TractResult<()> {
+        use tract_core::ops::cnn::{KernelFormat, PaddingSpec, PoolSpec};
+        use tract_core::ops::nn::DataFormat;
+        let mut model = TypedModel::default();
+        let x = model.add_source("x", TypedFact::dt_shape(DatumType::BF16, [1, 8, 1, 6, 6]))?;
+        let kernel = model.add_const("kernel", ramp(&[4, 8, 1, 3, 3])?)?;
+        let bias = model.add_const("bias", ramp(&[4])?)?;
+        let conv = Conv {
+            pool_spec: PoolSpec {
+                data_format: DataFormat::NCHW,
+                kernel_shape: tvec![1, 3, 3],
+                padding: PaddingSpec::Explicit(tvec![0, 1, 1], tvec![0, 1, 1]),
+                dilations: None,
+                strides: None,
+                input_channels: 8,
+                output_channels: 4,
+            },
+            kernel_fmt: KernelFormat::OIHW,
+            group: 1,
+            compute_dt: None,
+            out_dt: DatumType::BF16,
+            quantized: false,
+        };
+        let y = model.wire_node("conv", conv, &[x, kernel, bias])?;
+        model.select_output_outlets(&y)?;
+        let input = tvec!(ramp(&[1, 8, 1, 6, 6])?.into_tvalue());
+        let expected = model.clone().into_runnable()?.run(input.clone())?;
+        let cuda = CudaTransform.transform_into(model)?;
+        let conv =
+            cuda.nodes().iter().find(|n| n.op.name() == "CudaConv").context("no CudaConv")?;
+        assert_eq!(conv.outputs[0].fact.rank(), 4, "the unit spatial axis should be dropped");
+        let found = cuda.into_runnable()?.run(input)?;
+        found[0].close_enough(&expected[0], Approximation::Approximate)
+    }
+
     /// `x + 1`, then the `host*` nodes `wire_host` adds forced onto the CPU,
     /// then a sum over the last axis: run on CUDA, it must match the CPU.
     fn run_host_nodes_between_device_ops(
@@ -897,7 +1006,7 @@ mod tests {
         let one = model.add_const("one", rctensor2(&[[1f32]]))?;
         let a = model.wire_node("a", tract_core::ops::math::add(), &[x, one])?[0];
         let host = wire_host(&mut model, a)?;
-        let sum = Reduce { axes: tvec!(1), reducer: tract_core::ops::nn::Reducer::Sum };
+        let sum = Reduce::new(tvec!(1), tract_core::ops::nn::Reducer::Sum);
         let b = model.wire_node("b", sum, &[host])?[0];
         model.select_output_outlets(&[b])?;
 

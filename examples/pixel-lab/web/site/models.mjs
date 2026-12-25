@@ -1,6 +1,7 @@
 // The segmenters the page offers. MediaPipe and the fp32 RVM come from Hugging Face at a pinned
-// revision. prepare-models.py writes the webcam MODNet, the PP-HumanSegV2 person channel, the five
-// Longpipe landscape mattes and the fp16 RVM into dist/models. Longpipe keeps an f32 camera and an
+// revision. prepare-models.py writes the webcam MODNet, the PP-HumanSegV2 person channel, the
+// MediaPipe multiclass person mask, the five Longpipe landscape mattes and the fp16 RVM into
+// dist/models. Longpipe keeps an f32 camera and an
 // f32 mask; `f16Body` runs the network in f16. The fp16 RVM file is the official graph with two
 // Casts, so the camera and the matte are float32 and the recurrent state stays float16. The
 // PP-HumanSegV2 slice is not published upstream, so it is fetched from tract-test-assets.
@@ -22,6 +23,8 @@ export const MODELS = [
     height: 256,
     mean: [0, 0, 0],
     std: [1, 1, 1],
+    f16Option: true,
+    sharedDevice: true,
   },
   {
     id: 'mediapipe-landscape',
@@ -35,6 +38,22 @@ export const MODELS = [
     height: 144,
     mean: [0, 0, 0],
     std: [1, 1, 1],
+    f16Option: true,
+    sharedDevice: true,
+  },
+  {
+    id: 'selfie-multiclass',
+    name: 'MediaPipe multiclass 256 × 256',
+    note: 'everything but the background class, frame stretched to a square',
+    url: 'models/selfie_multiclass.onnx',
+    bytes: 16304089,
+    sha256: 'cd5b9ad028004bced4dab14b9910236a644842ed01b820e64eac99aa2559ae95',
+    source: 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/1/selfie_multiclass_256x256.tflite',
+    width: 256,
+    height: 256,
+    mean: [0.5, 0.5, 0.5],
+    std: [0.5, 0.5, 0.5],
+    anyShape: true,
   },
   {
     id: 'pp-humanseg-v2',
@@ -61,6 +80,7 @@ export const MODELS = [
     height: 288,
     mean: [0.5, 0.5, 0.5],
     std: [0.5, 0.5, 0.5],
+    f16Option: true,
   },
   {
     id: 'lp-xs',
@@ -180,6 +200,23 @@ export function holdsUncertainMask(entry) {
   return entry.kind !== 'rvm';
 }
 
+// Models that may run in f16 with f16 accumulation on request, keeping an f32 camera and mask.
+export function offersF16(entry) {
+  return entry.f16Option === true;
+}
+
+// Whether the network runs in f16: always for an f16Body model, on request for an f16Option one.
+export function runsF16(entry, requested) {
+  return entry.f16Body === true || (offersF16(entry) && requested === true);
+}
+
+// A model fast enough to share tract's GPU device with the compositor. Its mask is then sampled
+// where tract wrote it. A slower model keeps a device of its own, so the video is not held
+// behind each inference on one in-order queue.
+export function sharesDeviceByDefault(entry) {
+  return entry.sharedDevice === true;
+}
+
 export function capture(id) {
   const found = CAPTURES.find(candidate => candidate.id === id);
   if (!found) throw new Error(`Unsupported capture size ${id}`);
@@ -194,12 +231,13 @@ export function frameShape(width, height) {
   return width >= height ? 'landscape' : 'portrait';
 }
 
-// RVM reads the camera frame, so it fits every shape. The others are shown only when their
-// input shape matches the capture, so a 16:9 camera is not offered a square model.
+// RVM reads the camera frame, so it fits every shape. An anyShape model takes the frame stretched
+// to its input, as MediaPipe feeds it. The others are shown only when their input shape matches
+// the capture.
 export function modelsFor(width, height) {
   const shape = frameShape(width, height);
   return MODELS.filter(entry => {
-    if (entry.kind === 'rvm') return true;
+    if (entry.kind === 'rvm' || entry.anyShape === true) return true;
     return frameShape(entry.width, entry.height) === shape;
   });
 }

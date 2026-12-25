@@ -10,6 +10,13 @@ use num_traits::Zero;
 /// is 121. The taps live in stack arrays of this size, two per call.
 const MAX_VECTORISED_TAPS: usize = 128;
 
+crate::declare_knob!(
+    global TRACT_DISABLE_DEPTHWISE_PLANE,
+    bool,
+    false,
+    "Disable the x86 whole-plane f32 depthwise kernel, falling back to the zone walk."
+);
+
 /// Depthwise convolution: one kernel per channel, as many output channels as input ones. The
 /// geometry is resolved against the input shape at eval when it is symbolic.
 #[derive(Debug, Clone, new, Hash, PartialEq, Eq)]
@@ -29,7 +36,46 @@ impl Op for DepthWise {
     }
 
     fn info(&self) -> TractResult<Vec<String>> {
-        Ok(vec![format!("{:?}", self.geometry)])
+        let info = vec![format!("{:?}", self.geometry)];
+        #[cfg(target_arch = "aarch64")]
+        if depthwise9_enabled()
+            && tract_linalg::multithread::current_executor_threads() == 1
+            && let crate::ops::cnn::pools::PoolGeometry::Concrete(geo) = &self.geometry
+            && !geo.input_shape.fmt.c_is_last()
+            && geo.input_shape.n().copied().unwrap_or(1) == 1
+            && matches!(geo.input_shape.hw_dims(), [h, w]
+                if h == w && super::ocr_depthwise9::supports(*geo.input_shape.c(), *h))
+            && geo.input_shape.shape == geo.output_shape.shape
+            && geo.patch.spec.kernel_shape.as_slice() == [9, 9]
+            && geo.patch.spec.strides.as_slice() == [1, 1]
+            && geo.patch.spec.dilations.as_slice() == [1, 1]
+            && geo.patch.pad_before.as_slice() == [4, 4]
+            && geo.patch.pad_after.as_slice() == [4, 4]
+        {
+            return Ok(
+                [info, vec!["NEON FP32 planar 9x9 candidate (single thread)".into()]].concat()
+            );
+        }
+        #[cfg(target_arch = "aarch64")]
+        if depthwise7_enabled()
+            && tract_linalg::multithread::current_executor_threads() == 1
+            && let crate::ops::cnn::pools::PoolGeometry::Concrete(geo) = &self.geometry
+            && !geo.input_shape.fmt.c_is_last()
+            && geo.input_shape.n().copied().unwrap_or(1) == 1
+            && matches!(geo.input_shape.hw_dims(), [h, w]
+                if h == w && crate::optim::cnn_layout::supports_planar7(*geo.input_shape.c(), *h))
+            && geo.input_shape.shape == geo.output_shape.shape
+            && geo.patch.spec.kernel_shape.as_slice() == [7, 7]
+            && geo.patch.spec.strides.as_slice() == [1, 1]
+            && geo.patch.spec.dilations.as_slice() == [1, 1]
+            && geo.patch.pad_before.as_slice() == [3, 3]
+            && geo.patch.pad_after.as_slice() == [3, 3]
+        {
+            return Ok(
+                [info, vec!["NEON FP32 planar 7x7 candidate (single thread)".into()]].concat()
+            );
+        }
+        Ok(info)
     }
 
     fn validation(&self) -> Validation {
@@ -37,6 +83,43 @@ impl Op for DepthWise {
     }
 
     op_as_typed_op!();
+}
+
+#[cfg(any(test, target_arch = "aarch64"))]
+fn planar_neon_enabled(setting: Option<bool>, has_neon: bool) -> bool {
+    has_neon && setting != Some(false)
+}
+
+#[cfg(target_arch = "aarch64")]
+crate::declare_knob!(
+    global TRACT_ENABLE_OCR_DEPTHWISE9_NEON,
+    Option<bool>,
+    None,
+    "Use the guarded single-thread FP32 9x9 planar depthwise kernel on AArch64 NEON."
+);
+
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn depthwise9_enabled() -> bool {
+    planar_neon_enabled(
+        TRACT_ENABLE_OCR_DEPTHWISE9_NEON.get(),
+        std::arch::is_aarch64_feature_detected!("neon"),
+    )
+}
+
+#[cfg(target_arch = "aarch64")]
+crate::declare_knob!(
+    global TRACT_ENABLE_OCR_DEPTHWISE7_NEON,
+    Option<bool>,
+    None,
+    "Use the guarded single-thread FP32 7x7 planar depthwise kernel on AArch64 NEON."
+);
+
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn depthwise7_enabled() -> bool {
+    planar_neon_enabled(
+        TRACT_ENABLE_OCR_DEPTHWISE7_NEON.get(),
+        std::arch::is_aarch64_feature_detected!("neon"),
+    )
 }
 
 impl EvalOp for DepthWise {
@@ -50,6 +133,20 @@ impl EvalOp for DepthWise {
             output_shape: &geometry.output_shape,
         };
         let dt = inputs[0].datum_type();
+        #[cfg(target_arch = "aarch64")]
+        if dt == f32::datum_type()
+            && let Some(output) = self.eval_ocr_depthwise9_neon(&dw, &inputs)?
+        {
+            return Ok(tvec!(output.into_tvalue()));
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        if dt == f32::datum_type()
+            && let Some(output) = self.eval_ocr_depthwise7_neon(&dw, &inputs)?
+        {
+            return Ok(tvec!(output.into_tvalue()));
+        }
+
         #[cfg(target_arch = "aarch64")]
         if dt == f16::datum_type() && tract_linalg::arm64::has_fp16() {
             return unsafe {
@@ -70,7 +167,99 @@ impl Resolved<'_> {
         &self,
         inputs: TVec<TValue>,
     ) -> TractResult<TVec<TValue>> {
+        #[cfg(target_arch = "x86_64")]
+        if T::datum_type() == f32::datum_type()
+            && let Some(plane) = self.x86_plane_geometry()
+        {
+            return self.eval_planes_f32(inputs, plane);
+        }
         unsafe { eval_t_generic::<T>(self, inputs, |a, b| a + b, |a, b| a * b) }
+    }
+
+    /// The plane geometry when every (n, c) plane of input and output is contiguous and the
+    /// x86 plane kernel takes the convolution: 2D, NCHW-like, unit dilation, strides of 1 or 2.
+    #[cfg(target_arch = "x86_64")]
+    fn x86_plane_geometry(&self) -> Option<tract_linalg::x86_64::depthwise::DepthwisePlane> {
+        use tract_linalg::x86_64::depthwise::DepthwisePlane;
+        let (i, o, spec) = (self.input_shape, self.output_shape, &self.patch.spec);
+        if TRACT_DISABLE_DEPTHWISE_PLANE.get()
+            || i.fmt.c_is_last()
+            || i.hw_rank() != 2
+            || spec.dilations.iter().any(|&d| d != 1)
+            || !std::is_x86_feature_detected!("avx")
+        {
+            return None;
+        }
+        let (h, w, oh, ow) = (i.hw_dims()[0], i.hw_dims()[1], o.hw_dims()[0], o.hw_dims()[1]);
+        if *i.w_stride() != 1
+            || *i.h_stride() != w
+            || *i.c_stride() != h * w
+            || *o.w_stride() != 1
+            || *o.h_stride() != ow
+            || *o.c_stride() != oh * ow
+        {
+            return None;
+        }
+        let plane = DepthwisePlane {
+            h,
+            w,
+            kh: spec.kernel_shape[0],
+            kw: spec.kernel_shape[1],
+            stride_h: spec.strides[0],
+            stride_w: spec.strides[1],
+            pad_top: self.patch.pad_before[0],
+            pad_left: self.patch.pad_before[1],
+            oh,
+            ow,
+        };
+        plane.supported().then_some(plane)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn eval_planes_f32(
+        &self,
+        inputs: TVec<TValue>,
+        plane: tract_linalg::x86_64::depthwise::DepthwisePlane,
+    ) -> TractResult<TVec<TValue>> {
+        let (img, kernel, bias) = args_3!(inputs);
+        let c = *self.input_shape.c();
+        let taps = plane.kh * plane.kw;
+        let k_stride = kernel.strides()[1] as usize;
+        let img = img.try_as_plain_ram()?.as_slice::<f32>()?;
+        let kernel = kernel.try_as_plain_ram()?.as_slice::<f32>()?;
+        let bias = bias.try_as_plain_ram()?.as_slice::<f32>()?;
+        ensure!(bias.len() >= c && kernel.len() >= (c - 1) * k_stride + taps);
+        let in_plane = plane.h * plane.w;
+        let out_plane = plane.oh * plane.ow;
+        let mut output = unsafe { Tensor::uninitialized::<f32>(&self.output_shape.shape)? };
+        let planes = output.len() / out_plane;
+        ensure!(img.len() == planes * in_plane && planes.is_multiple_of(c));
+        tract_linalg::multithread::par_chunks_mut(
+            unsafe { output.as_slice_mut_unchecked::<f32>() },
+            out_plane,
+            self.threading_work(planes * out_plane),
+            |first, chunk| {
+                for (ix, out) in chunk.chunks_mut(out_plane).enumerate() {
+                    let p = first + ix;
+                    let ci = p % c;
+                    let input = &img[p * in_plane..][..in_plane];
+                    let ker = &kernel[ci * k_stride..][..taps];
+                    // SAFETY: the slices cover the plane geometry, which `supported` accepts,
+                    // and AVX was detected when the geometry was built.
+                    unsafe {
+                        tract_linalg::x86_64::depthwise::depthwise_plane_f32(
+                            input.as_ptr(),
+                            out.as_mut_ptr(),
+                            ker,
+                            bias[ci],
+                            &plane,
+                        )
+                    };
+                }
+                Ok(())
+            },
+        )?;
+        Ok(tvec!(output.into_tvalue()))
     }
 
     /// The work `par_chunks_mut` is told about for `outputs` output points. The launch
@@ -91,7 +280,251 @@ impl Resolved<'_> {
     }
 }
 
+/// Plane-at-a-time driver for zero-padded 2-D depthwise on row-major planes. Each input plane is
+/// copied into a zero-padded buffer, so every output point is a full-kernel one and each output
+/// row is one call of the width-inner kernel: no border zone is left to the scalar fallback.
+struct PaddedPlanes<T> {
+    kernel: tract_linalg::routines::DepthwiseW<T>,
+    rows_kernel: Option<tract_linalg::routines::DepthwiseRows<T>>,
+    kernel_hw: [usize; 2],
+    offsets: TVec<isize>,
+    taps: Vec<T>,
+    padded: Vec<T>,
+    input_hw: [usize; 2],
+    output_hw: [usize; 2],
+    pad_before: [usize; 2],
+    padded_width: usize,
+    strides: [usize; 2],
+    s2_kernel: Option<tract_linalg::routines::DepthwiseS2F16>,
+}
+
+impl<T: Datum + Copy + Zero> PaddedPlanes<T> {
+    /// `None` unless the geometry is a padded 2-D one with contiguous row-major input and output
+    /// planes, a kernel of 2 to [`MAX_VECTORISED_TAPS`] taps, and this host has a kernel for `T`.
+    fn new(dw: &Resolved) -> Option<Self> {
+        let kernel = tract_linalg::routines::depthwise_w::<T>()?;
+        let spec = &dw.patch.spec;
+        let taps = spec.kernel_shape.iter().product::<usize>();
+        let (input, output) = (dw.input_shape, dw.output_shape);
+        let contiguous = |shape: &DataShape| {
+            shape.hw_rank() == 2 && shape.hw_strides() == [shape.hw_dims()[1], 1]
+        };
+        if !dw.patch.padded
+            || spec.kernel_shape.len() != 2
+            || !(2..=MAX_VECTORISED_TAPS).contains(&taps)
+            || !contiguous(input)
+            || !contiguous(output)
+        {
+            return None;
+        }
+        let input_hw = [input.hw_dims()[0], input.hw_dims()[1]];
+        let output_hw = [output.hw_dims()[0], output.hw_dims()[1]];
+        let pad_before = [dw.patch.pad_before[0], dw.patch.pad_before[1]];
+        let strides = [spec.strides[0], spec.strides[1]];
+        let extent = |axis: usize| {
+            let reach = output_hw[axis].saturating_sub(1) * strides[axis]
+                + (spec.kernel_shape[axis] - 1) * spec.dilations[axis]
+                + 1;
+            reach.max(input_hw[axis] + pad_before[axis])
+        };
+        let (padded_height, padded_width) = (extent(0), extent(1));
+        let offsets = (0..spec.kernel_shape[0])
+            .flat_map(|y| (0..spec.kernel_shape[1]).map(move |x| (y, x)))
+            .map(|(y, x)| (y * spec.dilations[0] * padded_width + x * spec.dilations[1]) as isize)
+            .collect();
+        let unit_steps = strides == [1, 1] && spec.dilations[..] == [1, 1];
+        let rows_kernel = tract_linalg::routines::depthwise_rows::<T>().filter(|_| unit_steps);
+        let s2_kernel = if strides == [2, 2]
+            && spec.dilations[..] == [1, 1]
+            && spec.kernel_shape[..] == [3, 3]
+            && T::datum_type() == f16::datum_type()
+        {
+            tract_linalg::routines::depthwise_s2_f16()
+        } else {
+            None
+        };
+        Some(PaddedPlanes {
+            kernel,
+            rows_kernel,
+            kernel_hw: [spec.kernel_shape[0], spec.kernel_shape[1]],
+            offsets,
+            taps: vec![T::zero(); taps],
+            padded: vec![T::zero(); padded_height * padded_width],
+            input_hw,
+            output_hw,
+            pad_before,
+            padded_width,
+            strides,
+            s2_kernel,
+        })
+    }
+
+    /// One plane: `kernel` holds the plane's taps in row-major order.
+    ///
+    /// # Safety
+    /// `input` and `output` address whole planes, and `kernel` and its `taps` values are readable.
+    unsafe fn run(&mut self, input: *const T, kernel: *const T, bias: T, output: *mut T) {
+        let [height, width] = self.input_hw;
+        for y in 0..height {
+            let row = unsafe { std::slice::from_raw_parts(input.add(y * width), width) };
+            let at = (y + self.pad_before[0]) * self.padded_width + self.pad_before[1];
+            self.padded[at..at + width].copy_from_slice(row);
+        }
+        let taps = unsafe { std::slice::from_raw_parts(kernel, self.taps.len()) };
+        self.taps.copy_from_slice(taps);
+        let [output_height, output_width] = self.output_hw;
+        if let Some(s2_kernel) = self.s2_kernel {
+            let f16_taps = unsafe {
+                std::slice::from_raw_parts(self.taps.as_ptr() as *const f16, self.taps.len())
+            };
+            let bias_f16 = unsafe { *(&bias as *const T as *const f16) };
+            let done = unsafe {
+                s2_kernel(
+                    self.padded.as_ptr() as *const f16,
+                    output as *mut f16,
+                    f16_taps,
+                    bias_f16,
+                    output_width,
+                    output_height,
+                    self.padded_width as isize,
+                )
+            };
+            if done {
+                return;
+            }
+        }
+        if let Some(rows_kernel) = self.rows_kernel {
+            let done = unsafe {
+                rows_kernel(
+                    self.padded.as_ptr(),
+                    output,
+                    &self.taps,
+                    self.kernel_hw[0],
+                    self.kernel_hw[1],
+                    bias,
+                    output_width,
+                    output_height,
+                    self.padded_width as isize,
+                    output_width as isize,
+                )
+            };
+            if done {
+                return;
+            }
+        }
+        for y in 0..output_height {
+            unsafe {
+                (self.kernel)(
+                    self.padded.as_ptr().add(y * self.strides[0] * self.padded_width),
+                    output.add(y * output_width),
+                    &self.taps,
+                    &self.offsets,
+                    bias,
+                    output_width,
+                    self.strides[1] as isize,
+                );
+            }
+        }
+    }
+}
+
 impl DepthWise {
+    #[cfg(target_arch = "aarch64")]
+    fn eval_ocr_depthwise9_neon(
+        &self,
+        dw: &Resolved<'_>,
+        inputs: &[TValue],
+    ) -> TractResult<Option<Tensor>> {
+        if !depthwise9_enabled()
+            || tract_linalg::multithread::current_executor_threads() != 1
+            || dw.input_shape.fmt.c_is_last()
+            || dw.input_shape.n().copied().unwrap_or(1) != 1
+            || dw.output_shape.shape != dw.input_shape.shape
+            || dw.patch.spec.kernel_shape.as_slice() != [9, 9]
+            || dw.patch.spec.strides.as_slice() != [1, 1]
+            || dw.patch.spec.dilations.as_slice() != [1, 1]
+            || dw.patch.pad_before.as_slice() != [4, 4]
+            || dw.patch.pad_after.as_slice() != [4, 4]
+        {
+            return Ok(None);
+        }
+        let &[h, w] = dw.input_shape.hw_dims() else { return Ok(None) };
+        let channels = *dw.input_shape.c();
+        if h != w || !super::ocr_depthwise9::supports(channels, h) {
+            return Ok(None);
+        }
+        let [x, w, b] = inputs else { return Ok(None) };
+        if w.datum_type() != f32::datum_type()
+            || b.datum_type() != f32::datum_type()
+            || x.shape() != dw.input_shape.shape.as_slice()
+            || w.shape() != [channels, 1, 81]
+            || b.len() != channels
+        {
+            return Ok(None);
+        }
+        let (Some(x), Some(w), Some(b)) = (x.as_plain_ram(), w.as_plain_ram(), b.as_plain_ram())
+        else {
+            return Ok(None);
+        };
+        let mut y = Tensor::zero::<f32>(&dw.output_shape.shape)?;
+        let written = super::ocr_depthwise9::run(
+            x.as_slice::<f32>()?,
+            w.as_slice::<f32>()?,
+            b.as_slice::<f32>()?,
+            y.try_as_plain_ram_mut()?.as_slice_mut::<f32>()?,
+            h,
+        );
+        Ok(written.then_some(y))
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn eval_ocr_depthwise7_neon(
+        &self,
+        dw: &Resolved<'_>,
+        inputs: &[TValue],
+    ) -> TractResult<Option<Tensor>> {
+        if !depthwise7_enabled()
+            || tract_linalg::multithread::current_executor_threads() != 1
+            || dw.input_shape.fmt.c_is_last()
+            || dw.input_shape.n().copied().unwrap_or(1) != 1
+            || dw.output_shape.shape != dw.input_shape.shape
+            || dw.patch.spec.kernel_shape.as_slice() != [7, 7]
+            || dw.patch.spec.strides.as_slice() != [1, 1]
+            || dw.patch.spec.dilations.as_slice() != [1, 1]
+            || dw.patch.pad_before.as_slice() != [3, 3]
+            || dw.patch.pad_after.as_slice() != [3, 3]
+        {
+            return Ok(None);
+        }
+        let &[h, w] = dw.input_shape.hw_dims() else { return Ok(None) };
+        let channels = *dw.input_shape.c();
+        if h != w || !crate::optim::cnn_layout::supports_planar7(channels, h) {
+            return Ok(None);
+        }
+        let [x, w, b] = inputs else { return Ok(None) };
+        if w.datum_type() != f32::datum_type()
+            || b.datum_type() != f32::datum_type()
+            || x.shape() != dw.input_shape.shape.as_slice()
+            || w.shape() != [channels, 1, 49]
+            || b.len() != channels
+        {
+            return Ok(None);
+        }
+        let (Some(x), Some(w), Some(b)) = (x.as_plain_ram(), w.as_plain_ram(), b.as_plain_ram())
+        else {
+            return Ok(None);
+        };
+        let mut y = Tensor::zero::<f32>(&dw.output_shape.shape)?;
+        let written = super::ocr_depthwise9::run7(
+            x.as_slice::<f32>()?,
+            w.as_slice::<f32>()?,
+            b.as_slice::<f32>()?,
+            y.try_as_plain_ram_mut()?.as_slice_mut::<f32>()?,
+            h,
+        );
+        Ok(written.then_some(y))
+    }
+
     fn shapes(&self) -> TractResult<(SymDataShape, SymDataShape)> {
         let to_dim = |shape: &DataShape| {
             shape.fmt.shape(shape.shape.iter().map(|d| d.to_dim()).collect::<TVec<TDim>>())
@@ -241,6 +674,24 @@ macro_rules! impl_eval {
                         // channel of it -- the difference was a 63% tax on small planes, which is
                         // a third of the frame on the streaming models.
                         if first == 0 && chunk.len() == total {
+                            if let Some(mut planes) = PaddedPlanes::<T>::new(dw) {
+                                for ni in 0..n as isize {
+                                    for ci in 0..c {
+                                        unsafe {
+                                            planes.run(
+                                                (i_base as *const T)
+                                                    .offset(n_stride_i * ni + c_stride_i * ci),
+                                                (k_base as *const T).offset(k_stride_i * ci),
+                                                *(b_base as *const T).offset(ci),
+                                                chunk
+                                                    .as_mut_ptr()
+                                                    .offset(n_stride_o * ni + c_stride_o * ci),
+                                            )
+                                        }
+                                    }
+                                }
+                                return Ok(());
+                            }
                             let mut scanners = dw.zone_scanners();
                             unsafe {
                                 for ni in 0..n as isize {
@@ -262,6 +713,23 @@ macro_rules! impl_eval {
                                             c,
                                         )
                                     }
+                                }
+                            }
+                            return Ok(());
+                        }
+                        if let Some(mut planes) = PaddedPlanes::<T>::new(dw) {
+                            for (ix, out) in chunk.chunks_mut(plane).enumerate() {
+                                let row = first + ix;
+                                let (ni, ci) = (row / c_us, row % c_us);
+                                unsafe {
+                                    planes.run(
+                                        (i_base as *const T).offset(
+                                            n_stride_i * ni as isize + c_stride_i * ci as isize,
+                                        ),
+                                        (k_base as *const T).offset(k_stride_i * ci as isize),
+                                        *(b_base as *const T).add(ci),
+                                        out.as_mut_ptr(),
+                                    )
                                 }
                             }
                             return Ok(());
@@ -892,6 +1360,21 @@ let sum = bias + p0 + p1 + p2 + p3;
      */
 
 #[cfg(test)]
+mod planar_neon_policy_tests {
+    use super::planar_neon_enabled;
+
+    #[test]
+    fn native_neon_is_required_and_explicit_disable_wins() {
+        for setting in [None, Some(true), Some(false)] {
+            assert!(!planar_neon_enabled(setting, false));
+        }
+        assert!(planar_neon_enabled(None, true));
+        assert!(planar_neon_enabled(Some(true), true));
+        assert!(!planar_neon_enabled(Some(false), true));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::ops::cnn::conv::{BlockedConv, Conv, KernelFormat};
@@ -924,7 +1407,7 @@ mod tests {
             input_channels: c,
             output_channels: c,
         };
-        let conv = Conv { pool_spec, kernel_fmt: KernelFormat::OIHW, group: c, q_params: None };
+        let conv = Conv::with_default_compute(pool_spec, KernelFormat::OIHW, c, f32::datum_type());
         let out = model.wire_node("dw", conv, &[x, k, b]).unwrap();
         model.select_output_outlets(&out).unwrap();
         model.into_decluttered().unwrap().into_optimized().unwrap()
@@ -1046,7 +1529,7 @@ mod tests {
             output_channels: c,
         };
         let computed = pool_spec.computed_padding(&[h, w]);
-        let conv = Conv { pool_spec, kernel_fmt: KernelFormat::OIHW, group: c, q_params: None };
+        let conv = Conv::with_default_compute(pool_spec, KernelFormat::OIHW, c, dt);
         let out = model.wire_node("dw", conv, &[xv, kv, bv]).unwrap();
         model.select_output_outlets(&out).unwrap();
         let model = model.into_decluttered().unwrap().into_optimized().unwrap();
@@ -1159,6 +1642,13 @@ mod tests {
         run_dw(DataFormat::NCHW, 8, 24, 24, 5, 5, PaddingSpec::Valid, (1, 1));
         run_dw(DataFormat::NCHW, 8, 12, 20, 5, 1, PaddingSpec::Valid, (1, 1));
         run_dw(DataFormat::NCHW, 8, 12, 20, 3, 5, PaddingSpec::Valid, (1, 1));
+        run_dw(DataFormat::NCHW, 5, 13, 17, 3, 3, PaddingSpec::SameUpper, (2, 1));
+        // Multi-row kernel: heights off the 4-row groups, widths off the pass width.
+        for (h, w) in [(1, 33), (2, 40), (5, 47), (7, 64), (11, 100), (16, 16), (9, 31)] {
+            run_dw(DataFormat::NCHW, 3, h, w, 3, 3, PaddingSpec::SameUpper, (1, 1));
+            run_dw(DataFormat::NCHW, 3, h, w, 5, 5, PaddingSpec::SameUpper, (1, 1));
+        }
+        run_dw(DataFormat::NCHW, 3, 14, 19, 5, 5, PaddingSpec::SameLower, (1, 2));
         // 49, 81 and 121 taps take the vectorised kernel; 169 is past the limit and stays scalar.
         run_dw(DataFormat::NCHW, 8, 30, 30, 7, 7, PaddingSpec::SameUpper, (1, 1));
         run_dw(DataFormat::NCHW, 8, 30, 30, 9, 9, PaddingSpec::SameUpper, (1, 1));
@@ -1186,6 +1676,15 @@ mod tests {
         run_dw_dt(f16, DataFormat::NCHW, 4, 33, 35, 5, 5, PaddingSpec::SameUpper, (1, 1));
         run_dw_dt(f16, DataFormat::NCHW, 6, 29, 29, 3, 3, PaddingSpec::SameUpper, (2, 2));
         run_dw_dt(f16, DataFormat::NCHW, 3, 1, 481, 1, 3, PaddingSpec::Valid, (1, 1));
+        for (h, w) in [(1, 32), (2, 33), (5, 40), (7, 64), (11, 65), (6, 227)] {
+            run_dw_dt(f16, DataFormat::NCHW, 3, h, w, 3, 3, PaddingSpec::SameUpper, (1, 1));
+            run_dw_dt(f16, DataFormat::NCHW, 3, h, w, 5, 5, PaddingSpec::SameUpper, (1, 1));
+        }
+        // Below the 32-wide f16 pass: the planes row kernel covers this width.
+        run_dw_dt(f16, DataFormat::NCHW, 3, 9, 31, 3, 3, PaddingSpec::SameUpper, (1, 1));
+        for w in [63usize, 64, 65, 100, 127] {
+            run_dw_dt(f16, DataFormat::NCHW, 3, 6, w, 3, 3, PaddingSpec::SameUpper, (2, 2));
+        }
         let pool = tract_linalg::multithread::Executor::multithread(4);
         tract_linalg::multithread::multithread_tract_scope(pool, || {
             run_dw_dt(f16, DataFormat::NCHW, 128, 20, 20, 3, 3, PaddingSpec::SameUpper, (1, 1));

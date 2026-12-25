@@ -39,6 +39,7 @@ pub struct CommonRec {
     pub optional_y_h_output: Option<usize>,
     pub optional_y_c_output: Option<usize>,
     pub batch_first: bool,
+    pub reverse: bool,
     pub body: Box<dyn WireBody>,
 }
 
@@ -62,6 +63,7 @@ impl CommonRec {
             optional_y_h_output: outputs.next().unwrap(),
             optional_y_c_output: outputs.next().unwrap(),
 
+            reverse: pb.get_attr_opt("direction")?.unwrap_or("forward") == "reverse",
             batch_first: pb.get_attr_opt("layout")?.unwrap_or(0) == 1,
             body,
         })
@@ -98,7 +100,7 @@ impl CommonRec {
         let b_size = &x_fact.shape[1 - self.batch_first as usize];
         let h_size = &r_fact.shape[2];
 
-        let chunk = if dir == 0 { 1 } else { -1 };
+        let chunk = if dir == 0 && !self.reverse { 1 } else { -1 };
 
         let mut body = TypedModel { symbols: target.symbols.clone(), ..TypedModel::default() };
         let mut outer_inputs = vec![];
@@ -261,12 +263,11 @@ impl CommonRec {
         }
 
         // A fused whole-sequence op, when the body has one and the scan carries
-        // nothing it cannot express: no peepholes, no extra cell state, no
-        // sequence_lens, a concrete hidden size, and a constant R, which a fused op
-        // may pack once instead of reading it every iteration as the Scan does.
+        // nothing it cannot express: no peepholes, no sequence_lens, a concrete
+        // hidden size, and a constant R, which a fused op may pack once instead of
+        // reading it every iteration as the Scan does.
         let r_is_const = target.outlet_fact(inputs[2])?.konst.is_some();
         let fused = (self.optional_p_input.is_none()
-            && !self.body.have_extra_c_state()
             && self.optional_sequence_lens_input.is_none()
             && r_is_const)
             .then(|| h_size.to_usize().ok())
@@ -287,11 +288,14 @@ impl CommonRec {
 
         let scan_outputs = if let Some(op) = fused {
             let outs = target.wire_node(prefix, op, &outer_inputs)?;
-            // GruSeq yields (Y, Y_h); place them where the scan's mapping would.
+            // Fused ops yield (Y, Y_h) or (Y, Y_h, Y_c); place them where the scan's
+            // mapping would.
             let mut slots: TVec<OutletId> = tvec!();
             for slot in 0..self.nboutputs()? {
                 if Some(slot) == self.optional_y_output {
                     slots.push(outs[0]);
+                } else if Some(slot) == self.optional_y_c_output {
+                    slots.push(outs[2]);
                 } else {
                     slots.push(outs[1]);
                 }
@@ -469,24 +473,25 @@ impl Expansion for CommonRec {
         if w_fact.shape[0] == 2.into() {
             let back = self.wire_one_side(&format!("{prefix}.back"), target, inputs, 1)?;
             let mut outputs = tvec!(0.into(); self.nboutputs()?);
+            let state_direction_axis = usize::from(self.batch_first);
             if let Some(ix) = self.optional_y_output {
                 outputs[ix] = target.wire_node(
                     format!("{prefix}.merge_y_output"),
-                    TypedConcat::new(1),
+                    TypedConcat::new(state_direction_axis + 1),
                     &[fore[ix], back[ix]],
                 )?[0];
             }
             if let Some(ix) = self.optional_y_h_output {
                 outputs[ix] = target.wire_node(
                     format!("{prefix}.merge_y_h_output"),
-                    TypedConcat::new(0),
+                    TypedConcat::new(state_direction_axis),
                     &[fore[ix], back[ix]],
                 )?[0];
             }
             if let Some(ix) = self.optional_y_c_output {
                 outputs[ix] = target.wire_node(
                     format!("{prefix}.merge_y_c_output"),
-                    TypedConcat::new(0),
+                    TypedConcat::new(state_direction_axis),
                     &[fore[ix], back[ix]],
                 )?[0];
             }

@@ -12,6 +12,8 @@ use tract_num_traits::Zero;
 
 use crate::internal::*;
 use ndarray::prelude::*;
+use tract_linalg::half_slice::f16_to_f32;
+use tract_linalg::half_slice::f32_to_f16;
 use tract_linalg::routines::Func;
 
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq, Default)]
@@ -56,6 +58,12 @@ impl TypedOp for Softmax {
             ensure!(
                 self.quant_output_dt.map(|q| q.is_quantized()).unwrap_or(false),
                 "Quantized softmax should have a quantized output type (got {:?})",
+                self.quant_output_dt
+            );
+            ensure!(
+                dt.size_of() == 1 && self.quant_output_dt.is_some_and(|q| q.size_of() == 1),
+                "Quantized softmax computes on 8-bit types, got {:?} to {:?}",
+                dt,
                 self.quant_output_dt
             );
         } else {
@@ -121,6 +129,10 @@ impl EvalOp for Softmax {
             DatumType::F64 => self.eval_t::<f64>(input)?,
             DatumType::F32 => self.eval_t::<f32>(input)?,
             DatumType::F16 => self.eval_t::<f16>(input)?,
+            DatumType::BF16 => {
+                let output = self.eval_t::<f32>(input.cast_to::<f32>()?.into_owned().into())?;
+                tvec!(output[0].cast_to::<bf16>()?.into_owned().into_tvalue())
+            }
             DatumType::QI8(_) | DatumType::QU8(_) => self.eval_quant(input)?,
             dt => bail!("Unsupported type {dt:?}"),
         };
@@ -174,6 +186,26 @@ impl Softmax {
                     tract_linalg::multithread::par_chunks_mut(data, row_len, total, |_, chunk| {
                         for row in chunk.chunks_mut(row_len) {
                             softmax_inner_slice_f32(row, kind, &kernels)?;
+                        }
+                        Ok(())
+                    })?;
+                } else if kind == SoftmaxKind::Softmax {
+                    // Each f16 row widens to f32 and takes the f32 kernels: exponentials and
+                    // their sum in f32, rounded to f16 once at the end.
+                    let data = output_plain.as_slice_mut::<f16>()?;
+                    let total = data.len();
+                    let rows_kernel = tract_linalg::routines::softmax_rows_f32()
+                        .filter(|_| row_len.is_multiple_of(4));
+                    let kernels = F32Kernels::new()?;
+                    tract_linalg::multithread::par_chunks_mut(data, row_len, total, |_, chunk| {
+                        let mut wide = vec![0f32; row_len];
+                        for row in chunk.chunks_mut(row_len) {
+                            f16_to_f32(row, &mut wide);
+                            match rows_kernel {
+                                Some(rows_kernel) => rows_kernel(&mut wide, row_len),
+                                None => softmax_inner_slice_f32(&mut wide, kind, &kernels)?,
+                            }
+                            f32_to_f16(&wide, row);
                         }
                         Ok(())
                     })?;
@@ -275,11 +307,9 @@ impl Softmax {
         let max = Func::ReduceMax.reduce_f16()?.run(slice)?;
         match kind {
             SoftmaxKind::Softmax => {
-                // f16 softmax runs the scalar libm exp and accumulates the sum
-                // in f32: a row long enough for the running sum to outgrow its
-                // own terms stalls in f16, costing double digits of relative
-                // error by a few thousand elements. A vectorized f16 exp is not
-                // worth its fragility, f16 softmax always lands here.
+                // The sum accumulates in f32: a row long enough for the running
+                // sum to outgrow its own terms stalls in f16, costing double
+                // digits of relative error by a few thousand elements.
                 let mut sum = 0f32;
                 slice.iter_mut().for_each(|x| {
                     *x = (*x - max).exp();
@@ -372,7 +402,7 @@ fn softmax_quant_inner<D: Dimension>(
 ) {
     let (_, in_scale) = in_qp.zp_scale();
     let (scale_in_multiplier, scale_in_shift) = convert_scale_to_mult_shift(in_scale).unwrap();
-    let (_, out_scale) = out_qp.zp_scale();
+    let (output_zero, out_scale) = out_qp.zp_scale();
     let (scale_out_multiplier, scale_out_shift) = convert_scale_to_mult_shift(out_scale).unwrap();
     let shift = 26 - scale_in_shift;
 
@@ -388,9 +418,9 @@ fn softmax_quant_inner<D: Dimension>(
 
         // We scale the input to be in Q5_26
         let scaled_input_diff = if scale_in_multiplier != 0 {
-            saturating_rounding_multiply_by_pot(
-                saturating_rounding_doubling_high_mul(input_diff, scale_in_multiplier),
-                shift as i32,
+            saturating_rounding_doubling_high_mul(
+                saturating_rounding_multiply_by_pot(input_diff, shift as i32),
+                scale_in_multiplier,
             )
         } else {
             saturating_rounding_multiply_by_pot(input_diff, shift as i32)
@@ -430,6 +460,8 @@ fn softmax_quant_inner<D: Dimension>(
                 rounding_divide_by_pot(unsat_output, (8 - scale_out_shift) as i32)
             }
         };
+
+        let unsat_scaled_output = unsat_scaled_output + output_zero;
 
         // Return the final result by clipping the computed value within its range
         // and casting it to u8 in any case.
@@ -617,11 +649,15 @@ mod test {
                     q_datum::<u8>((0.008f32..0.1).boxed()),
                     q_datum::<i8>((0.008f32..0.1).boxed())
                 ],
+                any::<u8>(),
                 vec(any::<i8>(), 1..10),
             )
-                .prop_map(|(in_qp, out_qp, data)| InnerSoftmaxProblem {
+                .prop_map(|(in_qp, out_qp, output_zero_point, data)| InnerSoftmaxProblem {
                     in_qp: in_qp.qparams().unwrap(),
-                    out_qp: out_qp.qparams().unwrap(),
+                    out_qp: ZpScale {
+                        zero_point: i32::from(output_zero_point),
+                        scale: out_qp.zp_scale().1,
+                    },
                     data,
                 })
                 .boxed()
@@ -822,6 +858,57 @@ mod f16_accumulator {
                 let want = e / total;
                 let err = (h.to_f32() - want).abs() / want.max(f32::MIN_POSITIVE);
                 assert!(err < 0.05, "len {len} lane {i}: got {h}, want {want}, rel {err}");
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod f16_rows {
+    use super::*;
+
+    fn softmax(t: &Tensor) -> TractResult<Tensor> {
+        let op = Softmax::new(tvec![t.rank() - 1], None, SoftmaxKind::Softmax);
+        let mut out = op.eval(&EvalContext::out_of_plan(), tvec!(t.clone().into_tvalue()))?;
+        Ok(out.remove(0).into_tensor())
+    }
+
+    /// Trailing-axis f16 rows run widened to f32: they must match the f32 op, masked lanes
+    /// included, for row lengths on and off the four-lane rows kernel.
+    #[test]
+    fn f16_rows_match_f32() -> TractResult<()> {
+        let pool = tract_linalg::multithread::Executor::multithread(4);
+        for (rows, len) in [(3usize, 4usize), (5, 7), (64, 400), (4, 1600), (2, 4099)] {
+            let values: Vec<f32> =
+                (0..rows * len)
+                    .map(|i| {
+                        if i % 13 == 5 {
+                            f32::NEG_INFINITY
+                        } else {
+                            ((i as f32) * 0.37).sin() * 6.0
+                        }
+                    })
+                    .collect();
+            let f16_in = Tensor::from_shape(&[rows, len], &values)?.cast_to::<f16>()?.into_owned();
+            let want = softmax(&f16_in.cast_to::<f32>()?.into_owned())?;
+            for threaded in [false, true] {
+                let got = if threaded {
+                    tract_linalg::multithread::multithread_tract_scope(pool.clone(), || {
+                        softmax(&f16_in)
+                    })?
+                } else {
+                    softmax(&f16_in)?
+                };
+                let got = got.cast_to::<f32>()?;
+                let (got, want) =
+                    (got.to_plain_array_view::<f32>()?, want.to_plain_array_view::<f32>()?);
+                for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+                    assert!(
+                        (g - w).abs() <= w.abs() * 1e-3 + 1e-6,
+                        "rows {rows} len {len} threaded {threaded} at {i}: got {g}, want {w}"
+                    );
+                }
             }
         }
         Ok(())

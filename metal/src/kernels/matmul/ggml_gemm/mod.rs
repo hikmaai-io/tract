@@ -93,7 +93,7 @@ struct GgmlGemvParams {
 
 #[derive(Debug)]
 #[repr(C)]
-struct RoutedQ40F32Params {
+struct RoutedF32Params {
     k: i32,
     n: i32,
     route_count: i32,
@@ -105,7 +105,7 @@ struct RoutedQ40F32Params {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum RoutedQ40InputMode {
+pub enum RoutedInputMode {
     TokenRows,
     RouteRows,
 }
@@ -310,7 +310,14 @@ fn mv_kernel_name_and_dispatch_params(
     if let Some(quant) = params.quant_b {
         ensure!(matches!(params.dts[0], F32 | F16));
         // Activation/output dtype is carried at runtime by GgmlGemvParams::out_f16.
-        Ok((format!("kernel_mul_mv_{}", quant.name()), (8, 8, 1)))
+        let (simdgroups, rows) = match quant {
+            GpuWeightFormat::Q80 => (4, 2),
+            GpuWeightFormat::Q4K => (2, 4),
+            GpuWeightFormat::Q6K => (2, 4),
+            GpuWeightFormat::Q5K => (2, 2),
+            _ => (2, 8),
+        };
+        Ok((format!("kernel_mul_mv_{}", quant.name()), (32, simdgroups, rows)))
     } else if params.dts[1] == F32 {
         if params.dts[0] == F16 {
             // f32 weights, f16 activations, full-precision f32 output (the
@@ -377,7 +384,7 @@ fn dispatch_metal_ggml_gemv(
             }
         } else {
             MTLSize {
-                width: (params.n as u64).div_ceil(8),
+                width: (params.n as u64).div_ceil(nrows),
                 height: params.m as u64,
                 depth: /* batch_size_out */ params.a_batch as u64,
             }
@@ -438,11 +445,28 @@ fn dispatch_metal_ggml_gemm(
         };
         let group_size = MTLSize { width: 128, height: 1, depth: 1 };
 
-        encoder.set_threadgroup_memory_length(0, 8192);
+        let weight_tile_bytes = if half_weight_tiles(quant_b, dts[0]) { 4096 } else { 8192 };
+        encoder.set_threadgroup_memory_length(0, weight_tile_bytes + 4096);
         encoder.dispatch_thread_groups(grid_size, group_size);
     });
 
     Ok(())
+}
+
+/// Whether the GEMM stages the weights in f16 tiles: always with f16 activations, and with
+/// f32 activations for the plain formats and Q4_0 / Q2_0_T (precision policy L1).
+fn half_weight_tiles(quant: Option<GpuWeightFormat>, activations: DatumType) -> bool {
+    activations == F16
+        || matches!(
+            quant,
+            None | Some(
+                GpuWeightFormat::Q40
+                    | GpuWeightFormat::Q20T
+                    | GpuWeightFormat::F16
+                    | GpuWeightFormat::BF16
+                    | GpuWeightFormat::F32
+            )
+        )
 }
 
 /// Computes router scores with f32 products and accumulation for every token count.
@@ -496,7 +520,11 @@ const METAL_ROUTED_TUNING: RoutedTuning = RoutedTuning {
         Some(match format {
             GpuWeightFormat::Q40 => 3,
             GpuWeightFormat::Q20T => 2,
-            GpuWeightFormat::F16 | GpuWeightFormat::F32 => 1,
+            GpuWeightFormat::F16 | GpuWeightFormat::BF16 | GpuWeightFormat::F32 => 1,
+            GpuWeightFormat::Q80
+            | GpuWeightFormat::Q4K
+            | GpuWeightFormat::Q5K
+            | GpuWeightFormat::Q6K => unreachable!("no Metal routed kernels for {format:?}"),
         })
     },
     tiled_chunk: 32,
@@ -522,7 +550,24 @@ struct RoutedWeights {
 
 /// How the routed kernels read `format` with `k` weights per row; plain weights need `k` a
 /// multiple of 4.
+/// The routed GEMM stages f32 and bf16 weights in f32 tiles: half tiles would overflow bf16.
+fn float_tiles(format: GpuWeightFormat) -> bool {
+    matches!(format, GpuWeightFormat::F32 | GpuWeightFormat::BF16)
+}
+
 fn routed_weights_of(format: GpuWeightFormat, k: usize) -> Option<RoutedWeights> {
+    match format {
+        GpuWeightFormat::Q40
+        | GpuWeightFormat::Q20T
+        | GpuWeightFormat::F16
+        | GpuWeightFormat::F32 => {}
+        GpuWeightFormat::BF16 if crate::metal_supports_bf16() => {}
+        GpuWeightFormat::BF16 => return None,
+        GpuWeightFormat::Q80
+        | GpuWeightFormat::Q4K
+        | GpuWeightFormat::Q5K
+        | GpuWeightFormat::Q6K => return None,
+    }
     let row_bytes = match format.block_quant() {
         Some(bq) => k / bq.block_len() * bq.block_bytes(),
         None if !k.is_multiple_of(4) => return None,
@@ -533,7 +578,7 @@ fn routed_weights_of(format: GpuWeightFormat, k: usize) -> Option<RoutedWeights>
         name: format.name(),
         row_bytes,
         block: format.block_quant().is_some(),
-        mm_shared_bytes: if format == GpuWeightFormat::F32 { 12288 } else { 8192 },
+        mm_shared_bytes: if float_tiles(format) { 12288 } else { 8192 },
     })
 }
 
@@ -575,7 +620,7 @@ pub fn eval_routed_f32(
     weights: &DeviceTensor,
     route_token_ids: &DeviceTensor,
     route_expert_ids: &DeviceTensor,
-    input_mode: RoutedQ40InputMode,
+    input_mode: RoutedInputMode,
 ) -> TractResult<DeviceTensor> {
     ensure!(route_token_ids.rank() == 1);
     let routes = route_token_ids.shape()[0];
@@ -603,22 +648,22 @@ pub fn dispatch_routed_f32(
     weights: &DeviceTensor,
     route_token_ids: &DeviceTensor,
     route_expert_ids: &DeviceTensor,
-    input_mode: RoutedQ40InputMode,
+    input_mode: RoutedInputMode,
     output: &DeviceTensor,
 ) -> TractResult<()> {
     let _retained =
         stream.retain_for_dispatch(&[input, weights, route_token_ids, route_expert_ids, output]);
 
-    ensure!(input.rank() == 2, "routed q40 input must be [rows,k], got {:?}", input.shape());
-    ensure!(input.datum_type() == F32, "routed q40 input must be f32");
+    ensure!(input.rank() == 2, "routed input must be [rows,k], got {:?}", input.shape());
+    ensure!(input.datum_type() == F32, "routed input must be f32");
     ensure!(
         route_token_ids.rank() == 1 && route_expert_ids.rank() == 1,
-        "routed q40 route ids must be rank-1"
+        "routed route ids must be rank-1"
     );
     ensure!(
         route_token_ids.datum_type() == i64::datum_type()
             && route_expert_ids.datum_type() == i64::datum_type(),
-        "routed q40 route ids must be i64"
+        "routed route ids must be i64"
     );
     ensure!(route_token_ids.shape() == route_expert_ids.shape());
     let format = routed_weights(weights)?;
@@ -629,7 +674,7 @@ pub fn dispatch_routed_f32(
     let k = weights.shape()[2];
     ensure!(input.shape()[1] == k, "input k {} != weight k {k}", input.shape()[1]);
     ensure!(output.shape() == [route_count, n]);
-    if input_mode == RoutedQ40InputMode::RouteRows {
+    if input_mode == RoutedInputMode::RouteRows {
         ensure!(
             input.shape()[0] == route_count,
             "route-row input has {} rows but route metadata has {route_count}",
@@ -645,13 +690,13 @@ pub fn dispatch_routed_f32(
     let input_row_stride = input.strides()[0] as usize * input.datum_type().size_of();
     let output_route_stride = output.strides()[0] as usize * output.datum_type().size_of();
 
-    let params = RoutedQ40F32Params {
+    let params = RoutedF32Params {
         k: k as i32,
         n: n as i32,
         route_count: route_count as i32,
         input_mode: match input_mode {
-            RoutedQ40InputMode::TokenRows => 0,
-            RoutedQ40InputMode::RouteRows => 1,
+            RoutedInputMode::TokenRows => 0,
+            RoutedInputMode::RouteRows => 1,
         },
         weight_expert_stride: weight_expert_stride as u64,
         weight_row_stride: weight_row_stride as u64,
@@ -698,7 +743,7 @@ pub fn dispatch_routed_f32(
         let set_args = |encoder: &metal::ComputeCommandEncoderRef| {
             encoder.set_bytes(
                 0,
-                std::mem::size_of::<RoutedQ40F32Params>() as u64,
+                std::mem::size_of::<RoutedF32Params>() as u64,
                 &params as *const _ as *const _,
             );
         };
@@ -755,7 +800,7 @@ pub fn dispatch_routed_f32(
         encoder.set_compute_pipeline_state(&pipeline);
         encoder.set_bytes(
             0,
-            std::mem::size_of::<RoutedQ40F32Params>() as u64,
+            std::mem::size_of::<RoutedF32Params>() as u64,
             &params as *const _ as *const _,
         );
         encoder.set_buffer(1, Some(get_metal_buffer(weights)), weights.buffer_offset::<u64>());
@@ -795,7 +840,7 @@ pub fn dispatch_routed_swiglu_f32(
     biases: Option<(&DeviceTensor, &DeviceTensor)>,
     route_token_ids: &DeviceTensor,
     route_expert_ids: &DeviceTensor,
-    input_mode: RoutedQ40InputMode,
+    input_mode: RoutedInputMode,
     act: RoutedSwigluAct,
     output: &DeviceTensor,
 ) -> TractResult<()> {
@@ -833,7 +878,7 @@ pub fn dispatch_routed_swiglu_f32(
             );
         }
     }
-    if input_mode == RoutedQ40InputMode::RouteRows {
+    if input_mode == RoutedInputMode::RouteRows {
         ensure!(input.shape()[0] == route_count);
     }
     if route_count == 0 || n == 0 {
@@ -841,13 +886,13 @@ pub fn dispatch_routed_swiglu_f32(
     }
 
     let weight_row_stride = format.row_bytes;
-    let params = RoutedQ40F32Params {
+    let params = RoutedF32Params {
         k: k as i32,
         n: n as i32,
         route_count: route_count as i32,
         input_mode: match input_mode {
-            RoutedQ40InputMode::TokenRows => 0,
-            RoutedQ40InputMode::RouteRows => 1,
+            RoutedInputMode::TokenRows => 0,
+            RoutedInputMode::RouteRows => 1,
         },
         weight_expert_stride: (n * weight_row_stride) as u64,
         weight_row_stride: weight_row_stride as u64,
@@ -904,7 +949,7 @@ pub fn dispatch_routed_swiglu_f32(
         let set_args = |encoder: &metal::ComputeCommandEncoderRef| {
             encoder.set_bytes(
                 0,
-                std::mem::size_of::<RoutedQ40F32Params>() as u64,
+                std::mem::size_of::<RoutedF32Params>() as u64,
                 &params as *const _ as *const _,
             );
         };
@@ -991,7 +1036,7 @@ pub fn dispatch_routed_swiglu_f32(
         encoder.set_compute_pipeline_state(&pipeline);
         encoder.set_bytes(
             0,
-            std::mem::size_of::<RoutedQ40F32Params>() as u64,
+            std::mem::size_of::<RoutedF32Params>() as u64,
             &params as *const _ as *const _,
         );
         encoder.set_bytes(
@@ -1092,8 +1137,7 @@ mod tests {
             transpose_a: false,
             transpose_b: true,
             transpose_c: false,
-            quantize_output: None,
-            operating_dt: Some(DatumType::F32),
+            compute_dt: Some(DatumType::F32),
         };
 
         let mut model = TypedModel::default();
@@ -1139,7 +1183,7 @@ mod tests {
         m: usize,
         k: usize,
         n: usize,
-        q40: bool,
+        q4_0: bool,
     ) -> TractResult<()>
     where
         f32: From<F>,
@@ -1158,7 +1202,7 @@ mod tests {
                 .map(|f| F::from(f).unwrap() / F::from(batch * n * k).unwrap())
                 .collect::<Vec<_>>();
 
-            let (ref_b, metal_b) = if q40 {
+            let (ref_b, metal_b) = if q4_0 {
                 ensure!(TypeId::of::<F>() == TypeId::of::<f32>());
                 let b_data: Vec<f32> = b_data.into_iter().map(|x| x.into()).collect();
                 let b_tensor =
@@ -1189,20 +1233,20 @@ mod tests {
         })
     }
 
-    fn q40_weights_tensor(shape: &[usize], data: &[f32]) -> TractResult<Tensor> {
-        let k = *shape.last().context("Q40 tensor has no last axis")?;
+    fn q4_0_weights_tensor(shape: &[usize], data: &[f32]) -> TractResult<Tensor> {
+        let k = *shape.last().context("Q4_0 tensor has no last axis")?;
         ensure!(k.is_multiple_of(Q4_0.block_len()));
         let rows = shape[..shape.len() - 1].iter().product::<usize>();
         Ok(BlockQuantStorage::new(Box::new(Q4_0), rows, k, Arc::new(Q4_0.quant_f32(data)?))?
             .into_tensor_with_shape(f32::datum_type(), shape))
     }
 
-    fn routed_q40_reference(
+    fn routed_q4_0_reference(
         input: &Tensor,
         weights: &Tensor,
         route_token_ids: &[i64],
         route_expert_ids: &[i64],
-        input_mode: RoutedQ40InputMode,
+        input_mode: RoutedInputMode,
     ) -> TractResult<Tensor> {
         let input = input.to_plain_array_view::<f32>()?.into_dimensionality::<Ix2>()?;
         let weights = weights.to_plain_array_view::<f32>()?.into_dimensionality::<Ix3>()?;
@@ -1212,8 +1256,8 @@ mod tests {
         let mut output = tract_ndarray::Array2::<f32>::zeros((routes, n));
         for route in 0..routes {
             let input_row = match input_mode {
-                RoutedQ40InputMode::TokenRows => route_token_ids[route] as usize,
-                RoutedQ40InputMode::RouteRows => route,
+                RoutedInputMode::TokenRows => route_token_ids[route] as usize,
+                RoutedInputMode::RouteRows => route,
             };
             let expert = route_expert_ids[route] as usize;
             for out in 0..n {
@@ -1227,7 +1271,7 @@ mod tests {
         Ok(output.into_tensor())
     }
 
-    fn run_routed_q40_case(input_mode: RoutedQ40InputMode) -> TractResult<()> {
+    fn run_routed_q4_0_case(input_mode: RoutedInputMode) -> TractResult<()> {
         with_borrowed_metal_stream(|stream| {
             let experts = 3;
             let tokens = 5;
@@ -1235,8 +1279,8 @@ mod tests {
             let n = 17;
             let k = 64;
             let input_rows = match input_mode {
-                RoutedQ40InputMode::TokenRows => tokens,
-                RoutedQ40InputMode::RouteRows => routes,
+                RoutedInputMode::TokenRows => tokens,
+                RoutedInputMode::RouteRows => routes,
             };
             let input_data = (0..input_rows * k)
                 .map(|i| ((i * 13 % 97) as f32 - 48.0) / 64.0)
@@ -1245,19 +1289,19 @@ mod tests {
                 .map(|i| ((i * 17 % 101) as f32 - 50.0) / 80.0)
                 .collect::<Vec<_>>();
             let route_token_ids = match input_mode {
-                RoutedQ40InputMode::TokenRows => vec![3, 0, 4, 1, 3, 2],
-                RoutedQ40InputMode::RouteRows => (0..routes as i64).collect(),
+                RoutedInputMode::TokenRows => vec![3, 0, 4, 1, 3, 2],
+                RoutedInputMode::RouteRows => (0..routes as i64).collect(),
             };
             let route_expert_ids = vec![1, 0, 2, 1, 2, 0];
 
             let input = Tensor::from_shape(&[input_rows, k], &input_data)?;
             let weights_plain = Tensor::from_shape(&[experts, n, k], &weight_data)?;
             let weights_dequant = Q4_0.simulate_precision_loss(weights_plain, 2)?;
-            let weights = q40_weights_tensor(&[experts, n, k], &weight_data)?;
+            let weights = q4_0_weights_tensor(&[experts, n, k], &weight_data)?;
             let token_ids = Tensor::from_shape(&[routes], &route_token_ids)?;
             let expert_ids = Tensor::from_shape(&[routes], &route_expert_ids)?;
 
-            let expected = routed_q40_reference(
+            let expected = routed_q4_0_reference(
                 &input,
                 &weights_dequant,
                 &route_token_ids,
@@ -1277,13 +1321,13 @@ mod tests {
     }
 
     #[test]
-    fn test_routed_q40_token_rows() -> TractResult<()> {
-        run_routed_q40_case(RoutedQ40InputMode::TokenRows)
+    fn test_routed_q4_0_token_rows() -> TractResult<()> {
+        run_routed_q4_0_case(RoutedInputMode::TokenRows)
     }
 
     /// Prefill-sized route lists take the expert-grouped path (counting sort +
     /// 32-routes-per-threadgroup matmul).
-    fn run_routed_q40_grouped_case(input_mode: RoutedQ40InputMode) -> TractResult<()> {
+    fn run_routed_q4_0_grouped_case(input_mode: RoutedInputMode) -> TractResult<()> {
         with_borrowed_metal_stream(|stream| {
             let experts = 8;
             let tokens = 40;
@@ -1292,8 +1336,8 @@ mod tests {
             let n = 48;
             let k = 64;
             let input_rows = match input_mode {
-                RoutedQ40InputMode::TokenRows => tokens,
-                RoutedQ40InputMode::RouteRows => routes,
+                RoutedInputMode::TokenRows => tokens,
+                RoutedInputMode::RouteRows => routes,
             };
             let input_data = (0..input_rows * k)
                 .map(|i| ((i * 13 % 97) as f32 - 48.0) / 64.0)
@@ -1302,10 +1346,10 @@ mod tests {
                 .map(|i| ((i * 17 % 101) as f32 - 50.0) / 80.0)
                 .collect::<Vec<_>>();
             let route_token_ids: Vec<i64> = match input_mode {
-                RoutedQ40InputMode::TokenRows => {
+                RoutedInputMode::TokenRows => {
                     (0..routes as i64).map(|r| r / per_token as i64).collect()
                 }
-                RoutedQ40InputMode::RouteRows => (0..routes as i64).collect(),
+                RoutedInputMode::RouteRows => (0..routes as i64).collect(),
             };
             let route_expert_ids: Vec<i64> =
                 (0..routes as i64).map(|r| (r * 5 + r / 7) % experts as i64).collect();
@@ -1313,11 +1357,11 @@ mod tests {
             let input = Tensor::from_shape(&[input_rows, k], &input_data)?;
             let weights_plain = Tensor::from_shape(&[experts, n, k], &weight_data)?;
             let weights_dequant = Q4_0.simulate_precision_loss(weights_plain, 2)?;
-            let weights = q40_weights_tensor(&[experts, n, k], &weight_data)?;
+            let weights = q4_0_weights_tensor(&[experts, n, k], &weight_data)?;
             let token_ids = Tensor::from_shape(&[routes], &route_token_ids)?;
             let expert_ids = Tensor::from_shape(&[routes], &route_expert_ids)?;
 
-            let expected = routed_q40_reference(
+            let expected = routed_q4_0_reference(
                 &input,
                 &weights_dequant,
                 &route_token_ids,
@@ -1333,25 +1377,25 @@ mod tests {
                 input_mode,
             )?;
             // The grouped path dequantizes q4_0 through f16 inside the
-            // simdgroup-matrix pipeline, exactly like the dense q40 matmuls;
+            // simdgroup-matrix pipeline, exactly like the dense Q4_0 matmuls;
             // the reference dequantizes in f32, hence the looser gate.
             actual.to_host()?.close_enough(&expected, Approximation::VeryApproximate)
         })
     }
 
     #[test]
-    fn test_routed_q40_grouped_token_rows() -> TractResult<()> {
-        run_routed_q40_grouped_case(RoutedQ40InputMode::TokenRows)
+    fn test_routed_q4_0_grouped_token_rows() -> TractResult<()> {
+        run_routed_q4_0_grouped_case(RoutedInputMode::TokenRows)
     }
 
     #[test]
-    fn test_routed_q40_grouped_route_rows() -> TractResult<()> {
-        run_routed_q40_grouped_case(RoutedQ40InputMode::RouteRows)
+    fn test_routed_q4_0_grouped_route_rows() -> TractResult<()> {
+        run_routed_q4_0_grouped_case(RoutedInputMode::RouteRows)
     }
 
     #[test]
-    fn test_routed_q40_route_rows() -> TractResult<()> {
-        run_routed_q40_case(RoutedQ40InputMode::RouteRows)
+    fn test_routed_q4_0_route_rows() -> TractResult<()> {
+        run_routed_q4_0_case(RoutedInputMode::RouteRows)
     }
 
     /// The f16-activation variants must be BIT-IDENTICAL to upcasting the
@@ -1383,8 +1427,8 @@ mod tests {
                 let weight_data = (0..experts * n * k)
                     .map(|i| ((i * 17 % 101) as f32 - 50.0) / 80.0)
                     .collect::<Vec<_>>();
-                let w1 = q40_weights_tensor(&[experts, n, k], &weight_data)?.into_device()?;
-                let w3 = q40_weights_tensor(&[experts, n, k], &weight_data)?.into_device()?;
+                let w1 = q4_0_weights_tensor(&[experts, n, k], &weight_data)?.into_device()?;
+                let w3 = q4_0_weights_tensor(&[experts, n, k], &weight_data)?.into_device()?;
                 let route_token_ids: Vec<i64> =
                     (0..routes as i64).map(|r| r / per_token as i64).collect();
                 let route_expert_ids: Vec<i64> =
@@ -1405,7 +1449,7 @@ mod tests {
                         None,
                         &token_ids,
                         &expert_ids,
-                        RoutedQ40InputMode::TokenRows,
+                        RoutedInputMode::TokenRows,
                         RoutedSwigluAct::Plain,
                         &output,
                     )?;
@@ -1457,7 +1501,7 @@ mod tests {
 
     #[test]
     #[ignore]
-    fn bench_granite_shape_routed_q40_metal() -> TractResult<()> {
+    fn bench_granite_shape_routed_q4_0_metal() -> TractResult<()> {
         use std::time::Instant;
 
         with_borrowed_metal_stream(|stream| {
@@ -1477,7 +1521,7 @@ mod tests {
             let input = Tensor::from_shape(&[tokens, k], &input_data)?.into_device()?;
             let input_batched =
                 Tensor::from_shape(&[experts, 1, k], &input_data[..experts * k])?.into_device()?;
-            let weights = q40_weights_tensor(&[experts, n, k], &weight_data)?.into_device()?;
+            let weights = q4_0_weights_tensor(&[experts, n, k], &weight_data)?.into_device()?;
             let token_ids = Tensor::from_shape(&[routes], &route_token_ids)?.into_device()?;
             let expert_ids = Tensor::from_shape(&[routes], &route_expert_ids)?.into_device()?;
             let output = DeviceTensor::uninitialized_dt(F32, &[routes, n])?;
@@ -1491,7 +1535,7 @@ mod tests {
                     &weights,
                     &token_ids,
                     &expert_ids,
-                    RoutedQ40InputMode::TokenRows,
+                    RoutedInputMode::TokenRows,
                     &output,
                 )?;
                 stream.wait_until_completed()?;
@@ -1509,7 +1553,7 @@ mod tests {
                         &weights,
                         &token_ids,
                         &expert_ids,
-                        RoutedQ40InputMode::TokenRows,
+                        RoutedInputMode::TokenRows,
                         &output,
                     )?;
                     stream.wait_until_completed()?;
@@ -1526,7 +1570,7 @@ mod tests {
                 batched_best = batched_best.min(start.elapsed().as_secs_f64() / 50.0);
             }
             eprintln!(
-                "metal routed q40 token rows: experts={experts} routes={routes} n={n} k={k} routed={:.3}us ggml_batched={:.3}us routed_vs_batched={:.3}x",
+                "metal routed q4_0 token rows: experts={experts} routes={routes} n={n} k={k} routed={:.3}us ggml_batched={:.3}us routed_vs_batched={:.3}x",
                 best * 1e6,
                 batched_best * 1e6,
                 batched_best / best,
