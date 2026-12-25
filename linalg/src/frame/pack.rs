@@ -1251,6 +1251,34 @@ pub(crate) fn pack_k_groups<const G: usize>(
     })
 }
 
+/// Packs in groups of 4 K whole blocks of 16 consecutive K, for the first `lanes` of the `r` lanes
+/// of a panel, a multiple of 4. Reads as many K as `panel` holds, `mn_stride` bytes between lanes.
+unsafe fn pack_quads_of_lanes(
+    src: *const u8,
+    mn_stride: isize,
+    lanes: usize,
+    r: usize,
+    panel: &mut [u8],
+) {
+    assert!(lanes <= r);
+    for (block, out) in panel.chunks_exact_mut(16 * r).enumerate() {
+        for quad in (0..lanes / 4 * 4).step_by(4) {
+            unsafe {
+                let src = src.offset(quad as isize * mn_stride).add(block * 16) as *const [u32; 4];
+                let rows: [[u32; 4]; 4] = std::array::from_fn(|lane| {
+                    src.byte_offset(lane as isize * mn_stride).read_unaligned()
+                });
+                let groups: [[u32; 4]; 4] =
+                    std::array::from_fn(|g| std::array::from_fn(|lane| rows[lane][g]));
+                let out = out.as_mut_ptr().add(quad * 4) as *mut [u32; 4];
+                for (g, group) in groups.into_iter().enumerate() {
+                    out.byte_add(g * 4 * r).write_unaligned(group);
+                }
+            }
+        }
+    }
+}
+
 fn pack_k_groups_panel<const G: usize>(
     t: &TensorView,
     k_axis: usize,
@@ -1266,14 +1294,23 @@ fn pack_k_groups_panel<const G: usize>(
     if lanes < r || !k.is_multiple_of(G) {
         panel.fill(0);
     }
+    let quads = if G == 4 && k_stride == 1 { lanes / 4 * 4 } else { 0 };
+    unsafe {
+        let src = t.as_ptr_unchecked::<u8>().offset((ix * r) as isize * mn_stride);
+        pack_quads_of_lanes(src, mn_stride, quads, r, &mut panel[..k / 16 * 16 * r]);
+    }
     for (g, group) in panel.chunks_exact_mut(r * G).enumerate() {
+        let first = if g < k / 16 * 4 { quads } else { 0 };
+        if first == lanes {
+            continue;
+        }
         let len = G.min(k - g * G);
         unsafe {
             let src = t
                 .as_ptr_unchecked::<u8>()
                 .offset((ix * r) as isize * mn_stride + (g * G) as isize * k_stride);
             if len == G && k_stride == 1 {
-                for (lane, out) in group.chunks_exact_mut(G).take(lanes).enumerate() {
+                for (lane, out) in group.chunks_exact_mut(G).enumerate().take(lanes).skip(first) {
                     out.copy_from_slice(
                         &*(src.offset(lane as isize * mn_stride) as *const [u8; G]),
                     );
