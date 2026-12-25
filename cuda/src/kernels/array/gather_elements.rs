@@ -1,11 +1,13 @@
 use crate::context::{TractCudaStream, cuda_context};
 use crate::kernels::launch_args::TractLaunchArgs;
-use crate::kernels::{LibraryName, MAX_THREADS, get_cuda_view};
+use crate::kernels::{LibraryName, get_cuda_view};
 use cudarc::driver::LaunchConfig;
 use tract_core::internal::*;
 use tract_core::ops::array::GatherElements;
+use tract_core::tract_data::itertools::izip;
 use tract_gpu::ops::gather_elements::{GpuGatherElements, MAX_RANK};
 use tract_gpu::tensor::DeviceTensor;
+use tract_gpu::utils::compute_broadcast_strides;
 
 pub fn is_supported_dt(dt: DatumType) -> bool {
     matches!(dt, DatumType::F32 | DatumType::F16 | DatumType::BF16 | DatumType::I64)
@@ -27,20 +29,49 @@ fn dispatch_eval(
     ensure!(axis < rank && rank <= MAX_RANK);
     ensure!(indices.datum_type() == i64::datum_type());
     ensure!(output.datum_type() == data.datum_type());
-    ensure!(output.shape() == indices.shape() && indices.rank() == rank);
+    ensure!(output.rank() == rank && indices.rank() == rank);
     ensure!(
-        (0..rank).all(|ax| ax == axis || indices.shape()[ax] <= data.shape()[ax]),
+        (0..rank).all(|ax| ax == axis || output.shape()[ax] <= data.shape()[ax]),
         "GatherElements indices {:?} reach out of data {:?} off axis {axis}",
-        indices.shape(),
+        output.shape(),
         data.shape()
     );
-    let data_strides = natural_strides(data.shape());
-    let mut dims = [1usize; MAX_RANK];
-    let mut strides = [0isize; MAX_RANK];
-    dims[MAX_RANK - rank..].copy_from_slice(indices.shape());
-    strides[MAX_RANK - rank..].copy_from_slice(&data_strides);
-    strides[MAX_RANK - rank + axis] = 0;
-    let len = output.len();
+    ensure!(
+        izip!(indices.shape(), output.shape()).all(|(&i, &o)| i == o || i == 1),
+        "GatherElements indices {:?} do not broadcast to {:?}",
+        indices.shape(),
+        output.shape()
+    );
+    let data_strides = data.strides();
+    let index_strides = compute_broadcast_strides::<isize>(indices.shape(), indices.strides())?;
+    // The elements are numbered as the output lays them out, whatever the order of its axes.
+    let mut axes: TVec<usize> = (0..rank).filter(|&ax| output.shape()[ax] != 1).collect();
+    axes.sort_by_key(|&ax| std::cmp::Reverse(output.strides()[ax]));
+    let mut contiguous = 1;
+    for &ax in axes.iter().rev() {
+        ensure!(output.strides()[ax] == contiguous, "Output of GatherElements with gaps");
+        contiguous *= output.shape()[ax] as isize;
+    }
+    // The coordinates of the outer axes cost a division each: merge those that both inputs have
+    // contiguous.
+    let mut dims: TVec<usize> = tvec!();
+    let mut strides: [TVec<isize>; 2] = [tvec!(), tvec!()];
+    for ax in axes {
+        let dim = output.shape()[ax];
+        let steps = [if ax == axis { 0 } else { data_strides[ax] }, index_strides[ax]];
+        let mergeable = izip!(&strides, steps)
+            .all(|(strides, step)| strides.last().is_some_and(|s| *s == step * dim as isize));
+        if mergeable {
+            *dims.last_mut().unwrap() *= dim;
+            izip!(&mut strides, steps).for_each(|(s, step)| *s.last_mut().unwrap() = step);
+        } else {
+            dims.push(dim);
+            izip!(&mut strides, steps).for_each(|(s, step)| s.push(step));
+        }
+    }
+    let padding = MAX_RANK - dims.len();
+    dims.insert_many(0, std::iter::repeat_n(1, padding));
+    strides.iter_mut().for_each(|s| s.insert_many(0, std::iter::repeat_n(0, padding)));
 
     let func = cuda_context().load_pipeline(LibraryName::Array, kernel_name(data.datum_type())?)?;
     let d_view = get_cuda_view(data);
@@ -50,16 +81,20 @@ fn dispatch_eval(
     args.push_view(&d_view);
     args.push_view(&i_view);
     args.push_view(&o_view);
-    args.push::<i64>(len);
     args.push::<i64>(data.shape()[axis]);
     args.push::<i64>(data_strides[axis]);
     args.push_slice::<i64>(&dims);
-    args.push_slice::<i64>(&strides);
+    args.push_slice::<i64>(&strides[0]);
+    args.push_slice::<i64>(&strides[1]);
 
-    let block = len.min(MAX_THREADS);
+    // Tiles of the last two axes, or runs of the only one.
+    let (rows, cols) = (dims[MAX_RANK - 2], dims[MAX_RANK - 1]);
+    let (tile_rows, tile_cols) = if rows == 1 { (1, 256) } else { (rows.min(16), 32) };
+    let tiles = rows.div_ceil(tile_rows) * cols.div_ceil(tile_cols);
+    let outer: usize = dims[..MAX_RANK - 2].iter().product();
     let cfg = LaunchConfig {
-        grid_dim: (len.div_ceil(block) as _, 1, 1),
-        block_dim: (block as _, 1, 1),
+        grid_dim: ((outer * tiles).try_into()?, 1, 1),
+        block_dim: (tile_cols as _, tile_rows as _, 1),
         shared_mem_bytes: 0,
     };
     args.launch(cfg)
@@ -77,7 +112,13 @@ pub fn cuda_gather_elements_dispatch(
 crate::register_cuda_op!(GatherElements, |source, node, op| {
     let facts = source.node_input_facts(node.id)?;
     rule_if!(is_supported_dt(facts[0].datum_type) && GpuGatherElements::is_supported(&facts));
-    Ok(Some(Box::new(GpuGatherElements::new(op.axis, "Cuda", cuda_gather_elements_dispatch))))
+    Ok(Some(Box::new(GpuGatherElements::new(
+        op.axis,
+        None,
+        tvec!(),
+        "Cuda",
+        cuda_gather_elements_dispatch,
+    ))))
 });
 
 #[cfg(test)]
@@ -86,11 +127,20 @@ mod tests {
     use tract_gpu::tensor::IntoDevice;
 
     fn gather(data: Tensor, indices: Tensor, axis: usize) -> TractResult<Tensor> {
+        let shape: TVec<usize> = indices.shape().into();
+        gather_broadcast(data, indices, &shape, axis)
+    }
+
+    fn gather_broadcast(
+        data: Tensor,
+        indices: Tensor,
+        shape: &[usize],
+        axis: usize,
+    ) -> TractResult<Tensor> {
         crate::with_cuda_stream(|stream| {
             let data = data.into_device()?;
             let indices = indices.into_device()?;
-            let output =
-                unsafe { DeviceTensor::uninitialized_dt(data.datum_type(), indices.shape())? };
+            let output = unsafe { DeviceTensor::uninitialized_dt(data.datum_type(), shape)? };
             dispatch_eval(stream, axis, &data, &indices, &output)?;
             stream.synchronize()?;
             Ok(output.to_host()?.into_tensor())
@@ -101,6 +151,16 @@ mod tests {
         dt: DatumType,
         data_shape: &[usize],
         indices_shape: &[usize],
+        axis: usize,
+    ) -> TractResult<()> {
+        run_broadcast_against_cpu(dt, data_shape, indices_shape, indices_shape, axis)
+    }
+
+    fn run_broadcast_against_cpu(
+        dt: DatumType,
+        data_shape: &[usize],
+        indices_shape: &[usize],
+        shape: &[usize],
         axis: usize,
     ) -> TractResult<()> {
         let len: usize = data_shape.iter().product();
@@ -115,16 +175,57 @@ mod tests {
         let cpu = GatherElements::new(axis)
             .eval(
                 &EvalContext::out_of_plan(),
-                tvec!(data.clone().into_tvalue(), indices.clone().into_tvalue()),
+                tvec!(data.clone().into_tvalue(), indices.broadcast_to_shape(shape)?.into_tvalue()),
             )?
             .remove(0);
-        cpu.close_enough(&gather(data, indices, axis)?, Approximation::Exact)
+        cpu.close_enough(&gather_broadcast(data, indices, shape, axis)?, Approximation::Exact)
     }
 
     /// Relative position scores of an attention: batch, heads, queries, buckets.
     #[test]
     fn test_gather_elements_relative_positions() -> TractResult<()> {
         run_against_cpu(f32::datum_type(), &[2, 12, 40, 63], &[2, 12, 40, 40], 3)
+    }
+
+    #[test]
+    fn test_gather_elements_broadcast_indices() -> TractResult<()> {
+        let f32 = f32::datum_type();
+        let (data, shape) = (&[2, 12, 40, 63], &[2, 12, 40, 40]);
+        run_broadcast_against_cpu(f32, data, &[1, 1, 40, 40], shape, 3)?;
+        run_broadcast_against_cpu(f32, data, &[2, 1, 40, 40], shape, 3)?;
+        run_broadcast_against_cpu(f32, data, &[1, 12, 1, 40], shape, 3)?;
+        // Over the gathered axis itself, with fewer rows than data.
+        run_broadcast_against_cpu(f32, data, &[1, 12, 7, 1], &[1, 12, 7, 9], 3)?;
+        run_broadcast_against_cpu(f32, &[4, 5, 6], &[3, 1, 1], &[3, 9, 2], 1)?;
+        run_broadcast_against_cpu(f32, &[1, 5], &[1, 1], &[1, 1], 1)
+    }
+
+    /// Written with its axes in another order.
+    #[test]
+    fn test_gather_elements_transposed_output() -> TractResult<()> {
+        let data = tensor1(&(0..2 * 3 * 4 * 5).collect::<Vec<i64>>()).into_shape(&[2, 3, 4, 5])?;
+        let indices: Vec<i64> = (0..3 * 4 * 7).map(|i| (i * 3 + i / 4) % 5).collect();
+        let indices = tensor1(&indices).into_shape(&[1, 3, 4, 7])?;
+        let shape = [2usize, 3, 4, 7];
+        let expected = gather_broadcast(data.clone(), indices.clone(), &shape, 3)?;
+        for order in [[0usize, 1, 3, 2], [3, 2, 1, 0], [2, 0, 3, 1]] {
+            let laid_out: TVec<usize> = order.iter().map(|&ax| shape[ax]).collect();
+            let found = crate::with_cuda_stream(|stream| {
+                let (data, indices) = (data.clone().into_device()?, indices.clone().into_device()?);
+                let output =
+                    unsafe { DeviceTensor::uninitialized_dt(data.datum_type(), &laid_out)? };
+                let strides = (0..4)
+                    .map(|ax| output.strides()[order.iter().position(|&o| o == ax).unwrap()])
+                    .collect();
+                let view = output.reshaped(shape.into())?.restrided(strides)?;
+                dispatch_eval(stream, 3, &data, &indices, &view)?;
+                stream.synchronize()?;
+                Ok(output.to_host()?.into_tensor())
+            })?;
+            let expected = expected.clone().permute_axes(&order)?;
+            expected.close_enough(&found, Approximation::Exact)?;
+        }
+        Ok(())
     }
 
     #[test]
@@ -136,6 +237,8 @@ mod tests {
     fn test_gather_elements_dts_and_ranks() -> TractResult<()> {
         for dt in [DatumType::F16, DatumType::BF16, DatumType::I64] {
             run_against_cpu(dt, &[17], &[5], 0)?;
+            run_against_cpu(dt, &[17], &[1000], 0)?;
+            run_against_cpu(dt, &[70, 50], &[65, 50], 1)?;
             run_against_cpu(dt, &[2, 1, 2, 3, 1, 5], &[2, 1, 2, 2, 1, 7], 5)?;
         }
         Ok(())

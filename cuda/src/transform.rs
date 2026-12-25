@@ -41,6 +41,7 @@ use tract_gpu::ops::group_norm::{
 };
 use tract_gpu::ops::nan_replace::GpuNanReplace;
 use tract_gpu::rewrite_rules::float_gather_indices::float_gather_nd_indices;
+use tract_gpu::rewrite_rules::gather_elements::read_indices_before_broadcast;
 use tract_gpu::rewrite_rules::layer_norm::fuse_layer_norm_affine;
 use tract_gpu::rewrite_rules::rewire_syncs::rewire_syncs;
 use tract_gpu::rewrite_rules::rms_norm::{
@@ -188,6 +189,7 @@ impl CudaTransform {
             .with_rule_for("fuse_gemm_bias", rewrite_rules::fuse_gemm_bias)
             .with_rule_for("fuse_silu_mul", rewrite_rules::fuse_silu_mul)
             .with_rule_for("fold_apply_rope_casts", rewrite_rules::fold_apply_rope_casts)
+            .with_rule_for("read_indices_before_broadcast", read_indices_before_broadcast)
             .rewrite(&(), model)?;
         // After elementwise fusion: only residual adds that stayed standalone
         // dispatches are worth absorbing into their norm consumer.
@@ -368,7 +370,7 @@ fn convert_matmul_to_cuda(
             target.wire_node(node.name.clone() + ".quant_activs", quant_op, &[*act_outlet])?[0];
     }
     let mut matmul_output =
-        target.wire_node(node.name.clone(), *Box::new(ops::CudaGgmlGemm), inputs)?;
+        target.wire_node(node.name.clone(), ops::CudaGgmlGemm::default(), inputs)?;
 
     if swap_inputs {
         let out_fact = target.outlet_fact(matmul_output[0])?;
@@ -809,7 +811,37 @@ mod test {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tract_core::ops::array::{GatherElements, MultiBroadcastTo};
     use tract_transformers::ops::dyn_kv_cache::DynKeyValueCache;
+
+    /// The relative positions of an attention are the same for all its heads.
+    #[test]
+    fn gather_elements_reads_the_indices_before_their_broadcast() -> TractResult<()> {
+        let mut model = TypedModel::default();
+        let s = model.symbols.sym("S");
+        let data = model.add_source("data", f32::fact(dims!(2, 4, s, 7)))?;
+        let positions = model.add_source("positions", i64::fact(dims!(1, 1, s, s)))?;
+        let shape = dims!(2, 4, s, s).into();
+        let copies = model.wire_node("copies", MultiBroadcastTo { shape }, &[positions])?[0];
+        let output = model.wire_node("gather", GatherElements::new(3), &[data, copies])?;
+        model.select_output_outlets(&output)?;
+        let data: Vec<f32> = (0..2 * 4 * 5 * 7).map(|i| i as f32).collect();
+        let positions: Vec<i64> = (0..5 * 5).map(|i| i * 3 % 14 - 7).collect();
+        let inputs = tvec!(
+            Tensor::from_shape(&[2, 4, 5, 7], &data)?.into_tvalue(),
+            Tensor::from_shape(&[1, 1, 5, 5], &positions)?.into_tvalue(),
+        );
+        let expected = model.clone().into_runnable()?.run(inputs.clone())?;
+        CudaTransform.transform(&mut model)?;
+        assert!(model.nodes.iter().all(|n| !n.op.name().contains("Broadcast")), "{model}");
+        let concrete = model.set_symbols(&HashMap::from([(s, 5.to_dim())]))?;
+        assert!(concrete.output_fact(0)?.shape.is_concrete(), "{concrete}");
+        for model in [model, concrete] {
+            let found = model.into_runnable()?.run(inputs.clone())?;
+            found[0].close_enough(&expected[0], Approximation::Exact)?;
+        }
+        Ok(())
+    }
 
     fn sdpa_model(head_dim: usize) -> TractResult<(TypedModel, TVec<TValue>)> {
         let (heads, seq) = (4usize, 32usize);
