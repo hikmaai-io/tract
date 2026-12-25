@@ -1352,6 +1352,7 @@ impl PackedI8K4 {
     }
     /// For the kernels that read `k_alignment` K at once, whatever K is.
     pub fn with_k_alignment(self, k_alignment: usize) -> Self {
+        assert!(k_alignment > 0 && k_alignment.is_multiple_of(4));
         PackedI8K4 { k_alignment, ..self }
     }
     pub fn offset_as_u8(self) -> Self {
