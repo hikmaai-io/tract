@@ -38,5 +38,6 @@ pub mod scaled_masked_softmax;
 pub mod slice;
 pub mod softmax;
 pub mod stft;
+pub mod sum_softmax;
 pub mod tile;
 pub mod topk;

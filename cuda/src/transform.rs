@@ -192,6 +192,7 @@ impl CudaTransform {
         Rewriter::default()
             .with_rule_for("fuse_gemm_bias", rewrite_rules::fuse_gemm_bias)
             .with_rule_for("fuse_silu_mul", rewrite_rules::fuse_silu_mul)
+            .with_rule_for("fuse_sum_softmax", rewrite_rules::fuse_sum_softmax)
             .with_rule_for("fold_apply_rope_casts", rewrite_rules::fold_apply_rope_casts)
             .with_rule_for("read_indices_before_broadcast", read_indices_before_broadcast)
             .rewrite(&(), model)?;
