@@ -16,8 +16,9 @@ use tract_api::{
 /// If the function encountered an error, you can retrieve it using the `tract_get_last_error`
 /// function
 ///
-/// A panic inside tract is reported as an error too. The objects passed to the call must then be
-/// destroyed, not used again.
+/// A panic inside tract is reported as an error too. An object the call was changing, such as a
+/// model or a state, must then be destroyed, not used again. A runnable is not changed by a run:
+/// it can serve the next one.
 #[repr(C)]
 #[allow(non_camel_case_types)]
 #[derive(Debug, PartialEq, Eq)]
