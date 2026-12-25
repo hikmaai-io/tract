@@ -296,6 +296,7 @@ fn dispatch_cublas_gemm<F: Datum + Float>(
     weights: &DeviceTensor,
     activs: &DeviceTensor,
     c: &DeviceTensor,
+    alpha: f32,
     params: GemmParams,
 ) -> TractResult<()>
 where
@@ -320,7 +321,7 @@ where
             m: params.n as i32,
             n: d.m as i32,
             k: params.k as i32,
-            alpha: F::from(1.0f32).unwrap(),
+            alpha: F::from(alpha).unwrap(),
             lda: params.k as i32,
             ldb: params.k as i32,
             beta: F::from(0.0f32).unwrap(),
@@ -359,6 +360,7 @@ fn dispatch_cublaslt_gemm_bias<F: Datum>(
     weights: &DeviceTensor,
     activs: &DeviceTensor,
     c: &DeviceTensor,
+    alpha: f32,
     bias: &DeviceTensor,
     params: GemmParams,
 ) -> TractResult<()>
@@ -388,7 +390,7 @@ where
             m: params.n as u64,
             n: d.m as u64,
             k: params.k as u64,
-            alpha: 1.0,
+            alpha,
             lda: params.k as i64,
             ldb: params.k as i64,
             beta: 0.0,
@@ -697,7 +699,7 @@ impl GgmlGemm {
         let c_shape = self.output_shape(&act_shape, &w_shape);
         let c = unsafe { DeviceTensor::uninitialized_dt(c_dt, &c_shape)? };
 
-        self.dispatch_eval(stream, activs, weights, None, &c)?;
+        self.dispatch_eval(stream, activs, weights, 1., None, &c)?;
         stream.synchronize()?;
         Ok(c)
     }
@@ -735,6 +737,7 @@ impl GgmlGemm {
         dispatch_ggml_matvec(stream, ring, activs, out, params, Some((ring_table, ring_axis)))
     }
 
+    /// `alpha` multiplies the product; other than 1, it takes the cuBLAS path whatever the shape.
     /// `bias`, when given, is a per-output-feature f16 vector added to every output row; it
     /// takes the cuBLASLt path whatever the shape.
     pub fn dispatch_eval(
@@ -742,6 +745,7 @@ impl GgmlGemm {
         stream: &TractCudaStream,
         activs: &DeviceTensor,
         weights: &DeviceTensor,
+        alpha: f32,
         bias: Option<&DeviceTensor>,
         out: &DeviceTensor,
     ) -> TractResult<()> {
@@ -774,11 +778,16 @@ impl GgmlGemm {
         if let Some(bias) = bias {
             ensure!(get_ggml_q_fact(weights).is_none());
             if bias.datum_type() == DatumType::BF16 {
-                dispatch_cublaslt_gemm_bias::<bf16>(stream, weights, activs, out, bias, params)?;
+                dispatch_cublaslt_gemm_bias::<bf16>(
+                    stream, weights, activs, out, alpha, bias, params,
+                )?;
             } else {
-                dispatch_cublaslt_gemm_bias::<f16>(stream, weights, activs, out, bias, params)?;
+                dispatch_cublaslt_gemm_bias::<f16>(
+                    stream, weights, activs, out, alpha, bias, params,
+                )?;
             }
         } else if let Some(bqf) = get_ggml_q_fact(weights) {
+            ensure!(alpha == 1., "Scaled GEMM with block-quantized weights");
             let act_view = get_cuda_view(activs);
             let w_view = get_cuda_view(weights);
             let out_view = get_cuda_view(out);
@@ -801,21 +810,22 @@ impl GgmlGemm {
                     params,
                 )?;
             }
-        } else if (params.k % 2 == 0) && params.m <= 8 {
+        } else if alpha == 1. && (params.k % 2 == 0) && params.m <= 8 {
             dispatch_ggml_matvec(stream, weights, activs, out, params, None)?;
-        } else if activs.datum_type() == DatumType::F32
+        } else if alpha == 1.
+            && activs.datum_type() == DatumType::F32
             && params.k.is_multiple_of(2)
             && params.m <= 16
             && params.act_batch.is_multiple_of(params.w_batch)
         {
             dispatch_ggml_skinny_f32(stream, weights, activs, out, params)?;
         } else if activs.datum_type() == DatumType::F32 {
-            dispatch_cublas_gemm::<f32>(stream, weights, activs, out, params)?;
+            dispatch_cublas_gemm::<f32>(stream, weights, activs, out, alpha, params)?;
         } else if activs.datum_type() == DatumType::BF16 {
-            dispatch_cublas_gemm::<bf16>(stream, weights, activs, out, params)?;
+            dispatch_cublas_gemm::<bf16>(stream, weights, activs, out, alpha, params)?;
         } else {
             ensure!(activs.datum_type() == F16);
-            dispatch_cublas_gemm::<f16>(stream, weights, activs, out, params)?;
+            dispatch_cublas_gemm::<f16>(stream, weights, activs, out, alpha, params)?;
         }
 
         Ok(())

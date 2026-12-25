@@ -43,7 +43,7 @@ pub fn fuse_window_into_gemm(
         window_wire = succ.id;
     };
     rule_ensure!(!window_axis_ops.is_empty());
-    rule_ensure!(gemm.op_is::<CudaGgmlGemm>());
+    rule_ensure!(gemm.op_as::<CudaGgmlGemm>().is_some_and(|g| g.scale.is_none()));
     rule_ensure!(gemm.inputs[1] == window_wire.into());
 
     let window = model.node_input_facts(gemm.id)?[1].clone();
@@ -56,7 +56,7 @@ pub fn fuse_window_into_gemm(
     // hold whole slots: rows of them, or an even run of columns of every row,
     // the kernel reading the contracted axis two columns at a time.
     rule_ensure!(act.rank() >= 2 && window.rank() == act.rank());
-    let out = CudaGgmlGemm.resolve_output_facts(&[&act, &window])?;
+    let out = CudaGgmlGemm::default().resolve_output_facts(&[&act, &window])?;
     rule_if_some!(m = out[0].shape[out[0].rank() - 2].as_i64());
     rule_if_some!(k = act.shape[act.rank() - 1].as_i64());
     rule_if_some!(n = window.shape[window.rank() - 2].as_i64());

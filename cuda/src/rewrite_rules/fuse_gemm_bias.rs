@@ -67,7 +67,7 @@ pub fn fuse_gemm_bias(
 
     let mut patch = TypedModelPatch::default();
     let inputs = patch.taps(model, &[gemm.inputs[0], gemm.inputs[1], bias])?;
-    let mut wire = patch.wire_node(format!("{}.bias", gemm.name), CudaGgmlGemm, &inputs)?;
+    let mut wire = patch.wire_node(format!("{}.bias", gemm.name), gemm.op.clone(), &inputs)?;
     for (name, axis_op) in axis_ops {
         wire = patch.wire_node(format!("{name}.bias"), axis_op, &wire)?;
     }
