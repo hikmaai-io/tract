@@ -107,6 +107,15 @@ impl Executor {
             Executor::Spin(pool) => pool.threads(),
         }
     }
+
+    /// [`current_threading_element_threshold`] as it applies to this executor.
+    #[cfg(feature = "multithread-mm")]
+    fn element_threshold(&self) -> usize {
+        match self {
+            Executor::Spin(_) => least_element_threshold(),
+            _ => current_threading_element_threshold(),
+        }
+    }
 }
 
 static DEFAULT_EXECUTOR: Mutex<Executor> = Mutex::new(Executor::SingleThread);
@@ -251,7 +260,8 @@ pub fn set_threading_mac_threshold(macs: usize) {
 /// Threshold (in tensor elements) below which [`par_chunks_mut`] skips
 /// parallelism and runs its body inline single-threaded. Below this much work,
 /// per-dispatch overhead exceeds the parallel speedup. Distinct from
-/// `THREADING_PANEL_THRESHOLD`: this counts elements of work, not MMM panels.
+/// `THREADING_PANEL_THRESHOLD`: this counts elements of work, not MMM panels. A spin pool
+/// parallelises from a quarter of it.
 ///
 /// Default `32768`. `0` disables the gate entirely (always thread).
 static THREADING_ELEMENT_THRESHOLD: AtomicUsize = AtomicUsize::new(32768);
@@ -259,6 +269,16 @@ static THREADING_ELEMENT_THRESHOLD: AtomicUsize = AtomicUsize::new(32768);
 /// Read the current element-count threshold for the row-parallel path.
 pub fn current_threading_element_threshold() -> usize {
     THREADING_ELEMENT_THRESHOLD.load(Ordering::Relaxed)
+}
+
+/// How many times cheaper than a rayon one the launch of a region is on a [`SpinPool`], whose
+/// workers are awake between the regions of a run.
+#[cfg(feature = "multithread-mm")]
+const SPIN_LAUNCH_GAIN: usize = 4;
+
+#[cfg(feature = "multithread-mm")]
+fn least_element_threshold() -> usize {
+    current_threading_element_threshold().div_ceil(SPIN_LAUNCH_GAIN)
 }
 
 /// Set the element-count threshold for the row-parallel path. Default is
@@ -344,12 +364,12 @@ pub fn par_chunks_mut<T: Send>(
         debug_assert!(row_len >= 1 && out.len() % row_len == 0);
         let n_rows = out.len() / row_len;
         // Checked before the executor lock. Hundreds of nodes sit under the threshold.
-        if n_rows < 2 || total_elems < current_threading_element_threshold().saturating_mul(2) {
+        if n_rows < 2 || total_elems < least_element_threshold().saturating_mul(2) {
             return f(0, out);
         }
         let executor = current_tract_executor();
         let threads = executor.threads().max(1);
-        let threshold = current_threading_element_threshold();
+        let threshold = executor.element_threshold();
         if total_elems < threshold.saturating_mul(2) {
             return f(0, out);
         }
@@ -468,10 +488,10 @@ pub fn par_bin(
         };
         // Threshold first: reading the executor may take a global lock, and a graph
         // has hundreds of these nodes sitting below the threshold.
-        if a.len() >= current_threading_element_threshold().saturating_mul(2) {
+        if a.len() >= least_element_threshold().saturating_mul(2) {
             let executor = current_tract_executor();
             let nth = executor.threads();
-            let threshold = current_threading_element_threshold();
+            let threshold = executor.element_threshold();
             // Two full thresholds, or the launch is larger than the work.
             if nth > 1 && a.len() >= threshold.saturating_mul(2) {
                 // Every thread gets a piece once launched; more with the work, up to `4 * nth`.
@@ -528,11 +548,11 @@ fn chain_workers(len: usize) -> usize {
     #[cfg(feature = "multithread-mm")]
     {
         // Threshold first: reading the executor may take a global lock.
-        if len < current_threading_element_threshold() {
+        if len < least_element_threshold() {
             return 1;
         }
         let executor = current_tract_executor();
-        if len < current_threading_element_threshold() { 1 } else { executor.threads() }
+        if len < executor.element_threshold() { 1 } else { executor.threads() }
     }
     #[cfg(not(feature = "multithread-mm"))]
     {
@@ -863,6 +883,27 @@ mod chain_tests {
                     assert!((2..=20).contains(&calls), "{calls} calls for {blocks} blocks");
                 }
             }
+        }
+    }
+
+    /// Between the thresholds of the two executors only the spin pool divides the work.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn a_spin_pool_divides_less_work() {
+        use crate::spin_pool::SpinPool;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let len = super::current_threading_element_threshold();
+        let spin = Executor::Spin(SpinPool::new(4, "test").unwrap().into());
+        for (executor, divided) in [(Executor::multithread(4), false), (spin, true)] {
+            let calls = AtomicUsize::new(0);
+            multithread_tract_scope(executor, || {
+                super::par_chunks_mut(&mut vec![0u8; len], 1, len, |_, _| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                })
+                .unwrap()
+            });
+            assert_eq!(calls.into_inner() > 1, divided);
         }
     }
 }
