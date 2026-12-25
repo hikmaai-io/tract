@@ -230,7 +230,8 @@ pub fn rdvl_bytes() -> u64 {
 /// TRACT_SVE_DISABLE=1 turns the whole thing off via has_sve2(), which the tier's `applies`
 /// reads through the instruction set.
 /// The SVE kernels on SVE2 hosts: f32, i32, and bf16 weights against bf16 activations where
-/// FEAT_BF16 is there too.
+/// FEAT_BF16 is there too. The i32 8x8 kernel widens one K at a time, so it yields to the SDOT
+/// one where FEAT_DotProd is there.
 #[cfg(tract_sve)]
 fn sve2_preferred(
     #[allow(unused_variables)] isa: &crate::isa::IsaSet,
@@ -254,6 +255,8 @@ fn sve2_preferred(
         (crate::DatumType::F32, Some(1)) => Some(sve_mmv_f32_64x1.name.as_str()),
         (crate::DatumType::F32, _) => Some(sve_mmm_f32_8x8.name.as_str()),
         (crate::DatumType::I32, Some(1)) => Some(sve_mmm_i32_64x1.name.as_str()),
+        #[cfg(tract_arm64_dotprod)]
+        (crate::DatumType::I32, _) if isa.has(crate::isa::Isa::Aarch64DotProd) => None,
         (crate::DatumType::I32, _) => Some(sve_mmm_i32_8x8.name.as_str()),
         _ => None,
     }
@@ -423,6 +426,38 @@ mod tests {
             assert_eq!((mmm.name(), packing), (expected, 1));
             assert!(pe.is_none());
         }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, tract_sve, tract_arm64_dotprod))]
+mod int8_tests {
+    use crate::isa::{Arch, Isa, IsaSet};
+    use crate::mmm::Query;
+    use tract_data::internal::*;
+
+    /// int8 products of several columns run on the SDOT kernel on SVE2 hosts with FEAT_DotProd and
+    /// no SME2.
+    #[test]
+    fn sve2_int8_dispatch() -> TractResult<()> {
+        let native = crate::isa::native();
+        if !native.has(Isa::Aarch64Sve2) || !native.has(Isa::Aarch64DotProd) {
+            return Ok(());
+        }
+        let isa = IsaSet::of_arch(Arch::Aarch64).with(Isa::Aarch64Sve2).with(Isa::Aarch64DotProd);
+        let query = Query {
+            weight: DatumType::I8.into(),
+            activation: DatumType::I8,
+            accumulators: tvec!(DatumType::I32),
+            store: Some(DatumType::I32),
+            allow_extractor: true,
+            m: Some(384),
+            k: Some(384),
+            n: Some(8),
+        };
+        let (mmm, _, _) =
+            crate::MmmDispatch::for_isa(isa).pick(&query).context("no int8 kernel")?;
+        assert_eq!(mmm.name(), "arm64simd_mmm_i32_8x8_dot");
         Ok(())
     }
 }
