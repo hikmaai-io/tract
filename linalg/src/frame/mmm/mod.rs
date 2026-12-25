@@ -119,6 +119,19 @@ pub trait MatMatMul: Debug + dyn_clone::DynClone + Send + Sync + std::any::Any {
         n: usize,
         scratch: &mut dyn ScratchSpace,
         non_linear: &[FusedSpec],
+    ) -> TractResult<()> {
+        unsafe { self.run_rows_with_scratch_space(m, n, 0..m, scratch, non_linear) }
+    }
+
+    /// Computes the panels of the `m × n` output that hold some of its `rows`, and leaves the
+    /// others alone.
+    unsafe fn run_rows_with_scratch_space(
+        &self,
+        m: usize,
+        n: usize,
+        rows: Range<usize>,
+        scratch: &mut dyn ScratchSpace,
+        non_linear: &[FusedSpec],
     ) -> TractResult<()>;
 }
 
@@ -222,13 +235,18 @@ impl<K: MatMatMulKer> MatMatMul for K {
         scratch.downcast_ref::<ScratchSpaceImpl<K::Acc>>().is_some()
     }
 
-    unsafe fn run_with_scratch_space(
+    unsafe fn run_rows_with_scratch_space(
         &self,
         m: usize,
         n: usize,
+        rows: Range<usize>,
         scratch: &mut dyn ScratchSpace,
         non_linear: &[FusedSpec],
     ) -> TractResult<()> {
+        ensure!(rows.start <= rows.end && rows.end <= m);
+        if rows.is_empty() {
+            return Ok(());
+        }
         // Every AddMatMul must pass panels packed the way the named packing index
         // expects; a mismatch reads the panels at the wrong stride and runs off the
         // buffer. Guard it here so any caller — not just OptMatMul — is caught.
@@ -273,7 +291,7 @@ impl<K: MatMatMulKer> MatMatMul for K {
                 .downcast_mut::<ScratchSpaceImpl<K::Acc>>()
                 .context("Wrong scratch space type")?;
             scratch.prepare(self, m, n, non_linear)?;
-            if n == 1 && self.nr() == 1 {
+            if n == 1 && self.nr() == 1 && rows == (0..m) {
                 run_with_scratch_space_vec(self, m, scratch, non_linear)
             } else {
                 // k drives the cache-block size (0 if no product → max block).
@@ -282,7 +300,7 @@ impl<K: MatMatMulKer> MatMatMul for K {
                 crate::riscv64::refresh_tlb_before_matmul(m * n * k);
                 run_with_scratch_space_2d(
                     self,
-                    m,
+                    rows,
                     n,
                     k,
                     scratch.prefer_col_outer,
@@ -597,14 +615,14 @@ unsafe fn run_blocked<K: MatMatMulKer>(
     }
 }
 
-/// Run the whole `m × n` output over the executor currently installed: as one
+/// Run some `rows` of an output of `n` columns over the executor currently installed: as one
 /// rectangle when single-threaded, else split into the chunk grid
 /// [`chunk_grid`] picks. `col_outer` selects the tile order inside a rectangle
 /// (B-reuse vs A-reuse), from the fused ops' preference. `k` is used to size the
 /// cache blocking and the packed-operand footprint the chunk gate reads.
 unsafe fn run_with_scratch_space_2d<K: MatMatMulKer>(
     ker: &K,
-    m: usize,
+    rows: Range<usize>,
     n: usize,
     k: usize,
     col_outer: bool,
@@ -612,12 +630,15 @@ unsafe fn run_with_scratch_space_2d<K: MatMatMulKer>(
     non_linear: &[FusedSpec],
 ) -> TractResult<()> {
     unsafe {
-        let (m_panels, n_panels) = (m.divceil(ker.mr()), n.divceil(ker.nr()));
+        let m_panels = rows.start / ker.mr()..rows.end.divceil(ker.mr());
+        let n_panels = n.divceil(ker.nr());
+        #[cfg(feature = "multithread-mm")]
+        let first = m_panels.start;
         #[cfg(feature = "multithread-mm")]
         let chunk = |ia_start, ia_end, ib_start, ib_end, concurrency| {
             run_blocked(
                 ker,
-                ia_start..ia_end,
+                first + ia_start..first + ia_end,
                 ib_start..ib_end,
                 k,
                 col_outer,
@@ -628,18 +649,18 @@ unsafe fn run_with_scratch_space_2d<K: MatMatMulKer>(
         };
         match crate::multithread::current_tract_executor() {
             Executor::SingleThread => {
-                run_blocked(ker, 0..m_panels, 0..n_panels, k, col_outer, 1, scratch, non_linear)
+                run_blocked(ker, m_panels, 0..n_panels, k, col_outer, 1, scratch, non_linear)
             }
             #[cfg(feature = "multithread-mm")]
             executor => chunked_dispatch(
                 dispatch_pool(&executor),
-                m_panels,
+                m_panels.len(),
                 n_panels,
                 ker.mr(),
                 ker.nr(),
                 k,
                 K::Acc::datum_type().size_of(),
-                matmat_gate_macs(m, n, k),
+                matmat_gate_macs(rows.len(), n, k),
                 chunk,
             ),
         }
@@ -1322,5 +1343,37 @@ mod blocked_walk_tests {
                 }
             }
         }
+    }
+
+    /// The panels that hold some of the rows are computed whole, the others keep their values.
+    #[test]
+    fn only_the_panels_of_the_rows_are_computed() -> TractResult<()> {
+        let kernels: [&dyn MatMatMul; 2] =
+            [&*crate::generic::mmm::generic_f32_4x4, &*crate::generic::mmm::generic_f32_4x1];
+        for ker in kernels {
+            for (rows, panels) in
+                [(0..0, 0..0), (5..5, 0..0), (5..6, 4..8), (3..9, 0..12), (17..18, 16..18)]
+            {
+                for n in [1, 9] {
+                    let mut c = Tensor::zero::<f32>(&[18, n])?;
+                    unsafe {
+                        let store = ker.c_view(Some(0), Some(1)).wrap(&mut c.view_mut());
+                        let one = tensor0(1f32);
+                        let ops = [
+                            FusedSpec::BinScalar(&one, crate::BinOp::Add),
+                            FusedSpec::Store(store),
+                        ];
+                        let mut scratch = ker.allocate_scratch_space();
+                        ker.run_rows_with_scratch_space(18, n, rows.clone(), &mut *scratch, &ops)?;
+                    }
+                    let c = c.to_plain_array_view::<f32>()?;
+                    for (row, values) in c.outer_iter().enumerate() {
+                        let expected = panels.contains(&row) as usize as f32;
+                        assert!(values.iter().all(|v| *v == expected), "{rows:?} row {row}");
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
