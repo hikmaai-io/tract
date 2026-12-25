@@ -416,9 +416,9 @@ INSTANTIATE_GATHER_Q4_0(bf16, __nv_bfloat16)
 #define INSTANTIATE_GATHER_ELEMENTS(name, T)                                   \
     extern "C" __global__ void gather_elements_##name(                         \
         const T *data, const int64_t *indices, T *output, const int64_t len,   \
-        const int64_t axis_len, const int64_t axis_stride, const int32_t dim0, \
-        const int32_t dim1, const int32_t dim2, const int32_t dim3,            \
-        const int32_t dim4, const int32_t dim5, const int64_t stride0,         \
+        const int64_t axis_len, const int64_t axis_stride, const int64_t dim0, \
+        const int64_t dim1, const int64_t dim2, const int64_t dim3,            \
+        const int64_t dim4, const int64_t dim5, const int64_t stride0,         \
         const int64_t stride1, const int64_t stride2, const int64_t stride3,   \
         const int64_t stride4, const int64_t stride5) {                        \
         const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;      \
@@ -431,7 +431,7 @@ INSTANTIATE_GATHER_Q4_0(bf16, __nv_bfloat16)
             output[i] = (T)0;                                                  \
             return;                                                            \
         }                                                                      \
-        const int32_t dims[6] = {dim0, dim1, dim2, dim3, dim4, dim5};          \
+        const int64_t dims[6] = {dim0, dim1, dim2, dim3, dim4, dim5};          \
         const int64_t strides[6] = {stride0, stride1, stride2,                 \
                                     stride3, stride4, stride5};                \
         int64_t src = k * axis_stride;                                         \

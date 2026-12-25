@@ -11,6 +11,10 @@ pub fn is_supported_dt(dt: DatumType) -> bool {
     matches!(dt, DatumType::F32 | DatumType::F16 | DatumType::BF16 | DatumType::I64)
 }
 
+pub fn is_supported_gather_elements_data(data: &TypedFact) -> bool {
+    is_supported_dt(data.datum_type) && GpuGatherElements::is_supported_data(data)
+}
+
 pub fn kernel_name(dt: DatumType) -> TractResult<String> {
     ensure!(is_supported_dt(dt), "Unsupported dt {dt:?} for cuda gather_elements");
     Ok(format!("gather_elements_{}", DeviceTensor::tname(dt)?))
@@ -53,7 +57,7 @@ fn dispatch_eval(
     args.push::<i64>(len);
     args.push::<i64>(data.shape()[axis]);
     args.push::<i64>(data_strides[axis]);
-    args.push_slice_i32(&dims);
+    args.push_slice::<i64>(&dims);
     args.push_slice::<i64>(&strides);
 
     let block = len.min(MAX_THREADS);
@@ -76,7 +80,8 @@ pub fn cuda_gather_elements_dispatch(
 
 crate::register_cuda_op!(GatherElements, |source, node, op| {
     let facts = source.node_input_facts(node.id)?;
-    rule_if!(is_supported_dt(facts[0].datum_type) && GpuGatherElements::is_supported(&facts));
+    rule_if!(is_supported_gather_elements_data(facts[0]));
+    rule_if!(facts[1].is_plain() && facts[1].datum_type == i64::datum_type());
     Ok(Some(Box::new(GpuGatherElements::new(op.axis, "Cuda", cuda_gather_elements_dispatch))))
 });
 
