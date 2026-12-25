@@ -20,7 +20,7 @@ pub use dispatch::cuda_copy_nd_dispatch;
 pub use gather::Gather;
 pub use gather::cuda_gather_dispatch;
 pub use gather::dispatch_gather_q4_0;
-pub use gather_elements::cuda_gather_elements_dispatch;
+pub use gather_elements::{cuda_gather_elements_dispatch, is_supported_gather_elements_data};
 pub use gather_nd::cuda_gather_nd_dispatch;
 pub use resize::cuda_resize;
 pub use rotate_half::RotateHalf;

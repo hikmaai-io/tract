@@ -151,7 +151,12 @@ impl CudaTransform {
             )
             .with_rule_for("nearest_upsample_to_broadcast", rewrite_nearest_upsample_to_broadcast)
             .with_rule_for("float_gather_nd_indices", float_gather_nd_indices)
-            .with_rule_for("i64_gather_elements_indices", i64_gather_elements_indices)
+            .with_rule_for("i64_gather_elements_indices", |ctx, model, node, name, op| {
+                rule_if!(kernels::array::is_supported_gather_elements_data(
+                    model.outlet_fact(node.inputs[0])?
+                ));
+                i64_gather_elements_indices(ctx, model, node, name, op)
+            })
             .rewrite(&(), model)?;
 
         Rewriter::default()

@@ -3,6 +3,7 @@ use tract_core::ops::array::{GatherElements, MultiBroadcastTo, Slice, TypedConca
 use tract_core::ops::binary::TypedBinOp;
 use tract_core::ops::cast::Cast;
 use tract_core::ops::element_wise::ElementWiseOp;
+use tract_core::ops::konst::Const;
 use tract_core::ops::math::Neg;
 
 /// Computes the TDim indices of a `GatherElements` in i64, so they and the gather run on a
@@ -25,8 +26,7 @@ pub fn i64_gather_elements_indices(
 }
 
 /// Wires the TDim computation behind `outlet` again in i64, from the first values that are not
-/// TDim. A step this does not know is computed as it is, then cast. The twin of a node is named
-/// after it, and is shared by all the gathers that read it.
+/// TDim. A step this does not know is computed as it is, then cast.
 fn i64_twin(
     model: &TypedModel,
     patch: &mut TypedModelPatch,
@@ -38,18 +38,17 @@ fn i64_twin(
     }
     let node = model.node(outlet.node);
     let fact = model.outlet_fact(outlet)?;
-    let name = format!("{}.{}.i64", node.name, outlet.slot);
-    let twin = model.nodes.iter().find(|n| n.name == name);
-    let wire = if let Some(twin) = twin
-        && twin.outputs[0].fact.datum_type == i64::datum_type()
-        && twin.outputs[0].fact.shape == fact.shape
-    {
-        patch.tap_model(model, twin.id.into())?
-    } else if let Some(konst) = fact.konst.as_ref().and_then(|k| k.cast_to::<i64>().ok()) {
-        patch.add_const(name, konst.into_owned())?
+    let cast = Cast::new(i64::datum_type());
+    let wire = if let Some(konst) = fact.konst.as_ref().and_then(|k| k.cast_to::<i64>().ok()) {
+        let konst = Const::new(konst.into_owned().into_arc_tensor())?;
+        wire_once(model, patch, outlet, Box::new(konst), &[])?
     } else if node.op_is::<Cast>() && !model.outlet_fact(node.inputs[0])?.datum_type.is_tdim() {
         let input = patch.tap_model(model, node.inputs[0])?;
-        patch.wire_node(name, Cast::new(i64::datum_type()), &[input])?[0]
+        if patch.outlet_fact(input)?.datum_type == i64::datum_type() {
+            input
+        } else {
+            wire_once(model, patch, outlet, Box::new(cast), &[input])?
+        }
     } else if is_the_same_in_i64(node)
         && model.node_input_facts(node.id)?.iter().all(|f| f.datum_type.is_tdim())
     {
@@ -58,13 +57,34 @@ fn i64_twin(
             .iter()
             .map(|i| i64_twin(model, patch, *i, wired))
             .collect::<TractResult<TVec<_>>>()?;
-        patch.wire_node(name, node.op.clone(), &inputs)?[0]
+        wire_once(model, patch, outlet, node.op.clone(), &inputs)?
     } else {
         let input = patch.tap_model(model, outlet)?;
-        patch.wire_node(name, Cast::new(i64::datum_type()), &[input])?[0]
+        wire_once(model, patch, outlet, Box::new(cast), &[input])?
     };
     wired.insert(outlet, wire);
     Ok(wire)
+}
+
+/// Wires the i64 twin of `outlet`, or taps the node of the model that already computes it: the
+/// gathers of a model often read the same indices.
+fn wire_once(
+    model: &TypedModel,
+    patch: &mut TypedModelPatch,
+    outlet: OutletId,
+    op: Box<dyn TypedOp>,
+    inputs: &[OutletId],
+) -> TractResult<OutletId> {
+    let tapped: Option<TVec<OutletId>> =
+        inputs.iter().map(|i| patch.taps.get(i).copied()).collect();
+    let same = tapped
+        .and_then(|inputs| model.nodes.iter().find(|n| n.inputs[..] == inputs[..] && n.op == op));
+    if let Some(same) = same {
+        return patch.tap_model(model, same.id.into());
+    }
+    let name = format!("{}.{}.i64", model.node(outlet.node).name, outlet.slot);
+    let name = model.unique_name(name).into_owned();
+    Ok(patch.wire_node(name, op, inputs)?[0])
 }
 
 fn is_the_same_in_i64(node: &TypedNode) -> bool {
@@ -115,6 +135,10 @@ mod tests {
                 outputs.push(model.wire_node(gather, GatherElements::new(2), &[scores, ids])?[0]);
             }
         }
+
+        // A node that only has the name of a twin is not one.
+        let decoy = model.wire_node("cast.0.i64", Cast::new(i64::datum_type()), &[scores])?[0];
+        outputs.push(decoy);
         model.select_output_outlets(&outputs)?;
 
         let mut rewritten = model.clone();
@@ -126,7 +150,8 @@ mod tests {
             rewritten.nodes.iter().all(|n| n.outputs.iter().all(|o| !o.fact.datum_type.is_tdim())),
             "{rewritten:#?}"
         );
-        assert_eq!(rewritten.nodes.len(), model.nodes.len());
+        // The first and the last indices are the same: one add, max, min and expand serve both.
+        assert_eq!(rewritten.nodes.len(), model.nodes.len() - 4);
 
         let scores: Vec<f32> = (0..3 * 5 * 8).map(|i| i as f32).collect();
         let buckets: Vec<f32> = (0..5 * 5).map(|i| (i % 13) as f32 - 6.).collect();
