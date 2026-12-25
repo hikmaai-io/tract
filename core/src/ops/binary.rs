@@ -1,5 +1,9 @@
 use crate::internal::*;
 use downcast_rs::Downcast;
+use ndarray::ArrayBase;
+use ndarray::Axis;
+use ndarray::IxDyn;
+use ndarray::RawData;
 use std::fmt::{self, Debug};
 use tract_data::dyn_eq::DynEq;
 use tract_data::itertools::izip;
@@ -1254,6 +1258,21 @@ fn fuse_elementwise_chain(
     Ok(Some(patch))
 }
 
+/// Drops from an operand of a result of the given `shape` the axes on which it has one element,
+/// so that the innermost loop over it is not one of them. Axes are aligned on the last one.
+pub fn without_unit_axes<S: RawData>(
+    mut operand: ArrayBase<S, IxDyn>,
+    shape: &[usize],
+) -> ArrayBase<S, IxDyn> {
+    for (from_last, _) in shape.iter().rev().enumerate().filter(|(_, dim)| **dim == 1).rev() {
+        if from_last < operand.ndim() {
+            let axis = operand.ndim() - 1 - from_last;
+            operand = operand.index_axis_move(Axis(axis), 0);
+        }
+    }
+    operand
+}
+
 #[macro_export]
 macro_rules! bin_to_super_type {
     ($func:ident, $Op:ident,
@@ -1340,8 +1359,12 @@ macro_rules! bin_to_super_type {
                         $(if c.datum_type() == $typ::datum_type() {
                             let a = a.to_plain_array_view::<$typ>()?;
                             let b = b.to_plain_array_view::<$typ>()?;
+                            let shape: TVec<usize> = c.shape().into();
                             let mut c_plain = c.try_as_plain_ram_mut()?;
-                            let mut c = c_plain.to_array_view_mut::<$typ>()?;
+                            let c = c_plain.to_array_view_mut::<$typ>()?;
+                            let mut c = $crate::ops::binary::without_unit_axes(c, &shape);
+                            let a = $crate::ops::binary::without_unit_axes(a, &shape);
+                            let b = $crate::ops::binary::without_unit_axes(b, &shape);
                             $crate::ndarray::Zip::from(&mut c).and_broadcast(a).and_broadcast(b).for_each($cab);
                             return Ok(())
                         })*
@@ -1426,8 +1449,11 @@ macro_rules! bin_to_super_type {
                     $(if b.datum_type() == $typ::datum_type() {
                         let cab: fn(&mut $typ, &$typ, &$typ) -> () = $cab;
                         let b = b.to_plain_array_view::<$typ>()?;
+                        let shape: TVec<usize> = a.shape().into();
                         let mut a_plain = a.try_as_plain_ram_mut()?;
-                        let mut a = a_plain.to_array_view_mut::<$typ>()?;
+                        let a = a_plain.to_array_view_mut::<$typ>()?;
+                        let mut a = $crate::ops::binary::without_unit_axes(a, &shape);
+                        let b = $crate::ops::binary::without_unit_axes(b, &shape);
                         $crate::ndarray::Zip::from(&mut a).and_broadcast(b).for_each(|a, b| cab(a, &a.clone(), b));
                         return Ok(())
                     })*
@@ -1688,6 +1714,31 @@ mod tests {
                 let expected = model.run(x.clone())?;
                 expected[0].close_enough(&optimized.run(x)?[0], Approximation::Exact)?;
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unit_axes_do_not_change_a_broadcast() -> TractResult<()> {
+        let input = |shape: &[usize], seed: i32| {
+            let len = shape.iter().product::<usize>() as i32;
+            Tensor::from_shape(shape, &(0..len).map(|i| i * seed + 1).collect::<Vec<_>>())
+        };
+        let shapes: [(&[usize], &[usize]); 6] = [
+            (&[1, 3, 5, 1], &[1, 1, 1, 1]),
+            (&[1, 1, 1, 1], &[1, 3, 5, 1]),
+            (&[2, 1, 5, 1], &[1, 3, 1, 1]),
+            (&[2, 1, 5, 4], &[1, 1, 5, 1]),
+            (&[1, 1], &[1, 1]),
+            (&[1, 3, 0, 1], &[1, 3, 1, 1]),
+        ];
+        for (a_shape, b_shape) in shapes {
+            let (a, b) = (input(a_shape, 7)?, input(b_shape, 5)?);
+            let (a_view, b_view) =
+                (a.to_plain_array_view::<i32>()?, b.to_plain_array_view::<i32>()?);
+            let expected = (&a_view - &b_view).into_tensor();
+            let found = Sub.eval(a.into_tvalue(), b.into_tvalue(), i32::datum_type())?;
+            assert_eq!(found, expected, "{a_shape:?} {b_shape:?}");
         }
         Ok(())
     }
