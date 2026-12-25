@@ -387,6 +387,9 @@ avx512amx_mmm_i32_16x16_{{suffix}} proc
     jmp     {{L}}non_linear_loop
 
 {{L}}non_linear_addc_i32:
+    cmp             rbx, 4
+    je              {{L}}addc_i32_row_contig
+
     // i32 strided read of external (or scratch) tile. Build per-lane index
     // vector [0, rbx, 2*rbx, ..., 15*rbx] once, then gather row by row.
     mov             eax, ebx
@@ -399,6 +402,13 @@ avx512amx_mmm_i32_16x16_{{suffix}} proc
     kmovw           k1, eax
     vpgatherdd      zmm17{k1}, [r10 + zmm16]
     vpaddd          zmm{{m}}, zmm{{m}}, zmm17
+    add             r10, rsi
+    {% endfor %}
+    jmp    {{L}}non_linear_loop
+
+{{L}}addc_i32_row_contig:
+    {% for m in range(0, 16) %}
+    vpaddd          zmm{{m}}, zmm{{m}}, [r10]
     add             r10, rsi
     {% endfor %}
     jmp    {{L}}non_linear_loop
