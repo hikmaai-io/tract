@@ -1,11 +1,14 @@
-// How many 512-bit FMA / VNNI issue ports does the running core have?
+// Is the zmm-wide `avx512vnni_mmm_i32_16x16` kernel worth selecting over the
+// ymm-wide `avx512vnni_mmm_i32_8x8` on the running core?
 //
-// The zmm-wide `avx512vnni_mmm_i32_16x16` kernel is only worth selecting over
-// the ymm-wide `avx512vnni_mmm_i32_8x8` on cores that can retire a 512-bit
-// VPDPBUSD as fast as a 256-bit one -- i.e. cores with *two* 512-bit FMA units
-// (Cascade/Cooper Lake, Ice Lake-SP, Sapphire/Emerald/Granite Rapids). On a
-// single-512-FMA core (every AVX-512 *client* part -- Cannon/Ice-U/Tiger/Rocket
-// Lake -- and AMD Zen4/5, whose 512-bit ops are double-pumped) one 512-bit
+// On AMD it always is, even where 512-bit ops are double-pumped (Zen4): the
+// MAC/s of the units are the same at both widths, but the zmm kernel spends half
+// the instructions on them.
+//
+// Elsewhere it is on cores that can retire a 512-bit VPDPBUSD as fast as a
+// 256-bit one -- i.e. cores with *two* 512-bit FMA units (Cascade/Cooper Lake,
+// Ice Lake-SP, Sapphire/Emerald/Granite Rapids). On a single-512-FMA core (every
+// AVX-512 Intel *client* part -- Cannon/Ice-U/Tiger/Rocket Lake) one 512-bit
 // VPDPBUSD/cycle delivers the same MAC/s as two 256-bit VPDPBUSD/cycle, so the
 // 16x16 tile gives *zero* throughput upside while adding A-packing, the
 // 16-column +128 bias correction and a bigger epilogue -- a net regression on
@@ -43,10 +46,11 @@ pub fn avx512_fma_units() -> u8 {
     *UNITS.get_or_init(detect_fma_units)
 }
 
-/// True iff the core has two 512-bit FMA ports, i.e. the zmm 16x16 VNNI kernel
-/// can out-run the ymm 8x8 kernel. See module docs for the full rationale.
-pub fn has_dual_avx512_fma() -> bool {
-    avx512_fma_units() >= 2
+/// Whether the zmm 16x16 VNNI kernel out-runs the ymm 8x8 one on this core: on AMD, and
+/// elsewhere with two 512-bit FMA ports. `TRACT_AVX512_FMA_UNITS` decides for both.
+pub fn wide_vnni_tile_pays() -> bool {
+    let forced = crate::knobs::TRACT_AVX512_FMA_UNITS.get().is_some();
+    (super::vendor() == super::Vendor::Amd && !forced) || avx512_fma_units() >= 2
 }
 
 fn detect_fma_units() -> u8 {

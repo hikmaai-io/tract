@@ -25,8 +25,8 @@ mnemonics are in every supported binutils); the AMX and AVX-VNNI kernels are
 behind assembler-probe cfgs (see below).
 
 \* `avx512vnni_mmm_i32_16x16` is compiled whenever VNNI is, but only
-*registered and selectable* at runtime on cores with **two** 512-bit FMA units
-(`fma_width::has_dual_avx512_fma()`). On single-512-FMA client cores (Ice
+preferred at runtime on AMD and on cores with **two** 512-bit FMA units
+(`fma_width::wide_vnni_tile_pays()`). On single-512-FMA client cores (Ice
 Lake-U / Tiger Lake / Rocket Lake) the wide zmm tile has no throughput
 advantage over the 8×8 ymm kernel and only adds overhead, so those cores use
 the 8×8 kernel exclusively. See **Dispatch** below.
@@ -110,10 +110,11 @@ single-512-FMA client core, one 512-bit `vpdpbusd`/cycle equals two 256-bit
 `vpdpbusd`/cycle in MAC/s, so the wider tile is pure overhead and *regresses*
 real matmuls (measured: int8 LLM/TDNN prefill −4…−11% on an i9-11900KB). So
 `plug_avx512vnni` registers the 16×16 kernel — in both the `qmmm_i32` picker and
-`mmm_impls` (hence the einsum scorer) — only when `has_dual_avx512_fma()` is
-true. Single-FMA cores keep `main`'s always-8×8 behaviour.
+`mmm_impls` (hence the einsum scorer) — only when `wide_vnni_tile_pays()` is
+true. On AMD it is, whatever the width of the units: the zmm kernel spends half the
+instructions on the same MACs. The other single-FMA cores keep `main`'s always-8×8 behaviour.
 
-`has_dual_avx512_fma()` **measures** rather than guessing from a CPU model table:
+Off AMD, `wide_vnni_tile_pays()` **measures** rather than guessing from a CPU model table:
 at first use it times a tight, dependency-free `vpdpbusd` loop at both widths and
 compares MAC/s (`mac_ratio = 2·t_ymm/t_zmm`, ≈2 on dual-FMA, ≲1 on single-FMA,
 split at 1.5; best-of-N rejects noise). This measures exactly what we optimise —
