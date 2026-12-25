@@ -543,6 +543,13 @@ pub struct BinChainStep<'a> {
     pub share: BShare,
 }
 
+/// What ends a [`par_bin_chain`]: a function in place over one or more whole rows of `a`, `len`
+/// elements each, such as a Softmax.
+pub struct BinChainRows<'a> {
+    pub eval_fn: &'a (dyn Fn(&mut TensorViewMut) -> TractResult<()> + Send + Sync),
+    pub len: usize,
+}
+
 fn chain_workers(len: usize) -> usize {
     #[cfg(feature = "multithread-mm")]
     {
@@ -560,16 +567,21 @@ fn chain_workers(len: usize) -> usize {
     }
 }
 
-/// Apply every step of `steps` to `a` in place, chunk by chunk, so each chunk
+/// Apply every step of `steps`, then `rows`, to `a` in place, chunk by chunk, so each chunk
 /// of `a` is still cache-hot when the next step's kernel runs over it instead
 /// of streaming the whole tensor once per step. A chunk holds up to `CHAIN_CHUNK`
 /// elements, fewer if that splits `a` into `4 * threads` pieces. It may start or end
 /// inside a period: the operand mapping is the one of `par_bin` and the result is
-/// bit-identical.
-pub fn par_bin_chain(steps: &[BinChainStep], a: &mut Tensor) -> TractResult<()> {
+/// bit-identical. With `rows` it holds whole ones, one at least if there are enough for
+/// the threads, and longer rows get a pass of their own.
+pub fn par_bin_chain(
+    steps: &[BinChainStep],
+    rows: Option<BinChainRows>,
+    a: &mut Tensor,
+) -> TractResult<()> {
     /// Largest chunk that keeps `a` plus one operand slice inside L1/L2.
     const CHAIN_CHUNK: usize = 16384;
-    if steps.is_empty() || a.len() == 0 {
+    if (steps.is_empty() && rows.is_none()) || a.len() == 0 {
         return Ok(());
     }
     let a_len = a.len();
@@ -596,11 +608,36 @@ pub fn par_bin_chain(steps: &[BinChainStep], a: &mut Tensor) -> TractResult<()> 
             ),
         }
     }
+    if let Some(rows) = &rows {
+        ensure!(
+            rows.len > 0 && a_len.is_multiple_of(rows.len),
+            "par_bin_chain: rows of {} do not divide a.len() {}",
+            rows.len,
+            a_len
+        );
+    }
     let workers = chain_workers(a_len);
     let max_chunk = if workers > 1 { CHAIN_CHUNK.min(a_len / (4 * workers)) } else { CHAIN_CHUNK };
-    let chunk = (max_chunk / vector_size()).max(4) * vector_size();
+    let max_chunk = max_chunk.max(4 * vector_size());
+    let max_chunk = match &rows {
+        Some(rows) if rows.len <= CHAIN_CHUNK && a_len / rows.len >= workers => {
+            max_chunk.max(rows.len)
+        }
+        _ => max_chunk,
+    };
     let dt = a.datum_type();
     a.try_as_plain_ram_mut()?;
+    if let Some(rows) = &rows {
+        if rows.len > max_chunk && !steps.is_empty() {
+            par_bin_chain(steps, None, a)?;
+            return par_chunks_mut(a.as_bytes_mut(), rows.len * a_item, a_len, |_, part| {
+                let shape = [part.len() / a_item];
+                (rows.eval_fn)(&mut TensorViewMut::from_pod_bytes(dt, part, &shape, &[1])?)
+            });
+        }
+    }
+    let granule = rows.as_ref().map_or(vector_size(), |rows| rows.len);
+    let chunk = (max_chunk / granule).max(1) * granule;
     let a_bytes = a.as_bytes_mut();
     let chunk_bytes = chunk * a_item;
     // Each call gets the whole periods it can, or the piece of one the chunk starts or ends with.
@@ -630,6 +667,10 @@ pub fn par_bin_chain(steps: &[BinChainStep], a: &mut Tensor) -> TractResult<()> 
                 (s.eval_fn)(&mut a_view, &b_view)?;
                 pos += len;
             }
+        }
+        if let Some(rows) = &rows {
+            let shape = [chunk_len];
+            (rows.eval_fn)(&mut TensorViewMut::from_pod_bytes(dt, a_chunk, &shape, &STRIDES)?)?;
         }
         Ok(())
     };
@@ -674,9 +715,13 @@ pub fn par_bin_chain(steps: &[BinChainStep], a: &mut Tensor) -> TractResult<()> 
 // global pool instead of a private ThreadPool.
 #[cfg(all(test, feature = "multithread-mm", not(target_os = "wasi")))]
 mod chain_tests {
-    use super::{BShare, BinChainStep, Executor, multithread_tract_scope, par_bin, par_bin_chain};
+    use super::{
+        BShare, BinChainRows, BinChainStep, Executor, multithread_tract_scope, par_bin,
+        par_bin_chain,
+    };
     use crate::BinFn;
     use tract_data::internal::{Tensor, TensorView, TensorViewMut, TractResult};
+    use tract_data::itertools::Itertools;
 
     fn add() -> impl Fn(&mut TensorViewMut, &TensorView) -> TractResult<()> + Send + Sync {
         |a: &mut TensorViewMut, b: &TensorView| {
@@ -772,18 +817,70 @@ mod chain_tests {
             for nth in [0usize, 4] {
                 let mut a = input.clone();
                 if nth == 0 {
-                    par_bin_chain(&steps, &mut a).unwrap();
+                    par_bin_chain(&steps, None, &mut a).unwrap();
                 } else {
                     #[cfg(target_family = "wasm")]
                     let pool = Executor::RayonGlobal;
                     #[cfg(not(target_family = "wasm"))]
                     let pool = Executor::multithread(nth);
-                    multithread_tract_scope(pool, || par_bin_chain(&steps, &mut a).unwrap());
+                    multithread_tract_scope(pool, || par_bin_chain(&steps, None, &mut a).unwrap());
                 }
                 let got = a.try_as_plain_ram().unwrap().as_slice::<f32>().unwrap();
                 let want = reference.try_as_plain_ram().unwrap().as_slice::<f32>().unwrap();
                 assert_eq!(got, want, "len={len} periods={periods:?} nth={nth}");
             }
+        }
+    }
+
+    /// Whole rows only, after every step, whether they are shorter than a chunk or longer.
+    #[test]
+    fn chain_ends_with_whole_rows() {
+        let add = add();
+        for (len, period, row) in
+            [(3 * 101 * 101, 101 * 101, 101), (6 * 10000, 20000, 10000), (6 * 20000, 40000, 20000)]
+        {
+            let b = Tensor::from_shape(&[period], &(0..period).map(|i| i as f32).collect_vec());
+            let b = b.unwrap();
+            let steps = [BinChainStep { eval_fn: &add, b: &b, period, share: BShare::Lockstep }];
+            let cumulate = |a: &mut TensorViewMut| {
+                a.as_slice_mut::<f32>()?.chunks_exact_mut(row).for_each(|r| {
+                    (1..row).for_each(|i| r[i] = (r[i] + r[i - 1]) % 1024.0);
+                });
+                Ok(())
+            };
+            let input =
+                Tensor::from_shape(&[len], &(0..len).map(|i| (i % 77) as f32).collect_vec());
+            let input = input.unwrap();
+            let mut want = input.clone();
+            par_bin_chain(&steps, None, &mut want).unwrap();
+            cumulate(&mut want.view_mut()).unwrap();
+            #[cfg(target_family = "wasm")]
+            let executors = [Executor::RayonGlobal];
+            #[cfg(not(target_family = "wasm"))]
+            let executors = [
+                Executor::multithread(1),
+                Executor::multithread(4),
+                Executor::Spin(crate::spin_pool::SpinPool::new(4, "test").unwrap().into()),
+            ];
+            for executor in executors {
+                let threads = executor.threads();
+                let mut got = input.clone();
+                multithread_tract_scope(executor, || {
+                    let rows = BinChainRows { eval_fn: &cumulate, len: row };
+                    par_bin_chain(&steps, Some(rows), &mut got).unwrap()
+                });
+                assert_eq!(got, want, "row={row} threads={threads}");
+            }
+        }
+    }
+
+    #[test]
+    fn chain_refuses_rows_that_do_not_fit() {
+        let nothing = |_: &mut TensorViewMut| Ok(());
+        for len in [0, 3, 8] {
+            let mut a = Tensor::from_shape(&[4], &[1f32; 4]).unwrap();
+            let rows = BinChainRows { eval_fn: &nothing, len };
+            assert!(par_bin_chain(&[], Some(rows), &mut a).is_err(), "rows of {len}");
         }
     }
 
