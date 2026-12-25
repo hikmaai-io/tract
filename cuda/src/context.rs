@@ -14,6 +14,7 @@ use std::sync::{OnceLock, RwLock};
 
 use tract_core::internal::*;
 
+use cudarc::driver::result::mem_pool;
 use cudarc::driver::{CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream};
 
 use crate::kernels::{COMMON_H, LibraryName, cubin_dir};
@@ -28,6 +29,15 @@ use std::hash::BuildHasher;
 use std::hash::Hasher;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+
+tract_core::declare_knob!(
+    global TRACT_CUDA_POOL_RELEASE_THRESHOLD,
+    usize,
+    usize::MAX,
+    "Bytes of freed device memory CUDA keeps for the next allocations when a stream is \
+     synchronized, rather than giving them back to the driver, where other processes find them. By \
+     default, all of them; 0 keeps none. Read once, when the CUDA context is created."
+);
 
 pub fn cuda_context() -> &'static TractCudaContext {
     static INSTANCE: OnceLock<TractCudaContext> = OnceLock::new();
@@ -65,6 +75,26 @@ pub struct TractCudaContext {
     cached_pipelines: Arc<RwLock<HashMap<(LibraryName, String), Arc<CudaFunction>>>>,
 }
 
+/// Applies [`TRACT_CUDA_POOL_RELEASE_THRESHOLD`] to the memory pool streams allocate from, unless
+/// the application has set the threshold of that pool. Mapping memory again costs more than running
+/// a small model, and each turn ends with a synchronization.
+fn keep_freed_memory(context: &CudaContext) -> TractResult<()> {
+    if !context.has_async_alloc() {
+        return Ok(());
+    }
+    let attribute = cudarc::driver::sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RELEASE_THRESHOLD;
+    unsafe {
+        let pool = cudarc::driver::result::device::get_mem_pool(context.cu_device())?;
+        let mut threshold = 0u64;
+        mem_pool::get_attribute(pool, attribute, (&raw mut threshold).cast())?;
+        if threshold == 0 {
+            threshold = TRACT_CUDA_POOL_RELEASE_THRESHOLD.get() as u64;
+            mem_pool::set_attribute(pool, attribute, (&raw mut threshold).cast())?;
+        }
+    }
+    Ok(())
+}
+
 impl Deref for TractCudaContext {
     type Target = Arc<CudaContext>;
 
@@ -82,6 +112,9 @@ impl TractCudaContext {
         // read-only. cudarc's automatic cross-stream SyncOnDrop event tracking (a CudaEvent per
         // buffer use) is therefore pure overhead — the caller owns synchronization.
         unsafe { context.disable_event_tracking() };
+        if let Err(e) = keep_freed_memory(&context) {
+            log::warn!("tract-cuda: memory is given back to the driver at each turn: {e:?}");
+        }
 
         let prop = get_device_prop(0)?;
 
