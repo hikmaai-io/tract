@@ -20,6 +20,9 @@ fn threads_do_not_change_the_result() -> anyhow::Result<()> {
     let single = run(1)?;
     if cfg!(feature = "multithread") {
         assert_eq!(run(4)?[0], single[0]);
+        let options = RunOptions::new().threads(4).spin_pool(true);
+        let spin = runtime.prepare_with_options(model.clone(), options)?;
+        assert_eq!(spin.run([input.clone(), input.clone()])?[0], single[0]);
     }
     Ok(())
 }
