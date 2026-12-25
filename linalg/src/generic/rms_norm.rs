@@ -3,13 +3,13 @@
 ///
 /// Replaces tract-core's 4-call composition (`Reducer::MeanOfSquares` + `Add` +
 /// `Rsqrt` + `Mul`) with a single 2-pass kernel. Overridden by AVX-512 on
-/// x86_64; non-x86 / non-AVX512 hosts keep this scalar version.
+/// x86_64; non-x86 / non-AVX512 hosts keep this version.
 pub fn rms_norm_f32(buf: &mut [f32], eps: f32) {
     if buf.is_empty() {
         return;
     }
     let n = buf.len() as f32;
-    let sum_sq: f32 = buf.iter().map(|x| x * x).sum();
+    let sum_sq = crate::generic::reduce::sum_f32(buf, |x| x * x);
     let mean_sq = sum_sq / n;
     let inv_std = (mean_sq + eps).sqrt().recip();
     for x in buf.iter_mut() {
