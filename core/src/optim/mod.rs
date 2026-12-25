@@ -4,6 +4,7 @@ use std::fmt::Debug;
 use tract_itertools::Itertools;
 
 pub mod change_axes;
+pub mod cnn_layout;
 mod concat_then_einsum;
 mod op_optim;
 mod prop_const;
@@ -117,7 +118,7 @@ impl Optimizer {
 
     pub fn codegen() -> Optimizer {
         Optimizer::passes(vec![
-            Box::<PropConst>::default(),
+            Box::new(PropConst::reading_lazy()),
             Box::<MergeConsecutiveSameRoleAxes>::default(),
             Box::new(OpOptim(
                 "codegen",

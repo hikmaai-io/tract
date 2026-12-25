@@ -49,6 +49,13 @@ pub trait BinMiniOp:
         if let Some(tensor) = self.maybe_eval_qbinary_as_float_op(&a, &b, &c_dt)? {
             return Ok(tensor);
         }
+        if a.datum_type() == DatumType::BF16 && b.datum_type() == DatumType::BF16 {
+            return crate::ops::cast::eval_bf16_through_f32(c_dt, |c_dt| {
+                let a = a.cast_to::<f32>()?.into_owned().into_tvalue();
+                let b = b.cast_to::<f32>()?.into_owned().into_tvalue();
+                self.generic_eval(a, b, c_dt)
+            });
+        }
         // Same-shape fast path: skip `multi_broadcast` allocation when shapes
         // are already equal (very common: residuals, mask application, etc.).
         // Correctness: equal shapes imply broadcast shape == a.shape() and the
@@ -435,9 +442,8 @@ impl TypedOp for TypedBinOp {
 fn repeat_broadcast(op: BinOp, a: &mut Tensor, b: &Tensor, period: usize) -> TractResult<bool> {
     macro_rules! run {
         ($t:ty) => {{
-            let bview = b.view();
-            let bs: &[$t] = bview.as_slice::<$t>()?;
-            let mut aview = a.view_mut();
+            let bs: &[$t] = b.try_as_plain_ram()?.as_slice::<$t>()?;
+            let mut aview = a.try_as_plain_ram_mut()?;
             let av: &mut [$t] = aview.as_slice_mut::<$t>()?;
             match op {
                 BinOp::Mul => {
@@ -831,12 +837,7 @@ impl OptBinUnicast {
             .map(|(_, b_dim)| b_dim)
             .product();
 
-        if let Ok(num_element) = elements_per_iteration.to_i64() {
-            let required_alignment = vector_size();
-            (num_element as usize).is_multiple_of(required_alignment)
-        } else {
-            false
-        }
+        (elements_per_iteration.gcd() as usize).is_multiple_of(vector_size())
     }
     fn check_input_shapes(a_shape: &[TDim], b_shape: &[TDim]) -> bool {
         if a_shape.len() != b_shape.len() {
@@ -1254,6 +1255,13 @@ macro_rules! bin_to_super_type {
             }
 
             fn eval_out_of_place(&self, c: &mut Tensor, a: &Tensor, b: &Tensor) -> TractResult<()> {
+                if a.datum_type() == DatumType::BF16 && b.datum_type() == DatumType::BF16 {
+                    let c_dt = if c.datum_type() == DatumType::BF16 { DatumType::F32 } else { c.datum_type() };
+                    let mut c_f32 = unsafe { Tensor::uninitialized_dt(c_dt, c.shape())? };
+                    self.eval_out_of_place(&mut c_f32, &*a.cast_to::<f32>()?, &*b.cast_to::<f32>()?)?;
+                    *c = c_f32.cast_to_dt(c.datum_type())?.into_owned();
+                    return Ok(())
+                }
                 $(if $out_of_place(c, a, b)? { return Ok(()) } )?
                     // Same-shape fast path: bypass ndarray Zip when c, a, b
                     // share the same shape (and hence same len for plain
@@ -1340,6 +1348,12 @@ macro_rules! bin_to_super_type {
                 Some($absorbing_element)
             })?
             fn eval_in_a(&self, a: &mut Tensor, b: &Tensor) -> TractResult<()> {
+                if a.datum_type() == DatumType::BF16 && b.datum_type() == DatumType::BF16 {
+                    let mut a_f32 = a.cast_to::<f32>()?.into_owned();
+                    self.eval_in_a(&mut a_f32, &*b.cast_to::<f32>()?)?;
+                    *a = a_f32.cast_to_dt(DatumType::BF16)?.into_owned();
+                    return Ok(())
+                }
                 // c and a are same type
                 $(if $eval_in_a(a, b)? { return Ok(()) } )?
                 // Same-shape fast path: bypass ndarray Zip when a and b share

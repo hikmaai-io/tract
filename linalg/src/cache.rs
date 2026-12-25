@@ -21,6 +21,8 @@ use std::sync::OnceLock;
 pub struct CacheInfo {
     /// L1 data cache (per core), bytes. `0` if unknown.
     pub l1_data: usize,
+    /// L1 data cache associativity (ways). `0` if unknown.
+    pub l1_data_ways: usize,
     /// L2 cache (per perf-core / cluster), bytes. `0` if unknown.
     pub l2: usize,
     /// L3 / last-level cache, bytes. `0` if unknown.
@@ -59,9 +61,21 @@ impl CacheInfo {
 }
 
 /// Memoised cache geometry for the current machine. Detected once on first call.
+///
+/// The OS report wins. On x86-64, a level the OS leaves unknown (a container
+/// without sysfs cache topology, Windows without `wmic`) is filled from the CPU's
+/// own CPUID cache descriptors, whatever the vendor.
 pub fn cache_info() -> CacheInfo {
     static CACHE: OnceLock<CacheInfo> = OnceLock::new();
-    *CACHE.get_or_init(detect)
+    *CACHE.get_or_init(|| {
+        #[allow(unused_mut)]
+        let mut ci = detect();
+        #[cfg(target_arch = "x86_64")]
+        if ci.l1_data == 0 || ci.l2 == 0 || ci.l3 == 0 {
+            fill_missing_caches(&mut ci, cpuid::cache_info());
+        }
+        ci
+    })
 }
 
 /// Where the last-level cache used for the outer GEMM blocking tier comes from,
@@ -242,6 +256,7 @@ fn detect() -> CacheInfo {
         l1_data: sysctl_usize("hw.perflevel0.l1dcachesize")
             .or_else(|| sysctl_usize("hw.l1dcachesize"))
             .unwrap_or(0),
+        l1_data_ways: 0,
         l2: sysctl_usize("hw.perflevel0.l2cachesize")
             .or_else(|| sysctl_usize("hw.l2cachesize"))
             .unwrap_or(0),
@@ -305,6 +320,9 @@ fn detect() -> CacheInfo {
             1 if ctype == "data" || ctype == "unified" => {
                 if ci.l1_data == 0 {
                     ci.l1_data = size;
+                    ci.l1_data_ways = read(format!("{base}ways_of_associativity"))
+                        .and_then(|s| s.trim().parse().ok())
+                        .unwrap_or(0);
                 }
             }
             2 if ci.l2 == 0 => {
@@ -318,6 +336,378 @@ fn detect() -> CacheInfo {
         }
     }
     ci
+}
+
+#[cfg(target_arch = "x86_64")]
+fn fill_missing_caches(ci: &mut CacheInfo, fallback: CacheInfo) {
+    if ci.l1_data == 0 {
+        ci.l1_data = fallback.l1_data;
+        ci.l1_data_ways = fallback.l1_data_ways;
+    }
+    if ci.l2 == 0 {
+        ci.l2 = fallback.l2;
+        ci.l2_sharers = fallback.l2_sharers;
+    }
+    if ci.l3 == 0 {
+        ci.l3 = fallback.l3;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod cpuid {
+    use super::CacheInfo;
+    use crate::ace::detect::imp::cpuid;
+
+    const TOPOEXT: u32 = 1 << 22;
+
+    /// Cache geometry of the calling core from whichever CPUID descriptors the CPU
+    /// implements, vendor-independent: the cache topology leaf `0x8000_001D`
+    /// (AMD, Hygon; gated on TOPOEXT), the deterministic cache parameters leaf `4`
+    /// (Intel, Zhaoxin, most hypervisors), then the legacy extended leaves
+    /// `0x8000_0005`/`0x8000_0006`. Earlier sources win per level; a level no leaf
+    /// describes stays 0.
+    pub(super) fn cache_info() -> CacheInfo {
+        let max_basic = cpuid(0, 0).eax;
+        let max_ext = cpuid(0x8000_0000, 0).eax;
+        let topoext = max_ext >= 0x8000_001d && cpuid(0x8000_0001, 0).ecx & TOPOEXT != 0;
+        let smt = threads_per_core(max_basic, max_ext, topoext);
+        let mut ci = CacheInfo::default();
+        if topoext {
+            add_descriptors(&mut ci, 0x8000_001d, smt);
+        }
+        if max_basic >= 4 {
+            add_descriptors(&mut ci, 4, smt);
+        }
+        if max_ext >= 0x8000_0006 {
+            add_legacy(&mut ci, cpuid(0x8000_0005, 0).ecx, cpuid(0x8000_0006, 0));
+        }
+        ci
+    }
+
+    /// Logical processors per core, from the SMT level of the extended topology
+    /// leaves (`0x1F`, `0xB`), else AMD's `0x8000_001E`; 1 when nothing says.
+    fn threads_per_core(max_basic: u32, max_ext: u32, topoext: bool) -> usize {
+        [0x1f, 0x0b]
+            .into_iter()
+            .filter(|&leaf| max_basic >= leaf)
+            .find_map(|leaf| {
+                let r = cpuid(leaf, 0);
+                let threads = (r.ebx & 0xffff) as usize;
+                (((r.ecx >> 8) & 0xff) == 1 && threads != 0).then_some(threads)
+            })
+            .or_else(|| {
+                (topoext && max_ext >= 0x8000_001e)
+                    .then(|| (((cpuid(0x8000_001e, 0).ebx >> 8) & 0xff) + 1) as usize)
+            })
+            .unwrap_or(1)
+    }
+
+    fn add_descriptors(ci: &mut CacheInfo, leaf: u32, smt: usize) {
+        for index in 0..16 {
+            let r = cpuid(leaf, index);
+            if r.eax & 0x1f == 0 {
+                break;
+            }
+            add_descriptor(ci, r.eax, r.ebx, r.ecx, smt);
+        }
+    }
+
+    /// Decodes one leaf-`4` / leaf-`0x8000_001D` descriptor (both share this layout)
+    /// into the first unknown matching level of `ci`. Instruction caches are skipped.
+    pub(super) fn add_descriptor(ci: &mut CacheInfo, eax: u32, ebx: u32, ecx: u32, smt: usize) {
+        let kind = eax & 0x1f;
+        if !matches!(kind, 1 | 3) {
+            return;
+        }
+        let level = (eax >> 5) & 7;
+        let ways = ((ebx >> 22) + 1) as usize;
+        let line = ((ebx & 0xfff) + 1) as usize;
+        let partitions = (((ebx >> 12) & 0x3ff) + 1) as usize;
+        let Some(bytes) = ways
+            .checked_mul(line)
+            .and_then(|b| b.checked_mul(partitions))
+            .and_then(|b| b.checked_mul((ecx as usize).saturating_add(1)))
+        else {
+            return;
+        };
+        match level {
+            1 if ci.l1_data == 0 => {
+                ci.l1_data = bytes;
+                ci.l1_data_ways = ways;
+            }
+            2 if ci.l2 == 0 => {
+                ci.l2 = bytes;
+                let logical_sharers = (((eax >> 14) & 0xfff) + 1) as usize;
+                ci.l2_sharers = logical_sharers.div_ceil(smt.max(1));
+            }
+            3 if ci.l3 == 0 => ci.l3 = bytes,
+            _ => {}
+        }
+    }
+
+    /// Decodes the legacy L1D (`0x8000_0005` ECX, AMD only) and L2/L3
+    /// (`0x8000_0006` ECX/EDX; Intel fills L2 only) size fields into unknown levels.
+    /// These leaves carry no sharing information, so `l2_sharers` stays unknown.
+    pub(super) fn add_legacy(
+        ci: &mut CacheInfo,
+        l1_ecx: u32,
+        l2_l3: std::arch::x86_64::CpuidResult,
+    ) {
+        let l1 = (l1_ecx >> 24) as usize * 1024;
+        if ci.l1_data == 0 && l1 != 0 {
+            ci.l1_data = l1;
+            let ways = (l1_ecx >> 16) & 0xff;
+            ci.l1_data_ways = if ways == 0xff { 0 } else { ways as usize };
+        }
+        let l2 = (l2_l3.ecx >> 16) as usize * 1024;
+        if ci.l2 == 0 && l2 != 0 {
+            ci.l2 = l2;
+        }
+        let l3 = (l2_l3.edx >> 18) as usize * 512 * 1024;
+        if ci.l3 == 0 && l3 != 0 {
+            ci.l3 = l3;
+        }
+    }
+}
+
+/// QNX Neutrino cache geometry from the system page.
+///
+/// QNX has no Linux sysfs cache topology and `sysconf(_SC_LEVEL*_CACHE_SIZE)` is
+/// not a reliable source. Every process maps the system page; `cpuinfo` and
+/// `cacheattr` on that page describe the data-cache chain. SDP 8.0 renamed the
+/// Rust `target_os` from `nto` to `qnx` and compacted `syspage_entry`, so both
+/// layouts are read. Field offsets follow QNX SDP 8.0 `sys/syspage.h` and libc
+/// 0.2.191: `cpuinfo_entry` still ends with `ins_cache` then `data_cache`, and
+/// `cacheattr_entry` is `next`, `line_size`, `num_lines`, `flags`, a 32-bit
+/// `control` slot, then `ways`. Size is `line_size * num_lines`. Flags are a
+/// bitmask (`CACHE_FLAG_DATA` 0x2, `CACHE_FLAG_UNIFIED` 0x3, `CACHE_FLAG_SHARED`
+/// 0x4); `CACHE_LIST_END` is 0xff.
+#[cfg(any(test, target_os = "qnx", target_os = "nto"))]
+mod qnx_syspage {
+    use super::CacheInfo;
+
+    const CACHE_FLAG_DATA: u32 = 0x0002;
+    const CACHE_LIST_END: u32 = 0xff;
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(super) struct CacheAttr {
+        pub next: u32,
+        pub line_size: u32,
+        pub num_lines: u32,
+        pub flags: u32,
+        pub ways: u16,
+    }
+
+    impl CacheAttr {
+        fn bytes(self) -> usize {
+            (self.line_size as usize).saturating_mul(self.num_lines as usize)
+        }
+
+        fn holds_data(self) -> bool {
+            // UNIFIED is INSTR|DATA, so the DATA bit covers both.
+            self.flags & CACHE_FLAG_DATA != 0
+        }
+    }
+
+    /// Walk each CPU's data-cache chain and fill [`CacheInfo`] from CPU 0.
+    /// `data_cache` is the `cacheattr` index that starts that CPU's data chain.
+    pub(super) fn cache_info_from_chains(data_cache: &[u8], attrs: &[CacheAttr]) -> CacheInfo {
+        let mut ci = CacheInfo::default();
+        let Some(&start) = data_cache.first() else {
+            return ci;
+        };
+        let chain = walk_data_chain(start, attrs);
+        for (level, &idx) in chain.iter().enumerate() {
+            let attr = attrs[idx];
+            let size = attr.bytes();
+            if size == 0 {
+                continue;
+            }
+            match level {
+                0 if ci.l1_data == 0 => {
+                    ci.l1_data = size;
+                    ci.l1_data_ways = attr.ways as usize;
+                }
+                1 if ci.l2 == 0 => ci.l2 = size,
+                2 if ci.l3 == 0 => ci.l3 = size,
+                _ => {}
+            }
+        }
+        if ci.l2 > 0 {
+            ci.l2_sharers = match chain.get(1).copied() {
+                Some(l2_index) => data_cache
+                    .iter()
+                    .filter(|&&cpu_start| walk_data_chain(cpu_start, attrs).contains(&l2_index))
+                    .count()
+                    .max(1),
+                None => 1,
+            };
+        }
+        ci
+    }
+
+    fn walk_data_chain(start: u8, attrs: &[CacheAttr]) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut idx = start as u32;
+        let mut seen = 0u32;
+        while idx != CACHE_LIST_END && (idx as usize) < attrs.len() && seen < attrs.len() as u32 {
+            let attr = attrs[idx as usize];
+            if attr.holds_data() {
+                out.push(idx as usize);
+            }
+            if attr.next == idx {
+                break;
+            }
+            idx = attr.next;
+            seen += 1;
+        }
+        out
+    }
+
+    #[cfg(any(target_os = "qnx", target_os = "nto"))]
+    pub(super) fn detect() -> CacheInfo {
+        unsafe { read_syspage() }.unwrap_or_default()
+    }
+
+    #[cfg(any(target_os = "qnx", target_os = "nto"))]
+    unsafe fn read_syspage() -> Option<CacheInfo> {
+        let base = unsafe { libc::_syspage_ptr } as *const u8;
+        if base.is_null() {
+            return None;
+        }
+        let header = unsafe { std::slice::from_raw_parts(base, 8) };
+        let num_cpu = read_u16(header, 6)? as usize;
+        if num_cpu == 0 {
+            return None;
+        }
+        let (cpuinfo, cacheattr) = unsafe { syspage_arrays(base) }?;
+        if cpuinfo.element_size < 4 || cacheattr.element_size < 22 {
+            return None;
+        }
+        let cpu_bytes = unsafe { array_bytes(base, cpuinfo) }?;
+        let cache_bytes = unsafe { array_bytes(base, cacheattr) }?;
+        let n_cpu = (cpuinfo.entry_size as usize / cpuinfo.element_size as usize).min(num_cpu);
+        let n_cache = cacheattr.entry_size as usize / cacheattr.element_size as usize;
+        if n_cpu == 0 || n_cache == 0 {
+            return None;
+        }
+        let mut data_cache = Vec::with_capacity(n_cpu);
+        for i in 0..n_cpu {
+            let off = i * cpuinfo.element_size as usize;
+            // ins_cache, data_cache are the last two bytes of cpuinfo_entry.
+            data_cache.push(*cpu_bytes.get(off + cpuinfo.element_size as usize - 1)?);
+        }
+        let mut attrs = Vec::with_capacity(n_cache);
+        for i in 0..n_cache {
+            let e = cache_bytes.get(i * cacheattr.element_size as usize..)?;
+            attrs.push(CacheAttr {
+                next: read_u32(e, 0)?,
+                line_size: read_u32(e, 4)?,
+                num_lines: read_u32(e, 8)?,
+                flags: read_u32(e, 12)?,
+                ways: read_u16(e, 20)?,
+            });
+        }
+        Some(cache_info_from_chains(&data_cache, &attrs))
+    }
+
+    #[cfg(any(target_os = "qnx", target_os = "nto"))]
+    #[derive(Clone, Copy)]
+    struct ArrayInfo {
+        entry_off: u16,
+        entry_size: u16,
+        element_size: u16,
+    }
+
+    /// cpuinfo and cacheattr array descriptors. QNX 8 (`target_os = "qnx"`)
+    /// stores them as `syspage_array_info` after the architecture union. Older
+    /// Neutrino (`target_os = "nto"`) keeps a deprecated `syspage_entry_info`
+    /// pair and the 64-bit `new_*` arrays at the end of `syspage_entry`.
+    #[cfg(any(target_os = "qnx", target_os = "nto"))]
+    unsafe fn syspage_arrays(base: *const u8) -> Option<(ArrayInfo, ArrayInfo)> {
+        #[cfg(target_os = "qnx")]
+        {
+            // Offsets match libc 0.2.191 `syspage_entry` for target_os = "qnx":
+            // 8-byte header, system_private, version, five syspage_entry_info
+            // fields, 160-byte architecture union, then asinfo/cpuinfo/cacheattr
+            // as 6-byte syspage_array_info values.
+            Some(unsafe { (read_array_info(base, 206)?, read_array_info(base, 212)?) })
+        }
+        #[cfg(target_os = "nto")]
+        {
+            let new_cpu = unsafe { read_array_info(base, nto_new_cpuinfo_off()) }?;
+            let new_cache = unsafe { read_array_info(base, nto_new_cacheattr_off()) }?;
+            if new_cpu.entry_size != 0 && new_cpu.element_size != 0 {
+                return Some((new_cpu, new_cache));
+            }
+            // Deprecated arrays: old_cpuinfo at byte 24, old_cacheattr at 28.
+            // Element size is the historical 32-byte record.
+            let old = unsafe { std::slice::from_raw_parts(base.add(24), 8) };
+            let old_cpu_off = read_u16(old, 0)?;
+            let old_cpu_size = read_u16(old, 2)?;
+            let old_cache_off = read_u16(old, 4)?;
+            let old_cache_size = read_u16(old, 6)?;
+            Some((
+                ArrayInfo { entry_off: old_cpu_off, entry_size: old_cpu_size, element_size: 32 },
+                ArrayInfo {
+                    entry_off: old_cache_off,
+                    entry_size: old_cache_size,
+                    element_size: 32,
+                },
+            ))
+        }
+    }
+
+    #[cfg(target_os = "nto")]
+    const fn nto_new_cpuinfo_off() -> usize {
+        nto_syspage_new_arrays_off() + 6
+    }
+
+    #[cfg(target_os = "nto")]
+    const fn nto_new_cacheattr_off() -> usize {
+        nto_syspage_new_arrays_off() + 12
+    }
+
+    #[cfg(target_os = "nto")]
+    const fn nto_syspage_new_arrays_off() -> usize {
+        // 8-byte header + 15 * syspage_entry_info (4) + spare0 u32 + 160-byte union.
+        8 + 15 * 4 + 4 + 160
+    }
+
+    #[cfg(any(target_os = "qnx", target_os = "nto"))]
+    unsafe fn read_array_info(base: *const u8, off: usize) -> Option<ArrayInfo> {
+        let info = unsafe { std::slice::from_raw_parts(base.add(off), 6) };
+        Some(ArrayInfo {
+            entry_off: read_u16(info, 0)?,
+            entry_size: read_u16(info, 2)?,
+            element_size: read_u16(info, 4)?,
+        })
+    }
+
+    #[cfg(any(target_os = "qnx", target_os = "nto"))]
+    unsafe fn array_bytes<'a>(base: *const u8, info: ArrayInfo) -> Option<&'a [u8]> {
+        if info.entry_off == 0 || info.entry_size == 0 {
+            return None;
+        }
+        Some(unsafe {
+            std::slice::from_raw_parts(base.add(info.entry_off as usize), info.entry_size as usize)
+        })
+    }
+
+    #[cfg(any(target_os = "qnx", target_os = "nto"))]
+    fn read_u16(buf: &[u8], off: usize) -> Option<u16> {
+        Some(u16::from_le_bytes(buf.get(off..off + 2)?.try_into().ok()?))
+    }
+
+    #[cfg(any(target_os = "qnx", target_os = "nto"))]
+    fn read_u32(buf: &[u8], off: usize) -> Option<u32> {
+        Some(u32::from_le_bytes(buf.get(off..off + 4)?.try_into().ok()?))
+    }
+}
+
+#[cfg(any(target_os = "qnx", target_os = "nto"))]
+fn detect() -> CacheInfo {
+    qnx_syspage::detect()
 }
 
 #[cfg(target_os = "windows")]
@@ -351,7 +741,9 @@ fn detect() -> CacheInfo {
     target_os = "ios",
     target_os = "linux",
     target_os = "android",
-    target_os = "windows"
+    target_os = "windows",
+    target_os = "qnx",
+    target_os = "nto"
 )))]
 fn detect() -> CacheInfo {
     // WASM, BSDs, etc.: no portable probe — report unknown, callers fall back.
@@ -441,5 +833,131 @@ mod tests {
         if ci.l2 > 0 && ci.l3 > 0 {
             assert!(ci.l2 <= ci.l3, "L2 {} > L3 {}", ci.l2, ci.l3);
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn decode(descriptors: &[(u32, u32, u32)], smt: usize) -> CacheInfo {
+        let mut ci = CacheInfo::default();
+        for &(eax, ebx, ecx) in descriptors {
+            super::cpuid::add_descriptor(&mut ci, eax, ebx, ecx, smt);
+        }
+        ci
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn cpuid_leaf4_decodes_intel_geometry() {
+        let xeon = [
+            (0x0c00_0121, 0x02c0_003f, 0x3f),
+            (0x0c00_0122, 0x01c0_003f, 0x3f),
+            (0x0c00_0143, 0x03c0_003f, 0x7ff),
+            (0x0c00_c163, 0x04c0_003f, 0x33fff),
+        ];
+        let ci = decode(&xeon, 1);
+        assert_eq!(ci.l1_data, 48 << 10);
+        assert_eq!(ci.l1_data_ways, 12);
+        assert_eq!(ci.l2, 2 << 20);
+        assert_eq!(ci.l2_sharers, 1);
+        assert_eq!(ci.l3, 266240 << 10);
+        let hyperthreaded_l2 = decode(&[(0x4143, 0x03c0_003f, 0x7ff)], 2);
+        assert_eq!(hyperthreaded_l2.l2_sharers, 1);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn cpuid_8000001d_decodes_amd_geometry() {
+        let zen = [
+            (0x4121, 0x01c0_003f, 0x3f),
+            (0x4122, 0x01c0_003f, 0x3f),
+            (0x4143, 0x01c0_003f, 0x7ff),
+            (0x3c163, 0x03c0_003f, 0x7fff),
+        ];
+        let ci = decode(&zen, 2);
+        assert_eq!(ci.l1_data, 32 << 10);
+        assert_eq!(ci.l1_data_ways, 8);
+        assert_eq!(ci.l2, 1 << 20);
+        assert_eq!(ci.l2_sharers, 1);
+        assert_eq!(ci.l3, 32 << 20);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn cpuid_legacy_leaves_fill_only_unknown_levels() {
+        use std::arch::x86_64::CpuidResult;
+        let k10_l2_l3 = CpuidResult { eax: 0, ebx: 0, ecx: 512 << 16, edx: 12 << 18 };
+        let mut ci = CacheInfo::default();
+        super::cpuid::add_legacy(&mut ci, (64 << 24) | (2 << 16), k10_l2_l3);
+        assert_eq!((ci.l1_data, ci.l1_data_ways), (64 << 10, 2));
+        assert_eq!((ci.l2, ci.l2_sharers), (512 << 10, 0));
+        assert_eq!(ci.l3, 6 << 20);
+        let xeon_l2 = CpuidResult { eax: 0, ebx: 0, ecx: 0x0800_7040, edx: 0 };
+        let mut ci = decode(&[(0x0c00_0121, 0x02c0_003f, 0x3f)], 1);
+        super::cpuid::add_legacy(&mut ci, 0, xeon_l2);
+        assert_eq!((ci.l1_data, ci.l1_data_ways), (48 << 10, 12));
+        assert_eq!(ci.l2, 2 << 20);
+        assert_eq!(ci.l3, 0);
+    }
+
+    #[test]
+    fn qnx_cacheattr_chain_fills_l1_l2_l3_and_l2_sharers() {
+        use super::qnx_syspage::{CacheAttr, cache_info_from_chains};
+        // Two Cortex-A76 cores: private L1I/L1D/L2, shared L3. Flags are
+        // bitmasks, so WRITEBACK (0x20) sits alongside DATA / UNIFIED.
+        let attrs = [
+            CacheAttr { next: 2, line_size: 64, num_lines: 1024, flags: 0x0001 | 0x0020, ways: 4 },
+            CacheAttr { next: 2, line_size: 64, num_lines: 1024, flags: 0x0002 | 0x0020, ways: 4 },
+            CacheAttr { next: 6, line_size: 64, num_lines: 8192, flags: 0x0003 | 0x0020, ways: 8 },
+            CacheAttr { next: 5, line_size: 64, num_lines: 1024, flags: 0x0001 | 0x0020, ways: 4 },
+            CacheAttr { next: 5, line_size: 64, num_lines: 1024, flags: 0x0002 | 0x0020, ways: 4 },
+            CacheAttr { next: 6, line_size: 64, num_lines: 8192, flags: 0x0003 | 0x0020, ways: 8 },
+            CacheAttr {
+                next: 0xff,
+                line_size: 64,
+                num_lines: 32768,
+                flags: 0x0003 | 0x0004 | 0x0020,
+                ways: 16,
+            },
+        ];
+        let ci = cache_info_from_chains(&[1, 4], &attrs);
+        assert_eq!(ci.l1_data, 64 * 1024);
+        assert_eq!(ci.l1_data_ways, 4);
+        assert_eq!(ci.l2, 512 * 1024);
+        assert_eq!(ci.l3, 2 * 1024 * 1024);
+        assert_eq!(ci.l2_sharers, 1);
+    }
+
+    #[test]
+    fn qnx_private_l2_counts_one_sharer() {
+        use super::qnx_syspage::{CacheAttr, cache_info_from_chains};
+        let attrs = [
+            CacheAttr { next: 2, line_size: 64, num_lines: 512, flags: 0x0001, ways: 2 },
+            CacheAttr { next: 2, line_size: 64, num_lines: 512, flags: 0x0002, ways: 2 },
+            CacheAttr { next: 0xff, line_size: 64, num_lines: 4096, flags: 0x0003, ways: 8 },
+            CacheAttr { next: 4, line_size: 64, num_lines: 512, flags: 0x0001, ways: 2 },
+            CacheAttr { next: 5, line_size: 64, num_lines: 512, flags: 0x0002, ways: 2 },
+            CacheAttr { next: 0xff, line_size: 64, num_lines: 4096, flags: 0x0003, ways: 8 },
+        ];
+        let ci = cache_info_from_chains(&[1, 4], &attrs);
+        assert_eq!(ci.l1_data, 32 * 1024);
+        assert_eq!(ci.l2, 256 * 1024);
+        assert_eq!(ci.l2_sharers, 1);
+        assert_eq!(ci.l3, 0);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn cpuid_fallback_never_overrides_os_report() {
+        let cpuid = CacheInfo {
+            l1_data: 32 << 10,
+            l1_data_ways: 8,
+            l2: 1 << 20,
+            l3: 32 << 20,
+            l2_sharers: 2,
+        };
+        let mut os = CacheInfo { l2: 512 << 10, l2_sharers: 1, ..CacheInfo::default() };
+        super::fill_missing_caches(&mut os, cpuid);
+        assert_eq!((os.l1_data, os.l1_data_ways), (32 << 10, 8));
+        assert_eq!((os.l2, os.l2_sharers), (512 << 10, 1));
+        assert_eq!(os.l3, 32 << 20);
     }
 }

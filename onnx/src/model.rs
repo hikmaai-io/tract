@@ -56,7 +56,10 @@ pub struct ParseResult {
 impl ParsingContext<'_> {
     pub fn load_tensor(&self, proto: &TensorProto) -> TractResult<Tensor> {
         if self.framework.lazy_external_data
-            && let Some(named) = named_external_tensor(proto)?
+            && let Some(named) = named_external_tensor(proto, self.model_dir)?
+            && (self.model_dir.is_none()
+                || named.len() * named.datum_type().size_of()
+                    > tract_hir::tract_core::transform::TRACT_EAGER_WEIGHT_MAX_BYTES.get())
         {
             return Ok(named);
         }
@@ -337,9 +340,15 @@ impl Onnx {
         Self { ignore_value_info: ignore, ..self }
     }
 
-    /// Load every external tensor as a [`NamedStorage`] weight named after its initializer,
-    /// with no source: its bytes are never read, nothing can fold it, and its name survives the
-    /// model's transformations. For producing a graph that refers to weights it does not carry.
+    /// Load every external tensor as a [`NamedStorage`] weight named after its initializer: its
+    /// bytes are read from its external file only when needed (a GPU runtime streams them to the
+    /// device), nothing can fold it, and its name survives the model's transformations, so a
+    /// graph dumped from it refers to weights it does not carry. A model read from a stream, with
+    /// no directory, gets weights with no source. The file is read directly, not through the
+    /// framework's [`ModelDataResolver`]. A tensor of at most
+    /// [`TRACT_EAGER_WEIGHT_MAX_BYTES`](tract_hir::tract_core::transform::TRACT_EAGER_WEIGHT_MAX_BYTES)
+    /// is loaded as usual instead, so it folds like any constant; set it to 0 to keep every
+    /// external tensor named, as when dumping a graph whose weights live elsewhere.
     pub fn with_lazy_external_data(self, lazy: bool) -> Onnx {
         Self { lazy_external_data: lazy, ..self }
     }
@@ -373,14 +382,14 @@ impl Framework<pb::ModelProto, InferenceModel> for Onnx {
         Ok(model)
     }
 
-    #[cfg(target_family = "wasm")]
+    #[cfg(any(target_family = "wasm", target_os = "qnx", target_os = "nto"))]
     fn proto_model_for_path(&self, p: impl AsRef<path::Path>) -> TractResult<pb::ModelProto> {
         let p = p.as_ref();
         let mut file = fs::File::open(p).with_context(|| format!("Opening {p:?}"))?;
         Ok(self.proto_model_for_read(&mut file)?)
     }
 
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(any(target_family = "wasm", target_os = "qnx", target_os = "nto")))]
     fn proto_model_for_path(&self, p: impl AsRef<path::Path>) -> TractResult<pb::ModelProto> {
         let p = p.as_ref();
         let map = unsafe {

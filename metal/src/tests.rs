@@ -345,8 +345,7 @@ mod tests {
                 transpose_a: false,
                 transpose_b: true,
                 transpose_c: false,
-                quantize_output: None,
-                operating_dt: Some(DatumType::F32),
+                compute_dt: Some(DatumType::F32),
             },
             &[q_reshaped, k_reshaped],
         )?[0];
@@ -404,8 +403,7 @@ mod tests {
                 transpose_a: false,
                 transpose_b: false,
                 transpose_c: false,
-                quantize_output: None,
-                operating_dt: Some(DatumType::F32),
+                compute_dt: Some(DatumType::F32),
             },
             &[attention, v_reshaped],
         )?[0];
@@ -547,8 +545,8 @@ mod tests {
             "sdpa",
             tract_transformers::ops::sdpa::Sdpa {
                 scale: None,
-                datum_type: f32::datum_type(),
-                acc_datum_type: f32::datum_type(),
+                out_dt: f32::datum_type(),
+                compute_dt: Some(f32::datum_type()),
                 is_causal: false,
             },
             &[q, k, v],
@@ -603,8 +601,8 @@ mod tests {
             "sdpa",
             tract_transformers::ops::sdpa::Sdpa {
                 scale: None,
-                datum_type: f32::datum_type(),
-                acc_datum_type: f32::datum_type(),
+                out_dt: f32::datum_type(),
+                compute_dt: Some(f32::datum_type()),
                 is_causal: false,
             },
             &[q, k, v],
@@ -663,8 +661,8 @@ mod tests {
         let v = model.wire_node("v.cache", cache("v.cache"), &[v])?[0];
         let sdpa = tract_transformers::ops::sdpa::Sdpa {
             scale: None,
-            datum_type: f32::datum_type(),
-            acc_datum_type: f32::datum_type(),
+            out_dt: f32::datum_type(),
+            compute_dt: Some(f32::datum_type()),
             is_causal: false,
         };
         let out = model.wire_node("sdpa", sdpa, &[q, k, v])?;
@@ -709,8 +707,8 @@ mod tests {
             "sdpa",
             tract_transformers::ops::sdpa::Sdpa {
                 scale: None,
-                datum_type: f32::datum_type(),
-                acc_datum_type: f32::datum_type(),
+                out_dt: f32::datum_type(),
+                compute_dt: Some(f32::datum_type()),
                 is_causal: false,
             },
             &[q, k, v],
@@ -748,7 +746,7 @@ mod tests {
     // their input dtype, so the f16 operands must be cast up or the dot saturates to
     // inf -- which is how an Sdpa scores matmul turns a whole attention head to NaN.
     #[test]
-    fn f16_matmul_honors_f32_operating_dt() -> TractResult<()> {
+    fn f16_matmul_honors_f32_compute_dt() -> TractResult<()> {
         let (m, k, n) = (8usize, 128usize, 8usize);
         let fact = |rows: usize| {
             f16::fact(tvec![TDim::from(1i64), TDim::from(rows as i64), TDim::from(k as i64)])
@@ -762,8 +760,7 @@ mod tests {
                 transpose_a: false,
                 transpose_b: true,
                 transpose_c: false,
-                quantize_output: None,
-                operating_dt: Some(DatumType::F32),
+                compute_dt: Some(DatumType::F32),
             },
             &[a, b],
         )?;
@@ -816,8 +813,8 @@ mod tests {
                 "sdpa",
                 tract_transformers::ops::sdpa::Sdpa {
                     scale: None,
-                    datum_type: f32::datum_type(),
-                    acc_datum_type: f32::datum_type(),
+                    out_dt: f32::datum_type(),
+                    compute_dt: Some(f32::datum_type()),
                     is_causal: false,
                 },
                 &ins,
@@ -903,8 +900,8 @@ mod tests {
                     format!("sdpa{i}"),
                     tract_transformers::ops::sdpa::Sdpa {
                         scale: None,
-                        datum_type: f32::datum_type(),
-                        acc_datum_type: f32::datum_type(),
+                        out_dt: f32::datum_type(),
+                        compute_dt: Some(f32::datum_type()),
                         is_causal: false,
                     },
                     &ins,
@@ -979,8 +976,8 @@ mod tests {
                 format!("sdpa{i}"),
                 tract_transformers::ops::sdpa::Sdpa {
                     scale: None,
-                    datum_type: f32::datum_type(),
-                    acc_datum_type: f32::datum_type(),
+                    out_dt: f32::datum_type(),
+                    compute_dt: Some(f32::datum_type()),
                     is_causal: false,
                 },
                 &[cur, k, v],
@@ -1076,8 +1073,8 @@ mod tests {
                         format!("sdpa{i}"),
                         tract_transformers::ops::sdpa::Sdpa {
                             scale: None,
-                            datum_type: dt,
-                            acc_datum_type: f32::datum_type(),
+                            out_dt: dt,
+                            compute_dt: Some(f32::datum_type()),
                             is_causal: false,
                         },
                         &ins,

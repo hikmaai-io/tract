@@ -63,6 +63,18 @@ fn assembler_supports_sme() -> bool {
         .is_ok()
 }
 
+// Probe whether the assembler also encodes FEAT_SME_F16F16 (non-widening `fmopa za.h`). Kept apart
+// from `assembler_supports_sme` so a toolchain with base SME still builds the f32 kernels.
+fn assembler_supports_sme_f16f16() -> bool {
+    cc::Build::new()
+        .file("arm64/sme/dummy_sme_f16f16.S")
+        .cargo_metadata(false)
+        .cargo_warnings(false)
+        .warnings(false)
+        .try_compile("tract_sme_f16f16_probe")
+        .is_ok()
+}
+
 // Probe whether the target assembler can encode FEAT_DotProd `sdot` (the
 // indexed int8 form used by arm64simd_mmm_i32_8x8_dot). Old binutils — notably
 // the Debian stretch aarch64 cross-toolchain in CI — predate FEAT_DotProd and
@@ -76,6 +88,18 @@ fn assembler_supports_dotprod() -> bool {
         .cargo_warnings(false)
         .warnings(false)
         .try_compile("tract_dotprod_probe")
+        .is_ok()
+}
+
+// Probe whether the target assembler can encode FEAT_BF16 `bfdot`. When it cannot, the BFDOT
+// kernels and the `tract_arm64_bf16` cfg are skipped, and bf16 matmuls run through f32.
+fn assembler_supports_arm64_bf16() -> bool {
+    arm64_cc()
+        .file("arm64/arm64simd/dummy_bf16.S")
+        .cargo_metadata(false)
+        .cargo_warnings(false)
+        .warnings(false)
+        .try_compile("tract_arm64_bf16_probe")
         .is_ok()
 }
 
@@ -120,6 +144,18 @@ fn assembler_supports_avx512vnni() -> bool {
         .cargo_warnings(false)
         .warnings(false)
         .try_compile("tract_avx512vnni_probe")
+        .is_ok()
+}
+
+// Probe whether the target assembler can encode `vdpbf16ps` (AVX512_BF16, binutils >= 2.31).
+// When it cannot, the `tract_avx512bf16` cfg stays unset and the feature is never reported.
+fn assembler_supports_avx512bf16() -> bool {
+    cc::Build::new()
+        .file("x86_64/avx512bf16/dummy_bf16.S")
+        .cargo_metadata(false)
+        .cargo_warnings(false)
+        .warnings(false)
+        .try_compile("tract_avx512bf16_probe")
         .is_ok()
 }
 
@@ -182,6 +218,26 @@ fn include_sve() -> bool {
 // Old toolchains (e.g. the Debian stretch cross-gcc) lack them; when the probe
 // fails we skip the SVE kernels and the `tract_sve` cfg, so the Rust side never
 // references the (absent) symbols and dispatch falls back to NEON.
+// Probe whether the C compiler takes SVE bf16 intrinsics (svbfdot) under `+sve+bf16`. When it
+// does not, the bf16 builds of the SVE f32 kernels and the `tract_sve_bf16` cfg are skipped.
+fn compiler_supports_sve_bf16() -> bool {
+    let out_dir = path::PathBuf::from(var("OUT_DIR"));
+    let probe = out_dir.join("sve_bf16_probe.c");
+    fs::write(
+        &probe,
+        "#include <arm_sve.h>\nsvfloat32_t p(svfloat32_t a, svbfloat16_t b) { return svbfdot_f32(a, b, b); }\n",
+    )
+    .unwrap();
+    cc::Build::new()
+        .file(&probe)
+        .flag("-march=armv8.2-a+sve+bf16")
+        .cargo_metadata(false)
+        .cargo_warnings(false)
+        .warnings(false)
+        .try_compile("tract_sve_bf16_probe")
+        .is_ok()
+}
+
 fn compiler_supports_sve() -> bool {
     let out_dir = path::PathBuf::from(var("OUT_DIR"));
     let probe = out_dir.join("sve_probe.c");
@@ -274,7 +330,7 @@ impl ConfigForHalf {
         } else {
             "arm64/arm64fp16/dummy_fmla_no_pragma.S"
         };
-        self.cc().file(filename).try_compile("dummy").is_ok()
+        self.cc().cargo_warnings(false).file(filename).try_compile("dummy").is_ok()
     }
 
     pub fn probe() -> Option<ConfigForHalf> {
@@ -294,15 +350,23 @@ fn main() {
     // `tract_sme` is set below only when both include_sme() and the assembler
     // SME probe succeed; declare it so rustc's unexpected-cfg lint stays quiet.
     println!("cargo:rustc-check-cfg=cfg(tract_sme)");
+    // Set below when the assembler also encodes FEAT_SME_F16F16.
+    println!("cargo:rustc-check-cfg=cfg(tract_sme_f16f16)");
     // Set below only when include_sve() and the SVE compiler probe both pass.
     println!("cargo:rustc-check-cfg=cfg(tract_sve)");
     // Set below only when, in addition, the SVE f16 kernels find an accepted
     // -march spelling for native FP16 (see compiler_sve_fp16_flag).
     println!("cargo:rustc-check-cfg=cfg(tract_sve_fp16)");
+    // Set below only when, in addition, the C compiler takes SVE bf16 intrinsics.
+    println!("cargo:rustc-check-cfg=cfg(tract_sve_bf16)");
     // Set below only when the aarch64 assembler probe for `sdot` passes.
     println!("cargo:rustc-check-cfg=cfg(tract_arm64_dotprod)");
+    // Set below only when the aarch64 assembler probe for `bfdot` passes.
+    println!("cargo:rustc-check-cfg=cfg(tract_arm64_bf16)");
     // Set below only when the x86_64 assembler probe for vpdpbusd ymm passes.
     println!("cargo:rustc-check-cfg=cfg(tract_avx512vnni)");
+    // Set below only when the x86_64 assembler probe for vdpbf16ps passes.
+    println!("cargo:rustc-check-cfg=cfg(tract_avx512bf16)");
     // Set below only when the x86_64 assembler accepts AMX int8 mnemonics
     // (avoids breaking the build on toolchains predating AMX).
     println!("cargo:rustc-check-cfg=cfg(tract_amx_int8)");
@@ -324,7 +388,15 @@ fn main() {
             files.retain(|f| {
                 !f.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains("avx512vnni"))
             });
-            files.extend(preprocess_files("x86_64/avx512", &[], &suffix, false));
+            // The VDPBF16PS kernels need an assembler that knows AVX512_BF16: compiled below,
+            // behind its probe.
+            files.extend(
+                preprocess_files("x86_64/avx512", &[], &suffix, false).into_iter().filter(|f| {
+                    !f.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.contains("avx512bf16"))
+                }),
+            );
 
             // Pull the AMX kernel templates out of the generic fma bulk-compile
             // so they can be gated behind assembler probes below. All AMX
@@ -425,7 +497,7 @@ fn main() {
             //
             // The templates stay in x86_64/fma/ (alongside dispatcher.j2 and the
             // other partials they include) so the jinja env can resolve its includes.
-            if assembler_supports_avx512vnni() {
+            if !use_masm() && assembler_supports_avx512vnni() {
                 let tmpl = path::Path::new("x86_64/fma/avx512vnni_mmm_i32_8x8.S.j2");
                 let out = out_dir.join(format!("avx512vnni_mmm_i32_8x8_{suffix}.S"));
                 preprocess_file(tmpl, &out, &[], &suffix, false);
@@ -436,6 +508,18 @@ fn main() {
                 preprocess_file(tmpl16, &out16, &[], &suffix, false);
                 cc::Build::new().file(&out).file(&out16).flag("-mfma").compile("x86_64_avx512vnni");
                 println!("cargo:rustc-cfg=tract_avx512vnni");
+            }
+
+            if !use_masm() && assembler_supports_avx512bf16() {
+                let mut build = cc::Build::new();
+                for size in ["32x6", "128x1"] {
+                    let tmpl = format!("x86_64/avx512/avx512bf16_mmm_f32_{size}.S.j2");
+                    let out = out_dir.join(format!("avx512bf16_mmm_f32_{size}_{suffix}.S"));
+                    preprocess_file(&tmpl, &out, &[], &suffix, false);
+                    build.file(&out);
+                }
+                build.compile("x86_64_avx512bf16");
+                println!("cargo:rustc-cfg=tract_avx512bf16");
             }
 
             // AMX int8 kernel: compile only when the assembler accepts the
@@ -493,7 +577,9 @@ fn main() {
             // encode `sdot` don't break the whole arm64simd build. Remove it
             // from the main file list.
             files.retain(|f| {
-                !f.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains("_dot"))
+                !f.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.contains("_dot") || n.contains("arm64bf16"))
             });
             arm64_cc().files(files).compile("arm64simd");
             // The template stays in arm64/arm64simd/ (alongside the jinja partials
@@ -506,16 +592,37 @@ fn main() {
                 arm64_cc().file(&out).compile("arm64simd_dot");
                 println!("cargo:rustc-cfg=tract_arm64_dotprod");
             }
+            let arm64_bf16 = assembler_supports_arm64_bf16();
+            if arm64_bf16 {
+                let mut build = arm64_cc();
+                for size in ["8x8", "64x1"] {
+                    let tmpl = format!("arm64/arm64simd/arm64bf16_mmm_f32_{size}.S.j2");
+                    let out = out_dir.join(format!("arm64bf16_mmm_f32_{size}_{suffix}.S"));
+                    preprocess_file(&tmpl, &out, &[], &suffix, false);
+                    build.file(&out);
+                }
+                build.compile("arm64bf16");
+                println!("cargo:rustc-cfg=tract_arm64_bf16");
+            }
             if include_amx() {
-                let files = preprocess_files("arm64/apple_amx", &[], &suffix, false);
+                let files = preprocess_files("arm64/apple_amx", &[], &suffix, false)
+                    .into_iter()
+                    .filter(|f| arm64_bf16 || !f.to_string_lossy().contains("apple_amx_bf16"));
                 cc::Build::new().files(files).compile("appleamx");
             }
             if include_sme() && assembler_supports_sme() {
                 let files = preprocess_files("arm64/sme", &[], &suffix, false);
-                cc::Build::new().files(files).compile("sme");
+                let (f16_files, base_files): (Vec<_>, Vec<_>) =
+                    files.into_iter().partition(|f| f.to_string_lossy().contains("_f16_"));
+                cc::Build::new().files(base_files).compile("sme");
                 println!("cargo:rustc-cfg=tract_sme");
+                if assembler_supports_sme_f16f16() {
+                    cc::Build::new().files(f16_files).compile("sme_f16f16");
+                    println!("cargo:rustc-cfg=tract_sme_f16f16");
+                }
             }
             if include_sve() && compiler_supports_sve() {
+                println!("cargo:rerun-if-changed=arm64/sve");
                 // VLA SVE kernels (C intrinsics, fixed symbols — not suffix-templated).
                 cc::Build::new()
                     .file("arm64/sve/sve_mmm_f32.c")
@@ -526,6 +633,15 @@ fn main() {
                     .flag("-march=armv8.2-a+sve")
                     .compile("tract_sve_kernels");
                 println!("cargo:rustc-cfg=tract_sve");
+                if compiler_supports_sve_bf16() {
+                    cc::Build::new()
+                        .file("arm64/sve/sve_mmm_f32.c")
+                        .file("arm64/sve/sve_mmv_f32_64x1.c")
+                        .define("TRACT_SVE_BF16", None)
+                        .flag("-march=armv8.2-a+sve+bf16")
+                        .compile("tract_sve_bf16_kernels");
+                    println!("cargo:rustc-cfg=tract_sve_bf16");
+                }
                 // f16 kernels need native FP16 arithmetic; the -march spelling
                 // for it differs by toolchain (+fp16 on GCC, +fullfp16 on
                 // LLVM/zig cc), so probe for an accepted flag rather than

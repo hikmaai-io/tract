@@ -69,12 +69,16 @@ static __device__ void pad_constant(
   extern "C" __global__ void rotate_half_nd2_##name(                           \
       const T *input, T *output, int32_t shape_0, int32_t shape_1, int32_t strides_0,      \
       int32_t strides_1) {                                                         \
-    int thread_idx_x = blockIdx.x * blockDim.x + threadIdx.x;                  \
-    int thread_idx_y = blockIdx.y * blockDim.y + threadIdx.y;                  \
+    int half = shape_1 / 2;                                                    \
+    int flat = blockIdx.x * blockDim.x + threadIdx.x;                          \
+    if (flat >= shape_0 * half) {                                              \
+      return;                                                                  \
+    }                                                                          \
+    int row = flat / half;                                                     \
+    int col = flat % half;                                                     \
                                                                                \
-    int rotated_idx =                                                          \
-        (thread_idx_x + shape_1 / 2) * strides_1 + thread_idx_y * strides_0;   \
-    int idx = thread_idx_x * strides_1 + thread_idx_y * strides_0;             \
+    int rotated_idx = (col + half) * strides_1 + row * strides_0;              \
+    int idx = col * strides_1 + row * strides_0;                               \
                                                                                \
     output[idx] = -input[rotated_idx];                                         \
     output[rotated_idx] = input[idx];                                          \
@@ -273,6 +277,7 @@ static __device__ void copy_transpose(const T *input, T *output,
   INSTANTIATE_CAST_OP(tname##_bool, type, bool)                                \
   INSTANTIATE_CAST_OP(tname##_f32, type, float)                                \
   INSTANTIATE_CAST_OP(tname##_f16, type, __half)                               \
+  INSTANTIATE_CAST_OP(tname##_bf16, type, __nv_bfloat16)                       \
   INSTANTIATE_CAST_OP(tname##_u8, type, uint8_t)                               \
   INSTANTIATE_CAST_OP(tname##_u16, type, uint16_t)                             \
   INSTANTIATE_CAST_OP(tname##_u32, type, uint32_t)                             \
@@ -292,6 +297,7 @@ INSTANTIATE_COPY(u64, uint64_t)
 INSTANTIATE_CAST_FROM(bool, bool)
 INSTANTIATE_CAST_FROM(f32, float)
 INSTANTIATE_CAST_FROM(f16, __half)
+INSTANTIATE_CAST_FROM(bf16, __nv_bfloat16)
 INSTANTIATE_CAST_FROM(i8, int8_t)
 INSTANTIATE_CAST_FROM(i16, int16_t)
 INSTANTIATE_CAST_FROM(i32, int32_t)
@@ -304,6 +310,7 @@ INSTANTIATE_CAST_FROM(u64, uint64_t)
 // Rotate half: only float types
 INSTANTIATE_ROTATE_HALF(f32, float)
 INSTANTIATE_ROTATE_HALF(f16, __half)
+INSTANTIATE_ROTATE_HALF(bf16, __nv_bfloat16)
 
 // Diagonal gather (Transformer-XL rel-pos skew, folded):
 //   out[..., i, k] = in[..., i, offset + k - i], 0 on out-of-bounds.
@@ -336,13 +343,15 @@ INSTANTIATE_ROTATE_HALF(f16, __half)
 
 INSTANTIATE_DIAG_GATHER(f32, float)
 INSTANTIATE_DIAG_GATHER(f16, __half)
+INSTANTIATE_DIAG_GATHER(bf16, __nv_bfloat16)
 
 // Gather along one axis:
 //   out[i_pre, i_n, i_post] = data[i_pre, indices[i_n], i_post]
 // where the host flattens to (pre × a_size × post) for data and
 // (pre × n_indices × post) for output.  `n_indices` here is the *flat*
 // indices count (product of the indices tensor's shape).  Negative indices
-// wrap with `a_size`, matching the CPU contract.
+// wrap with `a_size`, matching the CPU contract; an index still outside
+// [0, a_size) yields 0.
 #define INSTANTIATE_GATHER(name, T)                                            \
     extern "C" __global__ void gather_##name(                                  \
         const T *data, const int64_t *indices, T *output, const int32_t pre,   \
@@ -355,20 +364,56 @@ INSTANTIATE_DIAG_GATHER(f16, __half)
         int64_t k = indices[i_n];                                              \
         if (k < 0)                                                             \
             k += a_size;                                                       \
-        const int64_t in_off =                                                 \
-            ((int64_t)i_pre * a_size + k) * post + i_post;                     \
         const int64_t out_off =                                                \
             ((int64_t)i_pre * n_indices + i_n) * post + i_post;                \
+        if (k < 0 || k >= a_size) {                                            \
+            output[out_off] = (T)0;                                            \
+            return;                                                            \
+        }                                                                      \
+        const int64_t in_off =                                                 \
+            ((int64_t)i_pre * a_size + k) * post + i_post;                     \
         output[out_off] = data[in_off];                                        \
     }
 
 INSTANTIATE_GATHER(f32, float)
 INSTANTIATE_GATHER(f16, __half)
+INSTANTIATE_GATHER(bf16, __nv_bfloat16)
 INSTANTIATE_GATHER(i64, int64_t)
+
+// Row gather from a Q4_0 matrix of `rows` rows of `row_blocks` blocks each,
+// dequantized: output row n is the first `k` values of row indices[n]. Rows
+// may carry trailing padding blocks past `k`. Indices wrap and default to 0 as
+// in gather above.
+#define INSTANTIATE_GATHER_Q4_0(name, T)                                        \
+    extern "C" __global__ void gather_q4_0_##name(                              \
+        const block_q4_0 *data, const int64_t *indices, T *output,             \
+        const int32_t rows, const int32_t row_blocks, const int32_t k) {       \
+        const int32_t i = blockIdx.y * blockDim.x + threadIdx.x;               \
+        if (i >= k)                                                            \
+            return;                                                            \
+        const int64_t n = blockIdx.x;                                          \
+        int64_t row = indices[n];                                              \
+        if (row < 0)                                                           \
+            row += rows;                                                       \
+        if (row < 0 || row >= rows) {                                          \
+            output[n * k + i] = (T)0.0f;                                       \
+            return;                                                            \
+        }                                                                      \
+        const block_q4_0 *block = data + row * row_blocks + i / QK4_0;         \
+        const int32_t j = i % QK4_0;                                           \
+        const int32_t q = j < QK4_0 / 2 ? block->qs[j] & 0xF                   \
+                                        : block->qs[j - QK4_0 / 2] >> 4;       \
+        output[n * k + i] = (T)((float)(q - 8) * __half2float(block->d));      \
+    }
+
+INSTANTIATE_GATHER_Q4_0(f32, float)
+INSTANTIATE_GATHER_Q4_0(f16, __half)
+INSTANTIATE_GATHER_Q4_0(bf16, __nv_bfloat16)
 
 // GatherNd with f32 coordinate rows: output element i copies the element of
 // slice `row = i / inner` at `i % inner`, the slice being picked in batch
-// `row / rows` by the n coordinates of that row. Negative coordinates wrap.
+// `row / rows` by the n coordinates of that row. Negative coordinates wrap; a
+// coordinate still outside its axis, NaN included, yields 0.
 #define INSTANTIATE_GATHER_ND(name, T)                                         \
     extern "C" __global__ void gather_nd_##name(                               \
         const T *data, const float *indices, T *output, const int64_t len,     \
@@ -385,16 +430,21 @@ INSTANTIATE_GATHER(i64, int64_t)
         const int64_t row = i / inner;                                         \
         int64_t src = (row / rows) * batch_stride + i % inner;                 \
         for (int32_t k = 0; k < n; k++) {                                      \
-            int64_t c = (int64_t)indices[row * n + k];                         \
-            if (c < 0)                                                         \
-                c += dims[k];                                                  \
-            src += c * strides[k];                                             \
+            float c = truncf(indices[row * n + k]);                            \
+            if (c < 0.0f)                                                      \
+                c += (float)dims[k];                                           \
+            if (!(c >= 0.0f && c < (float)dims[k])) {                          \
+                output[i] = (T)0;                                              \
+                return;                                                        \
+            }                                                                  \
+            src += (int64_t)c * strides[k];                                    \
         }                                                                      \
         output[i] = data[src];                                                 \
     }
 
 INSTANTIATE_GATHER_ND(f32, float)
 INSTANTIATE_GATHER_ND(f16, __half)
+INSTANTIATE_GATHER_ND(bf16, __nv_bfloat16)
 INSTANTIATE_GATHER_ND(i64, int64_t)
 
 // Resamples one axis of a [outer, len_in, inner] view into [outer, len_out, inner]:
@@ -426,6 +476,7 @@ INSTANTIATE_GATHER_ND(i64, int64_t)
 
 INSTANTIATE_RESIZE_AXIS(f32, float)
 INSTANTIATE_RESIZE_AXIS(f16, __half)
+INSTANTIATE_RESIZE_AXIS(bf16, __nv_bfloat16)
 
 // Cumulative sum along one axis of a contiguous tensor viewed as (outer, len, inner):
 // one thread per (outer, inner) lane walks the axis, accumulating in Acc. `exclusive`

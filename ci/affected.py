@@ -55,6 +55,7 @@ IGNORED = [
     "ci/test-llm.sh",
     "ci/test-rt.sh",
     "ci/web-e2e/**",
+    "examples/web-demos/**",
     "ci/tflite/**",
     "ci/tflite.sh",
     "ci/onnx-tests.sh",
@@ -85,6 +86,7 @@ NOT_GLOBAL = [
 
 SCRIPT_WORKFLOWS = {
     ".github/scripts/ci-feedback.js": ["cli.yml"],
+    ".github/scripts/late-skip.js": ["cli.yml"],
     "ci/cross.sh": ["cli.yml", "cross-platform.yml"],
 }
 
@@ -273,6 +275,7 @@ def legs():
     for device, triple in [
         ("cortex-a55", "aarch64-unknown-linux-gnu"),
         ("cortex-a53", "aarch64-unknown-linux-gnu"),
+        ("cortex-a76-raspi5", "aarch64-unknown-linux-gnu"),
         ("cortex-a7", "armv7-unknown-linux-gnueabihf"),
         ("cortex-a9", "armv7-unknown-linux-gnueabihf"),
         ("beaglev-ahead", "riscv64gc-unknown-linux-musl"),
@@ -286,12 +289,12 @@ def legs():
     for crate in ["tract-data", "tract-linalg", "tract-core", "tract-nnef", "tract-hir",
                   "tract-onnx", "tract-pulse", "tract-onnx-opl", "tract-pulse-opl", "tract",
                   "test-unit-core", "test-pulse-core", "test-onnx-core", "test-nnef-cycle",
-                  "test-f16"]:
+                  "test-f16", "test-bf16"]:
         leg(crates, f"ubuntu-24.04 / {crate}", host, [Spec(crate, dev=True)])
-    leg(crates, "cuda", host, [Spec(p, dev=True) for p in ["tract-gpu", "tract-cuda", "test-cuda"]])
+    leg(crates, "cuda", host, [Spec(p, dev=True) for p in ["tract-gpu", "tract-cuda", "test-cuda", "test-cuda-bf16"]])
     leg(crates, "wgpu", host, [Spec(p, dev=True) for p in ["tract-wgpu", "test-wgpu"]])
     leg(crates, "metal", "aarch64-apple-darwin",
-        [Spec(p, dev=True) for p in ["tract-gpu", "tract-metal", "test-metal"]])
+        [Spec(p, dev=True) for p in ["tract-gpu", "tract-metal", "test-metal", "test-metal-bf16"]])
     leg(crates, "fmt, clippy, etc", host,
         [Spec(None, dev=True), cli_spec("bench-suite", True)],
         paths=["**/*.rs", "**/Cargo.toml", "rustfmt.toml", "clippy.toml", ".rustfmt.toml"],

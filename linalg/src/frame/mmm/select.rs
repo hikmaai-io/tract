@@ -143,6 +143,19 @@ impl MmmDispatch {
             panel_extractors: crate::mmm_routines::extractors_for(&isa),
         };
         dispatch.runnable = crate::mmm_routines::runnable_for(&isa);
+        if dispatch.runnable.is_empty() {
+            // inventory registers kernels from .init_array constructors, emitted
+            // only for the target_os values it knows; on any other target the
+            // build links and the registry stays empty.
+            log::error!(
+                "no matmul kernels registered; on QNX this means inventory is older than 0.3.26 and skipped target_os = \"qnx\""
+            );
+        }
+        let ggml = crate::frame::block_quant::ggml_extractors(
+            &dispatch.runnable,
+            &dispatch.panel_extractors,
+        );
+        dispatch.panel_extractors.extend(ggml);
         dispatch
     }
 
@@ -189,7 +202,9 @@ impl MmmDispatch {
     /// Every way this build can compute the queried matmul: a kernel, which of its packings
     /// to use, and the panel extractor to reach that packing when the weights are not
     /// already in it. The query’s dims are not consulted — a kernel is suitable or not
-    /// whatever the shape.
+    /// whatever the shape. An extractor never produces a type narrower than the activations:
+    /// f16 panels are fine for f16 activations, whatever the kernel accumulates in, but would
+    /// round weights below the precision of an f32 matmul.
     ///
     /// The one enumeration behind both matmul lowerings — how one is *chosen* from
     /// the list is the caller's business.
@@ -210,7 +225,12 @@ impl MmmDispatch {
                 } else if query.allow_extractor {
                     self.panel_extractors
                         .iter()
-                        .find(|pe| pe.from.precursor() == query.weight && pe.to.dyn_eq(&**a))
+                        .find(|pe| {
+                            pe.from.precursor() == query.weight
+                                && (pe.to.dt == DatumType::F32
+                                    || pe.to.dt == query.activation.unquantized())
+                                && pe.to.dyn_eq(&**a)
+                        })
                         .map(|pe| (mmm.clone(), ix, Some(pe.clone())))
                 } else {
                     None
@@ -347,6 +367,40 @@ mod tests {
     fn the_host_set_holds_nothing_unbuilt() {
         for mmm in crate::MmmDispatch::native().runnable() {
             assert!(mmm.built(), "{} is in the host's set unbuilt", mmm.name());
+        }
+    }
+
+    /// Block-quant weights extracted to f16 for an f32 matmul would be rounded below the
+    /// precision the caller asked for; for an f16 matmul they are in its own type.
+    #[test]
+    fn extractors_never_narrow_below_the_activation_type() {
+        use crate::block_quant::{Q4_0, ggml_formats};
+        let weights =
+            ggml_formats().into_iter().chain([&Q4_0 as &dyn crate::block_quant::BlockQuant]);
+        for isa in crate::isa::IsaSet::every_ladder() {
+            let dispatch = crate::MmmDispatch::for_isa(isa);
+            for bq in weights.clone() {
+                for activation in [f32::datum_type(), f16::datum_type()] {
+                    let query = Query {
+                        weight: WeightType::BlockQuant(dyn_clone::clone_box(bq)),
+                        activation,
+                        accumulators: tvec!(f32::datum_type(), f16::datum_type()),
+                        store: None,
+                        allow_extractor: true,
+                        m: None,
+                        k: None,
+                        n: None,
+                    };
+                    for (mmm, _, pe) in dispatch.suitable(&query) {
+                        let Some(pe) = pe else { continue };
+                        assert!(
+                            pe.to.dt == f32::datum_type() || pe.to.dt == activation,
+                            "{isa:?}: {pe} feeds {} for {bq} with {activation:?} activations",
+                            mmm.name()
+                        );
+                    }
+                }
+            }
         }
     }
 

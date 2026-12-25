@@ -1,7 +1,7 @@
 #[cfg(all(feature = "wgpu", target_arch = "wasm32"))]
 mod wgpu_web;
 #[cfg(all(feature = "wgpu", target_arch = "wasm32"))]
-pub use wgpu_web::{WgpuMask, wgpu_device};
+pub use wgpu_web::{WgpuMask, on_wgpu_device_lost, wgpu_device};
 
 #[cfg(all(target_vendor = "apple", feature = "metal"))]
 extern crate tract_metal;
@@ -23,6 +23,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use tract_core::knobs::KnobScope;
 #[cfg(feature = "onnx")]
 use tract_core::ops::konst::Const;
 use tract_extra::WithTractExtra;
@@ -95,6 +96,18 @@ pub fn runtime_for_name(name: &str) -> Result<Runtime> {
     } else {
         anyhow::bail!("Unknown runtime {name} (not compiled in tract?)")
     }
+}
+
+/// Set knob `name` to `value` for the whole process. The environment variable
+/// of the same name and a deployment config (`TRACT_CONFIG`) still win over
+/// it, so a deployer can retune what the application chose. Set it before
+/// preparing any model: some
+/// knobs are read once. A name no knob carries, a value that does not parse as
+/// the knob's type, or a second value for a knob already set is an error. For a
+/// knob that tunes one model, prefer [`RunOptions::knob`]. Knob names are not
+/// part of the stable API.
+pub fn set_global_knob(name: &str, value: &str) -> Result<()> {
+    tract_core::knobs::set_app_global(name, value)
 }
 
 /// tract version tag
@@ -404,7 +417,7 @@ impl ModelInterface for Model {
 
     fn into_runnable(self) -> Result<Runnable> {
         let runnable = tract_nnef::internal::DefaultRuntime.prepare(self.0)?;
-        Ok(Runnable(runnable.into()))
+        Ok(Runnable(runnable.into(), KnobScope::current()))
     }
 
     fn transform(&mut self, spec: impl Into<TransformSpec>) -> Result<()> {
@@ -475,9 +488,8 @@ impl RuntimeInterface for Runtime {
         options: impl Into<RunOptionsSpec>,
     ) -> Result<Self::Runnable> {
         let options = options.into().parse()?;
-        if options == RunOptions::default() {
-            return Ok(Runnable(self.0.prepare(model.0)?.into()));
-        }
+        let scope =
+            KnobScope::for_prepare(options.knobs.iter().map(|(name, value)| (&**name, &**value)))?;
         let mut hints = SymbolValues::default();
         for (name, &value) in &options.memory_sizing_hints {
             anyhow::ensure!(value >= 0, "Negative memory sizing hint for {name}");
@@ -486,16 +498,26 @@ impl RuntimeInterface for Runtime {
             hints.set(&symbol, value);
         }
         let options = tract_core::runtime::RunOptions {
-            memory_sizing_hints: Some(hints),
+            memory_sizing_hints: (!options.memory_sizing_hints.is_empty()).then_some(hints),
             ..Default::default()
         };
-        Ok(Runnable(self.0.prepare_with_options(model.0, &options)?.into()))
+        let (runnable, scope) = scope.enter(|| {
+            Ok::<_, anyhow::Error>((
+                self.0.prepare_with_options(model.0, &options)?,
+                KnobScope::current(),
+            ))
+        })?;
+        Ok(Runnable(runnable.into(), scope))
     }
 }
 
 // RUNNABLE
+/// A prepared model, with the knob scope it was prepared in.
 #[derive(Debug, Clone)]
-pub struct Runnable(Arc<dyn tract_nnef::internal::Runnable>);
+pub struct Runnable(
+    Arc<dyn tract_nnef::internal::Runnable>,
+    #[cfg_attr(not(feature = "unstable-autobatch"), allow(dead_code))] KnobScope,
+);
 
 impl RunnableInterface for Runnable {
     type Tensor = Tensor;
@@ -607,9 +629,15 @@ impl Runnable {
     /// one input and one output. A session feeds one row of it per turn, and how
     /// many rows a run carries is the load's business, not the caller's. A model
     /// which cannot be served that way fails here.
+    ///
+    /// The knobs the model was prepared with, from [`RunOptions`] or a scope
+    /// around preparing it, apply here too (`TRACT_MAX_SEATS`,
+    /// `TRACT_TURN_LINGER_US`).
     pub fn autobatch(&self, max_sessions: usize) -> Result<Runnable> {
-        let laned = tract_core::lanes::LanedRunnable::wrap(self.0.clone(), max_sessions)?;
-        Ok(Runnable(Arc::new(laned)))
+        let laned = self
+            .1
+            .enter(|| tract_core::lanes::LanedRunnable::wrap(self.0.clone(), max_sessions))?;
+        Ok(Runnable(Arc::new(laned), self.1.clone()))
     }
 }
 
@@ -695,7 +723,12 @@ impl TensorInterface for Tensor {
         let dt = to_internal_dt(dt);
         let len = shape.iter().product::<usize>() * dt.size_of();
         anyhow::ensure!(len == data.len());
-        let tensor = unsafe { InternalTensor::from_raw_dt(dt, shape, data)? };
+        let tensor = if dt.is::<bool>() {
+            let bools: Vec<bool> = data.iter().map(|byte| *byte != 0).collect();
+            InternalTensor::from_shape(shape, &bools)?
+        } else {
+            unsafe { InternalTensor::from_raw_dt(dt, shape, data)? }
+        };
         Ok(Tensor(tensor.into_arc_tensor()))
     }
 
@@ -774,7 +807,27 @@ pub mod wgpu {
     /// on first use, and this only reports early a host with no usable adapter.
     pub async fn init() -> Result<()> {
         tract_wgpu::wgpu_context_async().await?;
+        #[cfg(target_arch = "wasm32")]
+        crate::wgpu_web::hook_current_device();
         Ok(())
+    }
+
+    /// Drop the lost device, request a new one, and reinstall the device-lost hook.
+    /// Existing GPU tensors, pipelines and mask textures are invalid;
+    /// callers must rebuild runnables and reallocate masks.
+    pub async fn rebind() -> Result<()> {
+        tract_wgpu::wgpu_context_rebind().await?;
+        #[cfg(target_arch = "wasm32")]
+        crate::wgpu_web::hook_current_device();
+        Ok(())
+    }
+
+    /// Compiles the shaders the models run by `run` need, without running them on the GPU, so
+    /// that the next run does not wait for them. What `run` computes is left undefined: do not
+    /// use its outputs, nor a state it advanced. In a browser the shaders compile concurrently
+    /// and the future resolves once they are ready.
+    pub async fn compile_pipelines(run: impl FnOnce() -> Result<()>) -> Result<()> {
+        tract_wgpu::compile_pipelines(run).await
     }
 }
 
@@ -1129,6 +1182,7 @@ fn to_internal_dt(it: DatumType) -> tract_nnef::prelude::DatumType {
         Api::F16 => Internal::F16,
         Api::F32 => Internal::F32,
         Api::F64 => Internal::F64,
+        Api::BF16 => Internal::BF16,
         #[cfg(feature = "complex")]
         Api::ComplexI16 => Internal::ComplexI16,
         #[cfg(feature = "complex")]
@@ -1160,6 +1214,7 @@ fn from_internal_dt(it: tract_nnef::prelude::DatumType) -> Result<DatumType> {
         Internal::F16 => Api::F16,
         Internal::F32 => Api::F32,
         Internal::F64 => Api::F64,
+        Internal::BF16 => Api::BF16,
         #[cfg(feature = "complex")]
         Internal::ComplexI16 => Api::ComplexI16,
         #[cfg(feature = "complex")]

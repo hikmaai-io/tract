@@ -1,7 +1,5 @@
 // vim: ft=arm
 
-// x20..x27 are used, callee-preserved
-
 // C tile regs: v16 to v31, (scratch)
 // 
 //      v16[0] v18[0] v20[0] v22[0] v24[0] v26[0] v28[0] v30[0]
@@ -28,12 +26,20 @@
 .global {{G}}arm64fp16_mmm_f16_16x8_{{core}}_{{suffix}}
 {{G}}arm64fp16_mmm_f16_16x8_{{core}}_{{suffix}}:
 
-    stp         x20, x21, [sp, #-16]!
-    stp         x22, x23, [sp, #-16]!
-    stp         x24, x25, [sp, #-16]!
-    stp         x26, x27, [sp, #-16]!
-
     str         q8, [sp, #-16]!
+
+    ldr         x2, [x0]
+    cmp         x2, #1
+    b.ne        .dispatch_loaded
+
+    {% for r in range(16, 32) %}
+        eor         v{{r}}.8b, v{{r}}.8b, v{{r}}.8b
+    {% endfor %}
+    add         x0, x0, #40
+    ldr         x2, [x0]
+    cmp         x2, #28
+    beq         .add_mat_mul
+    b           .dispatch_loaded
 
 {% include "dispatcher.j2" %}
 
@@ -138,16 +144,43 @@
     ldp         x5, x6, [x0, #8]            // c base ptr, rsc
     ldp         x7, x8, [x0, #24]           // csc, item_size
 
+    cmp         x7, #2
+    beq         .store_col_contiguous
     cmp         x6, #2
     bne         .store_strides_generic
 
     {% for col in range(8, 16) %}
-        str q{{ col * 2 }}, [ x5 ]
-        str q{{ col * 2 + 1 }}, [ x5, #16 ]
-        add x5, x5, x7
+        stp q{{ col * 2 }}, q{{ col * 2 + 1 }}, [ x5 ]
+        {% if col != 15 %}
+            add x5, x5, x7
+        {% endif %}
     {% endfor %}
 
-    b           .non_linear_loop
+    b           .store_done
+
+// Each half of the tile is transposed into v0 to v7, one row per register.
+.store_col_contiguous:
+    {% for half in range(0, 2) %}
+        {% for pair in range(0, 4) %}
+            trn1 v{{ pair * 2 }}.8h, v{{ 16 + pair * 4 + half }}.8h, v{{ 18 + pair * 4 + half }}.8h
+            trn2 v{{ pair * 2 + 1 }}.8h, v{{ 16 + pair * 4 + half }}.8h, v{{ 18 + pair * 4 + half }}.8h
+        {% endfor %}
+        {% for a in [0, 1, 4, 5] %}
+            trn1 v8.4s, v{{ a }}.4s, v{{ a + 2 }}.4s
+            trn2 v{{ a + 2 }}.4s, v{{ a }}.4s, v{{ a + 2 }}.4s
+            mov v{{ a }}.16b, v8.16b
+        {% endfor %}
+        {% for a in range(0, 4) %}
+            trn1 v8.2d, v{{ a }}.2d, v{{ a + 4 }}.2d
+            trn2 v{{ a + 4 }}.2d, v{{ a }}.2d, v{{ a + 4 }}.2d
+            mov v{{ a }}.16b, v8.16b
+        {% endfor %}
+        {% for row in range(0, 8) %}
+            st1 { v{{ row }}.8h }, [ x5 ], x6
+        {% endfor %}
+    {% endfor %}
+
+    b           .store_done
 
 .store_strides_generic:
 
@@ -161,14 +194,15 @@
         add x5, x5, x7
     {% endfor %}
 
-    b           .non_linear_loop
+    b           .store_done
+
+.store_done:
+    ldr         x2, [x0, #40]
+    cbnz        x2, .non_linear_loop
+    mov         x0, #0
+    b           .return
 
 .return:
     ldr         q8, [sp], #16
-
-    ldp         x26, x27, [sp], #16
-    ldp         x24, x25, [sp], #16
-    ldp         x22, x23, [sp], #16
-    ldp         x20, x21, [sp], #16
 
     ret

@@ -8,11 +8,11 @@
 use tract_core::internal::*;
 use tract_gpu::tensor::DeviceTensor;
 
-use crate::context::RepackKey;
+use crate::context::{RepackKey, RepackLayout};
 use crate::kernels::shaders::{
     AT8, ChainStep, EntryPoint, GRID_LIMIT, LayoutKind, ModuleKey, ModuleKind, PipelineKey,
-    ShaderDtype, WORKGROUP, binary_ops_wgsl, epilogue_body_at, keys_for, pack_u32s, preamble,
-    rpad8_dims, rpad8_strides, unary_ops_wgsl,
+    ShaderDtype, WORKGROUP, binary_ops_wgsl, epilogue_body_at, pack_u32s, preamble, rpad8_dims,
+    rpad8_strides, unary_ops_wgsl,
 };
 use crate::kernels::tiled_gemm::{
     MATMUL_TILE, TILED_THREADS, tile_rows, tiled_gemm_core_vec4, tiled_gemm_tiles,
@@ -22,10 +22,6 @@ use crate::with_wgpu_queue;
 
 /// Rank the 8 stride slots can address, two of them being the matmul axes.
 pub const MAX_RANK: usize = 8;
-
-pub fn all_pipeline_keys(shader_f16: bool) -> Vec<PipelineKey> {
-    keys_for(ModuleKind::MatMul, &["matmul"], shader_f16)
-}
 
 /// `m`, `k`, `n` read off the trailing two axes of `a` and `b`.
 pub fn mkn(
@@ -119,7 +115,13 @@ fn repacked_b(
     k: usize,
     n: usize,
 ) -> TractResult<DeviceTensor> {
-    let key = RepackKey { buffer: get_wgpu_buffer(b).id, offset: element_offset(b, 0), k, n };
+    let key = RepackKey {
+        buffer: get_wgpu_buffer(b).id,
+        offset: element_offset(b, 0),
+        k,
+        n,
+        layout: RepackLayout::Transposed,
+    };
     if let Some(packed) = q.repacked(&key) {
         return Ok(packed);
     }
@@ -171,30 +173,57 @@ fn blocked_applies(
         && element_offset(out, 0).is_multiple_of(4)
 }
 
+/// Whether the product is one the lane-parallel GEMV takes once its operands are
+/// swapped, `C = A·B` run as `Cᵀ = Bᵀ·Aᵀ`: a few rows of a `b` held `[n, k]` (the
+/// activation of a layer wired weight first) against an `a` contiguous along `k`,
+/// with no epilogue operand to remap.
+fn lane_parallel_once_swapped(
+    t: Transposes,
+    a: &DeviceTensor,
+    b: &DeviceTensor,
+    extras: &[&DeviceTensor],
+) -> TractResult<bool> {
+    let (m, k, n) = mkn(a.shape(), b.shape(), t.a, t.b)?;
+    let a_k_stride = a.strides()[a.rank() - if t.a { 2 } else { 1 }];
+    Ok(extras.is_empty()
+        && t.b
+        && (1..=MATMUL_GEMV_KC_MAX_M).contains(&n)
+        && m > MATMUL_GEMV_KC_MAX_M
+        && k >= MATMUL_GEMV_KC_MIN_K
+        && a_k_stride == 1)
+}
+
+/// Lanes reducing one column of the lane-parallel GEMV: enough steps along `k`
+/// per lane to keep its loads in flight, enough lanes for a long `k` to spread.
+fn gemv_kc_lanes(k: usize) -> usize {
+    if k <= 2048 { 16 } else { 32 }
+}
+
 /// Whether the lane-parallel `gemv_kc` kernel applies: `b` contiguous along `k`
 /// with a few rows of `a` and `k` of at least `MATMUL_GEMV_KC_MIN_K`, so a slice of
 /// lanes walks it side by side for one output column — or, an `m = 1` product too thin to fill the plain kernel's
 /// grid, whatever stride `b` has, since a grid of lane reductions beats a
 /// handful of serial workgroups.
-fn gemv_kc_applies(
+pub(crate) fn gemv_kc_applies(
     m: usize,
     k: usize,
     n: usize,
     prefix: usize,
     gemv_small: bool,
     b_k_stride: isize,
+    max_m: usize,
 ) -> bool {
     !gemv_small
         && prefix > 0
         && n > 0
-        && ((1..=MATMUL_GEMV_KC_MAX_M).contains(&m) && b_k_stride == 1 && k >= MATMUL_GEMV_KC_MIN_K
+        && ((1..=max_m).contains(&m) && b_k_stride == 1 && k >= MATMUL_GEMV_KC_MIN_K
             || (m == 1 && k >= 256 && prefix * n.div_ceil(MATMUL_GEMV_WG as usize) < 16))
 }
 
 /// Whether the four-rows-a-thread `gemv_n` kernel applies: a vec4 of `a` is one
 /// load and a vec4 of the output one store, which needs the `m` axis
-/// contiguous and four-aligned on both sides. One staging pass of `b` covers
-/// `k`, so `k` may not exceed the workgroup.
+/// contiguous and four-aligned on both sides. The shader stages `b` in
+/// workgroup-sized chunks, so `k` may exceed the workgroup.
 fn gemv_n_v4_applies(
     prefix: usize,
     m: usize,
@@ -204,11 +233,13 @@ fn gemv_n_v4_applies(
     transpose_a: bool,
     transpose_c: bool,
 ) -> bool {
+    let k_ok =
+        !crate::kernels::TRACT_DISABLE_WGPU_GEMV_N_V4_K.get() || k <= MATMUL_GEMV_N_WG as usize;
     let a_m_stride = a.strides()[a.rank() - if transpose_a { 1 } else { 2 }];
     let a_k_stride = a.strides()[a.rank() - if transpose_a { 2 } else { 1 }];
     let o_m_stride = output.strides()[output.rank() - if transpose_c { 1 } else { 2 }];
     prefix == 1
-        && k <= MATMUL_GEMV_N_WG as usize
+        && k_ok
         && a_m_stride == 1
         && a_k_stride % 4 == 0
         && o_m_stride == 1
@@ -253,7 +284,7 @@ pub fn wgpu_matmul_dispatch(
     output: &DeviceTensor,
     f16_accumulation: bool,
 ) -> TractResult<()> {
-    wgpu_matmul_dispatch_impl(t, epilogue, a, b, extras, output, f16_accumulation, None, None)
+    wgpu_matmul_dispatch_impl(t, epilogue, a, b, extras, output, f16_accumulation, None, None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -267,9 +298,25 @@ fn wgpu_matmul_dispatch_impl(
     f16_accumulation: bool,
     small_gemv_override: Option<bool>,
     column_first_override: Option<bool>,
+    kc_max_m: Option<usize>,
 ) -> TractResult<()> {
     if crate::kernels::matmul_bq::is_block_quant_weight(b) {
         return crate::kernels::matmul_bq::wgpu_bq_dispatch(t, epilogue, a, b, extras, output);
+    }
+    if lane_parallel_once_swapped(t, a, b, extras)? {
+        let swapped = Transposes { a: !t.b, b: !t.a, c: !t.c };
+        return wgpu_matmul_dispatch_impl(
+            swapped,
+            epilogue,
+            b,
+            a,
+            extras,
+            output,
+            f16_accumulation,
+            small_gemv_override,
+            column_first_override,
+            kc_max_m,
+        );
     }
     let (transpose_a, transpose_b, transpose_c) = (t.a, t.b, t.c);
     with_wgpu_queue(|q| {
@@ -402,16 +449,30 @@ fn wgpu_matmul_dispatch_impl(
             && element_offset(b, 0).is_multiple_of(4)
             && small_gemv_override.unwrap_or_else(|| apple_webgpu(q.context().device()));
         let b_k_stride = b.strides()[b.rank() - if t.b { 1 } else { 2 }];
-        let gemv_kc = gemv_kc_applies(m, k, n, prefix, gemv_small, b_k_stride);
+        let gemv_kc = gemv_kc_applies(
+            m,
+            k,
+            n,
+            prefix,
+            gemv_small,
+            b_k_stride,
+            kc_max_m.unwrap_or(MATMUL_GEMV_KC_MAX_M),
+        );
         let gemv_kc4 = gemv_kc
             && k.is_multiple_of(4)
             && vec4_along_k(a, if t.a { a.rank() - 2 } else { a.rank() - 1 })
+            && vec4_along_k(b, if t.b { b.rank() - 1 } else { b.rank() - 2 });
+        let gemv_kc4b = gemv_kc
+            && !gemv_kc4
+            && k.is_multiple_of(4)
             && vec4_along_k(b, if t.b { b.rank() - 1 } else { b.rank() - 2 });
         let gemv = gemv || gemv_kc;
         let gemv_name = if gemv_small {
             "matmul_gemv_small"
         } else if gemv_kc4 {
             "matmul_gemv_kc4"
+        } else if gemv_kc4b {
+            "matmul_gemv_kc4b"
         } else if gemv_kc {
             "matmul_gemv_kc"
         } else {
@@ -422,9 +483,10 @@ fn wgpu_matmul_dispatch_impl(
         let gemv_n_name = if gemv_n_v4 { "matmul_gemv_n_v4" } else { "matmul_gemv_n" };
         let tiled = tiled_applies(prefix, m, k, n);
         let tile_m = tile_rows(m);
+        let kc_shape = if gemv_kc { (m, gemv_kc_lanes(k)) } else { (0, 0) };
         let pipeline = if gemv {
             q.context().chain_pipeline(
-                (gemv_name, dt, epilogue, extras.len()),
+                (gemv_name, dt, kc_shape, epilogue, extras.len()),
                 layout,
                 EntryPoint::typed(gemv_name, dt),
                 || {
@@ -432,12 +494,14 @@ fn wgpu_matmul_dispatch_impl(
                         GemvVariant::Small
                     } else if gemv_kc4 {
                         GemvVariant::LaneParallelVec4
+                    } else if gemv_kc4b {
+                        GemvVariant::LaneParallelVec4B
                     } else if gemv_kc {
                         GemvVariant::LaneParallel
                     } else {
                         GemvVariant::Staged
                     };
-                    matmul_gemv_module_for_layout(dt, epilogue, extras.len(), variant)
+                    matmul_gemv_module_for_layout(dt, epilogue, extras.len(), variant, kc_shape)
                 },
             )?
         } else if gemv_n {
@@ -504,7 +568,7 @@ fn wgpu_matmul_dispatch_impl(
             let columns = if gemv_small {
                 MATMUL_GEMV_SMALL_COLS
             } else if gemv_kc {
-                MATMUL_GEMV_KC_COLS
+                MATMUL_GEMV_KC_THREADS / kc_shape.1 as u32
             } else {
                 MATMUL_GEMV_WG
             };
@@ -548,15 +612,19 @@ pub const MATMUL_BLOCKED_WG: u32 = 192;
 /// Columns one `m = 1` workgroup owns, and the `k` slice it stages for them.
 pub const MATMUL_GEMV_WG: u32 = 64;
 const MATMUL_GEMV_SMALL_COLS: u32 = 8;
-/// Columns one workgroup of the lane-parallel GEMV kernel owns, each reduced by
-/// `MATMUL_GEMV_KC_LANES` lanes.
-const MATMUL_GEMV_KC_COLS: u32 = 8;
-const MATMUL_GEMV_KC_LANES: u32 = 32;
+/// Threads of one lane-parallel GEMV workgroup, split into columns of
+/// [`gemv_kc_lanes`] lanes each.
+const MATMUL_GEMV_KC_THREADS: u32 = 64;
+/// Weight loads each lane of the vec4 lane-parallel GEMV issues per step.
+const MATMUL_GEMV_KC_UNROLL: usize = 4;
 /// Rows of `a` the lane-parallel GEMV kernel serves, each `b` load feeding all of them.
-const MATMUL_GEMV_KC_MAX_M: usize = 8;
+/// Rows one lane-parallel GEMV workgroup owns. 9..15 used to miss both this
+/// kernel and the tiled GEMM (which starts at 16) and fall through to one
+/// thread per output.
+pub(crate) const MATMUL_GEMV_KC_MAX_M: usize = 15;
 /// Shortest `k` the lane-parallel GEMV kernel takes for a `b` contiguous along `k`: below it
 /// a product is too small for coalescing to pay for the per-column reduction.
-const MATMUL_GEMV_KC_MIN_K: usize = 128;
+pub(crate) const MATMUL_GEMV_KC_MIN_K: usize = 128;
 
 /// The m = 1 (or few rows) kernels, by how they walk `k`.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -569,6 +637,8 @@ enum GemvVariant {
     LaneParallel,
     /// As `LaneParallel`, loading four `k` steps of `a` and `b` at once.
     LaneParallelVec4,
+    /// As `LaneParallelVec4` for `b` alone, reading `a` through its strides.
+    LaneParallelVec4B,
 }
 
 /// Whether `t` reads as `vec4`s along its `k_axis`: contiguous along it, with every other
@@ -698,7 +768,7 @@ fn matmul_{suf}(@builtin(global_invocation_id) gid: vec3<u32>) {{
 /// and each then walks its own column. Same `Params`, strides and epilogue as
 /// [`matmul_module`]. `k` past the last partial slice is padded with zeros.
 pub fn matmul_gemv_module(dt: ShaderDtype, epilogue: &[ChainStep], extras: usize) -> String {
-    matmul_gemv_module_for_layout(dt, epilogue, extras, GemvVariant::Staged)
+    matmul_gemv_module_for_layout(dt, epilogue, extras, GemvVariant::Staged, (0, 0))
 }
 
 fn matmul_gemv_module_for_layout(
@@ -706,6 +776,7 @@ fn matmul_gemv_module_for_layout(
     epilogue: &[ChainStep],
     extras: usize,
     variant: GemvVariant,
+    (rows, lanes): (usize, usize),
 ) -> String {
     let t = dt.wgsl();
     let suf = dt.suffix();
@@ -723,17 +794,27 @@ fn matmul_gemv_module_for_layout(
         format!("{}{}", unary_ops_wgsl(t), binary_ops_wgsl(t))
     };
     let epilogue = epilogue_body_at(epilogue, "col", "oe");
-    let input_t = if matches!(variant, GemvVariant::Small | GemvVariant::LaneParallelVec4) {
-        format!("vec4<{t}>")
+    let vec4_t = format!("vec4<{t}>");
+    let a_t = if matches!(variant, GemvVariant::Small | GemvVariant::LaneParallelVec4) {
+        vec4_t.clone()
+    } else {
+        t.to_string()
+    };
+    let b_t = if matches!(
+        variant,
+        GemvVariant::Small | GemvVariant::LaneParallelVec4 | GemvVariant::LaneParallelVec4B
+    ) {
+        vec4_t.clone()
     } else {
         t.to_string()
     };
     let body = if variant == GemvVariant::Small {
         matmul_gemv_small_body(t, suf, &epilogue)
-    } else if variant == GemvVariant::LaneParallel {
-        matmul_gemv_kc_body(t, suf, &epilogue, false)
-    } else if variant == GemvVariant::LaneParallelVec4 {
-        matmul_gemv_kc_body(t, suf, &epilogue, true)
+    } else if matches!(
+        variant,
+        GemvVariant::LaneParallel | GemvVariant::LaneParallelVec4 | GemvVariant::LaneParallelVec4B
+    ) {
+        matmul_gemv_kc_body(t, suf, &epilogue, variant, rows, lanes)
     } else {
         format!(
             r#"var<workgroup> avec: array<f32, {wg}>;
@@ -822,8 +903,8 @@ struct Params {{
     mode_extra: vec4<u32>,
 }}
 
-@group(0) @binding(0) var<storage, read> a: array<{input_t}>;
-@group(0) @binding(1) var<storage, read> b: array<{input_t}>;
+@group(0) @binding(0) var<storage, read> a: array<{a_t}>;
+@group(0) @binding(1) var<storage, read> b: array<{b_t}>;
 {extra_bindings}@group(0) @binding({out_binding}) var<storage, read_write> outp: array<{t}>;
 @group(0) @binding({uniform_binding}) var<uniform> params: Params;
 {lib}
@@ -835,43 +916,113 @@ struct Params {{
     s
 }
 
-/// Product of up to `MATMUL_GEMV_KC_MAX_M` rows of `a` by `b`: each column is
-/// reduced by a slice of lanes walking `k` side by side — consecutive addresses
-/// of `b` when it is contiguous along `k`, as a linear layer's weight is — then
-/// summed across the slice in workgroup memory. When `k` is a multiple of 4 and both
-/// operands read as `vec4`s along it, each lane loads four `k` steps at a time. Accumulates
-/// in f32. Same `Params`, strides and epilogue as [`matmul_module`].
-fn matmul_gemv_kc_body(t: &str, suf: &str, epilogue: &str, vec4: bool) -> String {
-    let entry = if vec4 { "matmul_gemv_kc4" } else { "matmul_gemv_kc" };
-    let walk_k = if vec4 {
+/// Product of `rows` (up to `MATMUL_GEMV_KC_MAX_M`) rows of `a` by `b`, the
+/// row count baked into the shader: each column is reduced by `lanes` lanes
+/// walking `k` side by side — consecutive addresses of `b` when it is contiguous
+/// along `k`, as a linear layer's weight is — each lane keeping one accumulator
+/// per row, then all rows are summed across the lanes in one pass through
+/// workgroup memory. `LaneParallelVec4` reads both operands as `vec4`s along `k`,
+/// `LaneParallelVec4B` reads `b` so and `a`, which may be strided along `k` (a
+/// transposed activation), as four scalars per step; both issue
+/// [`MATMUL_GEMV_KC_UNROLL`] weight loads per step. Accumulates in f32. Same
+/// `Params`, strides and epilogue as [`matmul_module`].
+fn matmul_gemv_kc_body(
+    t: &str,
+    suf: &str,
+    epilogue: &str,
+    variant: GemvVariant,
+    rows: usize,
+    lanes: usize,
+) -> String {
+    let entry = match variant {
+        GemvVariant::LaneParallelVec4 => "matmul_gemv_kc4",
+        GemvVariant::LaneParallelVec4B => "matmul_gemv_kc4b",
+        _ => "matmul_gemv_kc",
+    };
+    let wg = MATMUL_GEMV_KC_THREADS as usize;
+    let cols = wg / lanes;
+    let row_bases: String = (0..rows)
+        .map(|r| match variant {
+            GemvVariant::LaneParallelVec4 => {
+                format!("        let ar{r} = (a_i + {r}u * a_m_s) / 4u;\n")
+            }
+            _ => format!("        let ar{r} = a_i + {r}u * a_m_s;\n"),
+        })
+        .collect();
+    let a_at = |r: usize, k4: &str| match variant {
+        GemvVariant::LaneParallelVec4 => format!("vec4<f32>(a[ar{r} + {k4}])"),
+        _ => format!("a4(ar{r} + ({k4}) * 4u * a_k_s, a_k_s)"),
+    };
+    let walk_k = if variant == GemvVariant::LaneParallel {
+        let accumulate: String = (0..rows)
+            .map(|r| format!("            acc{r} += f32(a[ar{r} + k * a_k_s]) * bv;\n"))
+            .collect();
         format!(
-            r#"for (var k4 = lane; k4 < params.k / 4u; k4 += {lanes}u) {{
-            let bv = vec4<f32>(b[b_base / 4u + k4]);
-            for (var r = 0u; r < params.m; r++) {{
-                acc[r] += dot(vec4<f32>(a[(a_i + r * a_m_s) / 4u + k4]), bv);
-            }}
-        }}"#,
-            lanes = MATMUL_GEMV_KC_LANES
+            "        for (var k = lane; k < params.k; k += {lanes}u) {{\n            let bv = f32(b[b_base + k * b_k_s]);\n{accumulate}        }}\n"
         )
     } else {
+        let unroll = MATMUL_GEMV_KC_UNROLL;
+        let loads: String = (0..unroll)
+            .map(|u| {
+                format!("            let w{u} = vec4<f32>(b[b_base / 4u + k4 + {}u]);\n", u * lanes)
+            })
+            .collect();
+        let accumulate: String = (0..rows)
+            .map(|r| {
+                let dots: Vec<String> = (0..unroll)
+                    .map(|u| format!("dot(w{u}, {})", a_at(r, &format!("k4 + {}u", u * lanes))))
+                    .collect();
+                format!("            acc{r} += {};\n", dots.join(" + "))
+            })
+            .collect();
+        let tail: String = (0..rows)
+            .map(|r| format!("            acc{r} += dot(w, {});\n", a_at(r, "k4")))
+            .collect();
         format!(
-            r#"for (var k = lane; k < params.k; k += {lanes}u) {{
-            let bv = f32(b[b_base + k * b_k_s]);
-            for (var r = 0u; r < params.m; r++) {{
-                acc[r] += f32(a[a_i + r * a_m_s + k * a_k_s]) * bv;
-            }}
-        }}"#,
-            lanes = MATMUL_GEMV_KC_LANES
+            r#"        let k4n = params.k / 4u;
+        var k4 = lane;
+        for (; k4 + {last}u < k4n; k4 += {step}u) {{
+{loads}{accumulate}        }}
+        for (; k4 < k4n; k4 += {lanes}u) {{
+            let w = vec4<f32>(b[b_base / 4u + k4]);
+{tail}        }}
+"#,
+            last = (unroll - 1) * lanes,
+            step = unroll * lanes,
         )
     };
-    let cols = MATMUL_GEMV_KC_COLS;
-    let lanes = MATMUL_GEMV_KC_LANES;
-    let max_m = MATMUL_GEMV_KC_MAX_M;
-    let wg = cols * lanes;
+    let a4 = if variant == GemvVariant::LaneParallelVec4B {
+        "fn a4(i: u32, s: u32) -> vec4<f32> {\n    return vec4<f32>(f32(a[i]), f32(a[i + s]), f32(a[i + 2u * s]), f32(a[i + 3u * s]));\n}\n\n"
+    } else {
+        ""
+    };
+    let init: String = (0..rows).map(|r| format!("    var acc{r} = 0.0;\n")).collect();
+    let spill: String =
+        (0..rows).map(|r| format!("    partial[{}u + lid.x] = acc{r};\n", r * wg)).collect();
+    let fold: String = (0..rows)
+        .map(|r| {
+            format!("            partial[{o}u + lid.x] += partial[{o}u + lid.x + s];\n", o = r * wg)
+        })
+        .collect();
+    let stores: String = (0..rows)
+        .map(|r| {
+            format!(
+                r#"        {{
+            let oe = o_i - params.off_out + {r}u * o_m_s + col * o_n_s;
+            var v = {t}(partial[{o}u + lid.x]);
+{epilogue}
+            outp[o_i + {r}u * o_m_s + col * o_n_s] = v;
+        }}
+"#,
+                o = r * wg
+            )
+        })
+        .collect();
+    let partial_len = rows * wg;
     format!(
-        r#"var<workgroup> partial: array<f32, {wg}>;
+        r#"var<workgroup> partial: array<f32, {partial_len}>;
 
-@compute @workgroup_size({wg})
+{a4}@compute @workgroup_size({wg})
 fn {entry}_{suf}(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {{
     let tiles_n = (params.n + {cols}u - 1u) / {cols}u;
     let tile = wid.y * {GRID_LIMIT}u + wid.x;
@@ -900,31 +1051,20 @@ fn {entry}_{suf}(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgrou
     let o_n_s = select(at8(params.out_s0, params.out_s1, 7u), at8(params.out_s0, params.out_s1, 6u), params.tc != 0u);
     let a_m_s = select(at8(params.a_s0, params.a_s1, 6u), at8(params.a_s0, params.a_s1, 7u), params.ta != 0u);
     let o_m_s = select(at8(params.out_s0, params.out_s1, 6u), at8(params.out_s0, params.out_s1, 7u), params.tc != 0u);
-    var acc: array<f32, {max_m}>;
-    for (var r = 0u; r < {max_m}u; r++) {{ acc[r] = 0.0; }}
-    if (col < params.n) {{
+{init}    if (col < params.n) {{
         let b_base = b_i + col * b_n_s;
-        {walk_k}
-    }}
-    for (var r = 0u; r < params.m; r++) {{
-        partial[lid.x] = acc[r];
-        workgroupBarrier();
-        for (var s = {lanes}u / 2u; s > 0u; s = s / 2u) {{
-            if (lane < s) {{
-                partial[lid.x] += partial[lid.x + s];
-            }}
-            workgroupBarrier();
-        }}
-        if (lane == 0u && col < params.n) {{
-            let oe = o_i - params.off_out + r * o_m_s + col * o_n_s;
-            var v = {t}(partial[lid.x]);
-{epilogue}
-            outp[o_i + r * o_m_s + col * o_n_s] = v;
-        }}
+{row_bases}{walk_k}    }}
+{spill}    workgroupBarrier();
+    for (var s = {half}u; s > 0u; s = s / 2u) {{
+        if (lane < s) {{
+{fold}        }}
         workgroupBarrier();
     }}
+    if (lane == 0u && col < params.n) {{
+{stores}    }}
 }}
-"#
+"#,
+        half = lanes / 2
     )
 }
 
@@ -1287,6 +1427,7 @@ fn matmul_tiled_{suf}(@builtin(local_invocation_index) lid: u32, @builtin(workgr
             "a_col_s == 1u",
             "b_col_s == 1u",
             "o_i, o_row_s, o_col_s, ",
+            "",
             tile_m,
             "f32",
             [
@@ -1655,8 +1796,7 @@ mod tests {
             transpose_a: transposed,
             transpose_b: transposed,
             transpose_c: transposed,
-            quantize_output: None,
-            operating_dt: None,
+            compute_dt: None,
         };
         let (a_shape, b_shape, bias_shape, w2_shape) = if transposed {
             (vec![k, m], vec![n, k], vec![n, 1], vec![n, n])
@@ -1675,10 +1815,59 @@ mod tests {
         gpu_vs_cpu(model, Tensor::from_shape(&a_shape, &fill(4, m * k))?)
     }
 
+    /// Products wired weight first, `a` a weight contiguous along `k` and `b` a few
+    /// rows of activation: run swapped, on the lane-parallel GEMV, when `b` is held
+    /// `[n, k]`; held `[k, n]`, they keep their kernels.
+    #[test]
+    fn matmul_weight_first_runs_lane_parallel() -> TractResult<()> {
+        use tract_core::ops::einsum::prefix_matmul::PrefixMatMul;
+        use tract_gpu::tensor::DeviceTensor;
+        use tract_gpu::tensor::IntoDevice;
+        for (m, k, n, tb, f16_) in [
+            (200usize, 256usize, 4usize, true, false),
+            (200, 256, 1, true, false),
+            (200, 170, 8, false, false),
+            (200, 256, 4, false, false),
+            (200, 128, 3, true, true),
+        ] {
+            let dt = if f16_ { f16::datum_type() } else { f32::datum_type() };
+            let b_shape = if tb { [1, n, k] } else { [1, k, n] };
+            let w = Tensor::from_shape(&[1, m, k], &fill(1, m * k))?.cast_to_dt(dt)?.into_owned();
+            let input = Tensor::from_shape(&b_shape, &fill(2, n * k))?.cast_to_dt(dt)?.into_owned();
+            let mut model = TypedModel::default();
+            let a = model.add_const("w", w.clone())?;
+            let b = model.add_source("x", dt.fact(b_shape))?;
+            let op = PrefixMatMul {
+                transpose_a: false,
+                transpose_b: tb,
+                transpose_c: false,
+                compute_dt: None,
+            };
+            let y = model.wire_node("mm", op, &[a, b])?[0];
+            model.select_output_outlets(&[y])?;
+            gpu_vs_cpu(model, input.clone())
+                .with_context(|| format!("m={m} k={k} n={n} tb={tb} f16={f16_}"))?;
+
+            let (a, b) = (w.into_device()?, input.into_device()?);
+            let out = DeviceTensor::uninitialized_dt(dt, &[1, m, n])?;
+            let t = super::Transposes { a: false, b: tb, c: false };
+            let (_, profile) = crate::with_wgpu_queue(|queue| {
+                queue.profile(|| super::wgpu_matmul_dispatch(t, &[], &a, &b, &[], &out, false))
+            })?;
+            ensure!(
+                !tb || profile.is_empty()
+                    || profile.iter().any(|(name, _)| name.starts_with("matmul_gemv_kc")),
+                "m={m} k={k} n={n} tb={tb}: ran {:?}",
+                profile.iter().map(|p| p.0).collect::<Vec<_>>()
+            );
+        }
+        Ok(())
+    }
+
     /// Products the k-contiguous GEMV kernel takes, `b` transposed so its rows run along `k`:
     /// one to eight rows of `a`, `k` past the kernel's minimum and `k`, `n` off the lane and
     /// column counts, a prefix, `a` and `c` transposed, f16 and a bias epilogue, with `k`
-    /// a multiple of four or not, for the `vec4` and scalar loads.
+    /// a multiple of four or not, for the `vec4` and scalar loads, `a` transposed or not.
     #[test]
     fn matmul_gemv_k_contiguous_matches_cpu() -> TractResult<()> {
         use tract_core::ops::einsum::prefix_matmul::PrefixMatMul;
@@ -1696,6 +1885,16 @@ mod tests {
             (3, 4, 132, 9, false, false, false, false),
             (1, 2, 128, 21, false, false, true, false),
             (1, 4, 256, 13, false, false, false, true),
+            (1, 4, 256, 13, true, false, false, false),
+            (3, 3, 132, 9, true, false, false, false),
+            (1, 4, 128, 21, true, false, true, false),
+            (1, 4, 256, 13, true, false, false, true),
+            (1, 6, 2052, 13, false, false, false, true),
+            (2, 8, 3000, 11, false, false, false, false),
+            (1, 7, 4100, 9, true, false, false, false),
+            (1, 3, 2051, 13, false, false, false, false),
+            (1, 12, 256, 17, false, false, false, false),
+            (1, 15, 128, 9, false, false, false, false),
         ] {
             let dt = if f16_ { f16::datum_type() } else { f32::datum_type() };
             let a_shape = [prefix, if ta { k } else { m }, if ta { m } else { k }];
@@ -1708,8 +1907,7 @@ mod tests {
                 transpose_a: ta,
                 transpose_b: true,
                 transpose_c: tc,
-                quantize_output: None,
-                operating_dt: None,
+                compute_dt: None,
             };
             let mut y = model.wire_node("mm", op, &[a, b])?[0];
             if bias {
@@ -1739,8 +1937,7 @@ mod tests {
                 transpose_a: true,
                 transpose_b: true,
                 transpose_c: true,
-                quantize_output: None,
-                operating_dt: None,
+                compute_dt: None,
             };
             let out = model.wire_node("mm", op, &[a, b])?[0];
             let bias = model.add_const("bias", Tensor::from_shape(&[n, 1], &fill(2, n))?)?;
@@ -1874,7 +2071,10 @@ mod tests {
                 .collect();
             Tensor::from_shape(shape, &values)?.into_device()
         };
-        for (k, n) in [(160, 960), (960, 160)] {
+        // The knob would let the cooperative GEMM serve these shapes first.
+        let off =
+            tract_data::knobs::KnobScope::for_tests([("TRACT_DISABLE_WGPU_SUBGROUPS", "true")])?;
+        let check = |k: usize, n: usize| -> TractResult<()> {
             let a = make(&[k, m], 1)?;
             let b = make(&[n, k], 2)?;
             let bias = make(&[n], 3)?;
@@ -1890,6 +2090,7 @@ mod tests {
                 true,
                 None,
                 Some(false),
+                None,
             )?;
             let (_result, profile) = crate::with_wgpu_queue(|queue| {
                 queue.profile(|| {
@@ -1903,11 +2104,16 @@ mod tests {
                         true,
                         None,
                         Some(true),
+                        None,
                     )
                 })
             })?;
             ensure!(profile.iter().any(|(name, _)| *name == "matmul_splitk_col_fast"));
             assert_eq!(normal.to_host()?, column.to_host()?, "k={k} n={n}");
+            Ok(())
+        };
+        for (k, n) in [(160, 960), (960, 160)] {
+            off.enter(|| check(k, n))?;
         }
         Ok(())
     }
@@ -1951,8 +2157,7 @@ mod tests {
                 transpose_a: ta,
                 transpose_b: tb,
                 transpose_c: tc,
-                quantize_output: None,
-                operating_dt: None,
+                compute_dt: None,
             };
             let mut y = model.wire_node("mm", op, &[a, b])?[0];
             if bias {
@@ -2002,8 +2207,7 @@ mod tests {
                 transpose_a: ta,
                 transpose_b: tb,
                 transpose_c: tc,
-                quantize_output: None,
-                operating_dt: None,
+                compute_dt: None,
             };
             let mut y = model.wire_node("mm", op, &[a, b])?[0];
             if bias {
@@ -2043,8 +2247,7 @@ mod tests {
             transpose_a: false,
             transpose_b: false,
             transpose_c: false,
-            quantize_output: None,
-            operating_dt: None,
+            compute_dt: None,
         };
         let y = model.wire_node("mm", op, &[a, b])?[0];
         model.select_output_outlets(&[y])?;
@@ -2086,8 +2289,7 @@ mod tests {
                 transpose_a: ta,
                 transpose_b: tb,
                 transpose_c: tc,
-                quantize_output: None,
-                operating_dt: None,
+                compute_dt: None,
             };
             let mut y = model.wire_node("mm", op, &[a, b])?[0];
             if bias {
@@ -2126,8 +2328,7 @@ mod tests {
                 transpose_a: false,
                 transpose_b: false,
                 transpose_c: false,
-                quantize_output: None,
-                operating_dt: None,
+                compute_dt: None,
             };
             let y = model.wire_node("mm", op, &[a, b])?[0];
             model.select_output_outlets(&[y])?;
@@ -2148,8 +2349,7 @@ mod tests {
                 transpose_a: ta,
                 transpose_b: tb,
                 transpose_c: tc,
-                quantize_output: None,
-                operating_dt: None,
+                compute_dt: None,
             };
             let y = model.wire_node("mm", op, &[a, b])?[0];
             let r = model.add_source("r", f32::fact(o_shape))?;
@@ -2188,7 +2388,7 @@ mod tests {
         use tract_core::ops::math::max;
         use tract_core::ops::math::min;
         use tract_gpu::tensor::IntoDevice;
-        for (m, k, v4) in [(256usize, 16usize, true), (130, 16, false), (256, 100, false)] {
+        for (m, k, v4) in [(256usize, 16usize, true), (130, 16, false), (256, 100, true)] {
             let mut model = TypedModel::default();
             let a = model.add_source("a", f32::fact([1, k, m]))?;
             let b = model.add_const("b", Tensor::from_shape(&[1, k, 1], &fill(1, k))?)?;
@@ -2196,8 +2396,7 @@ mod tests {
                 transpose_a: true,
                 transpose_b: false,
                 transpose_c: false,
-                quantize_output: None,
-                operating_dt: None,
+                compute_dt: None,
             };
             let mut y = model.wire_node("mm", op, &[a, b])?[0];
             for (name, ew, seed) in
@@ -2227,6 +2426,44 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn profile_gemv_n_v4_large_k() -> TractResult<()> {
+        use tract_gpu::tensor::DeviceTensor;
+        use tract_gpu::tensor::IntoDevice;
+
+        use super::Transposes;
+        use super::wgpu_matmul_dispatch_impl;
+
+        crate::context::wgpu_context();
+        let (m, k, n) = (1024usize, 256usize, 1usize);
+        let a = Tensor::from_shape(&[1, k, m], &fill(1, k * m))?.into_device()?;
+        let b = Tensor::from_shape(&[1, k, n], &fill(2, k * n))?.into_device()?;
+        let out = DeviceTensor::uninitialized_dt(DatumType::F32, &[1, m, n])?;
+        let t = Transposes { a: true, b: false, c: false };
+        let iters = 16u32;
+        crate::with_wgpu_queue(|q| {
+            for _ in 0..2 {
+                wgpu_matmul_dispatch_impl(t, &[], &a, &b, &[], &out, false, None, None, None)?;
+            }
+            Ok(())
+        })?;
+        let (_r, profile) = crate::with_wgpu_queue(|q| {
+            q.profile(|| {
+                for _ in 0..iters {
+                    wgpu_matmul_dispatch_impl(t, &[], &a, &b, &[], &out, false, None, None, None)?;
+                }
+                Ok(())
+            })
+        })?;
+        let mut lines = vec![format!("timestamps m={m} k={k} n={n} iters={iters}")];
+        for (label, time) in &profile {
+            let us = time.nanos / time.calls.max(1) as f64 / 1_000.0;
+            lines.push(format!("{label}: {us:.1} us/call calls={}", time.calls));
+        }
+        std::fs::write("/tmp/wgpu-gemv-n-v4-k.txt", lines.join("\n")).unwrap();
+        Ok(())
+    }
+
     /// An `m = 1` product too thin to fill the plain GEMV's grid rides the
     /// lane-parallel kernel even when `b` is not contiguous along `k`.
     #[test]
@@ -2234,11 +2471,11 @@ mod tests {
         use tract_core::ops::einsum::prefix_matmul::PrefixMatMul;
         let (k, n) = (960usize, 64usize);
         ensure!(
-            super::gemv_kc_applies(1, k, n, 1, false, n as isize),
+            super::gemv_kc_applies(1, k, n, 1, false, n as isize, super::MATMUL_GEMV_KC_MAX_M),
             "a thin product should ride gemv_kc"
         );
         ensure!(
-            !super::gemv_kc_applies(1, k, 4096, 1, false, 4096),
+            !super::gemv_kc_applies(1, k, 4096, 1, false, 4096, super::MATMUL_GEMV_KC_MAX_M),
             "a full grid should keep the plain kernel"
         );
         let mut model = TypedModel::default();
@@ -2248,8 +2485,7 @@ mod tests {
             transpose_a: false,
             transpose_b: false,
             transpose_c: false,
-            quantize_output: None,
-            operating_dt: None,
+            compute_dt: None,
         };
         let y = model.wire_node("mm", op, &[a, b])?[0];
         model.select_output_outlets(&[y])?;
@@ -2305,6 +2541,7 @@ mod tests {
                     false,
                     Some(new),
                     None,
+                    None,
                 )?;
             }
             crate::with_wgpu_queue(|q| q.flush())?;
@@ -2316,6 +2553,81 @@ mod tests {
                 "k={k} n={n}"
             );
         }
+        Ok(())
+    }
+
+    /// m in 9..15 used to miss both lane-parallel GEMV and the tiled kernel.
+    #[test]
+    fn profile_gemm_hole_m12() -> TractResult<()> {
+        use tract_gpu::tensor::DeviceTensor;
+        use tract_gpu::tensor::IntoDevice;
+
+        use super::Transposes;
+        use super::wgpu_matmul_dispatch_impl;
+
+        crate::context::wgpu_context();
+        let (m, k, n) = (12usize, 1024usize, 64usize);
+        let a = Tensor::from_shape(&[1, m, k], &fill(1, m * k))?.into_device()?;
+        let b = Tensor::from_shape(&[1, n, k], &fill(2, n * k))?.into_device()?;
+        let out_old = DeviceTensor::uninitialized_dt(DatumType::F32, &[1, m, n])?;
+        let out_new = DeviceTensor::uninitialized_dt(DatumType::F32, &[1, m, n])?;
+        let t = Transposes { a: false, b: true, c: false };
+        let iters = 16u32;
+        crate::with_wgpu_queue(|q| {
+            for _ in 0..2 {
+                wgpu_matmul_dispatch_impl(
+                    t,
+                    &[],
+                    &a,
+                    &b,
+                    &[],
+                    &out_old,
+                    false,
+                    None,
+                    None,
+                    Some(8),
+                )?;
+                wgpu_matmul_dispatch_impl(t, &[], &a, &b, &[], &out_new, false, None, None, None)?;
+            }
+            q.flush()
+        })?;
+        let (_r, profile) = crate::with_wgpu_queue(|q| {
+            q.profile(|| {
+                for _ in 0..iters {
+                    wgpu_matmul_dispatch_impl(
+                        t,
+                        &[],
+                        &a,
+                        &b,
+                        &[],
+                        &out_old,
+                        false,
+                        None,
+                        None,
+                        Some(8),
+                    )?;
+                    wgpu_matmul_dispatch_impl(
+                        t,
+                        &[],
+                        &a,
+                        &b,
+                        &[],
+                        &out_new,
+                        false,
+                        None,
+                        None,
+                        None,
+                    )?;
+                }
+                Ok(())
+            })
+        })?;
+        let mut lines = vec![format!("timestamps shape m={m} k={k} n={n}")];
+        for (label, time) in &profile {
+            let us = time.nanos / time.calls.max(1) as f64 / 1_000.0;
+            lines.push(format!("{label}: {us:.1} us/call calls={}", time.calls));
+        }
+        std::fs::write("/tmp/wgpu-gemm-hole.txt", lines.join("\n")).unwrap();
         Ok(())
     }
 }

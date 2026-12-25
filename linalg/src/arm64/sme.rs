@@ -21,6 +21,11 @@ const CAN_FUSE: fn(&FusedSpec) -> bool = |f| {
 // / ShiftLeft) bit-exactly; only LeakyRelu is unsupported (kernel returns 1).
 const CAN_FUSE_I32: fn(&FusedSpec) -> bool = |f| !matches!(f, FusedSpec::LeakyRelu(_));
 
+#[cfg(tract_sme_f16f16)]
+mod f16f16;
+#[cfg(tract_sme_f16f16)]
+pub use f16f16::has_sme_f16f16;
+
 MMMExternKernel!(aarch64; sme_qmmm_i32_32x32<i32>(32,32)@(128,128) isa(Aarch64Sme2) can_fuse(CAN_FUSE_I32)
     packing[1] = i8i8 => |k| k.with_packing(crate::pack::PackedI8K4::new(32), crate::pack::PackedI8K4::new(32));
     store(i8));
@@ -52,7 +57,7 @@ unsafe fn streaming_vector_bytes() -> u64 {
 // fall back to the portable path. MUST only be called once FEAT_SME is known
 // present.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn sme_geometry_supported() -> bool {
+pub(super) fn sme_geometry_supported() -> bool {
     // SVL = 512 bits = 64 bytes.
     unsafe { streaming_vector_bytes() == 64 }
 }
@@ -65,6 +70,11 @@ MMMExternKernel!(aarch64;
     // the same format packing 0 uses, so a const kernel packed from packing 0
     // still matches this kernel.
     packing[1] = strided_a => |k| k.with_packing(crate::strided_panel::StridedKMajor::new(32), f32::packing(32).align(128));
+    // Packing 2: bf16 x bf16 by K pairs, accumulated in f32 with BFMOPA.
+    packing[2] = bf16bf16 => |k| k.with_packing(crate::pack::PackedHalfPairs::bf16(32), crate::pack::PackedHalfPairs::bf16(32));
+    // Packing 3: f16 x f16 by K pairs, accumulated in f32 with the widening FMOPA.
+    packing[3] = f16f16 => |k| k.with_packing(crate::pack::PackedHalfPairs::f16(32), crate::pack::PackedHalfPairs::f16(32));
+    store(f16, bf16)
     row_major_store(true)
 );
 
@@ -73,6 +83,14 @@ MMMExternKernel!(aarch64;
     isa(Aarch64Sme2)
     can_fuse(CAN_FUSE)
 
+);
+
+// The GEMV that reads `sme_mmm_f32_32x32`'s A panels, so a matmul with a symbolic `n` can pack
+// its weights once for the 32x32 tile and still run the `n == 1` calls as a GEMV.
+MMMExternKernel!(aarch64;
+    sme_mmv_f32_32x1<f32>(32, 1)@(128, 128)
+    isa(Aarch64Sme2)
+    can_fuse(CAN_FUSE)
 );
 
 #[cfg(target_os = "macos")]
@@ -189,6 +207,8 @@ pub fn has_sme2() -> bool {
     false
 }
 
+/// The SME tile for every f32 matmul but a GEMV, and for f16 ones from 32 columns: below that the
+/// Apple AMX f16 tiles, which accumulate in f16, are ahead of the f32-accumulating SME tile.
 fn sme_preferred(
     _isa: &IsaSet,
     dt: DatumType,
@@ -196,8 +216,10 @@ fn sme_preferred(
     _suitable: &[Suitable],
 ) -> Option<&'static str> {
     match (dt, query.n) {
-        (DatumType::F32, Some(1)) => None,
+        (DatumType::F32 | DatumType::F16, Some(1)) => None,
         (DatumType::F32, _) => Some(sme_mmm_f32_32x32.name.as_str()),
+        (DatumType::F16, Some(n)) if n < 32 => None,
+        (DatumType::F16, _) => Some(sme_mmm_f32_32x32.name.as_str()),
         _ => None,
     }
 }
@@ -259,6 +281,97 @@ mod tests {
         found
             .close_enough(&expected, Approximation::Approximate)
             .unwrap_or_else(|e| panic!("SME mmm mismatch at k={k}: {e}"));
+    }
+
+    /// bf16 weights and activations: n > 1 picks the BFMOPA packing of the SME tile, m=10 runs
+    /// the live-M shortcut, and the tile matches the f32 product of the bf16 inputs, n=1 included.
+    #[test]
+    fn sme_mmm_bf16_bfmopa() -> TractResult<()> {
+        use crate::frame::mmm::{AsInputValue, FusedSpec};
+        use crate::mmm::Query;
+        use tract_data::internal::*;
+        if !crate::isa::native().has(crate::isa::Isa::Aarch64Sme) {
+            return Ok(());
+        }
+        let dispatch = crate::MmmDispatch::native();
+        let k = 45;
+        for (m, n) in [(150usize, 8usize), (150, 45), (10, 8), (150, 1)] {
+            let query = Query {
+                weight: DatumType::BF16.into(),
+                activation: DatumType::BF16,
+                accumulators: tvec!(DatumType::F32),
+                store: Some(DatumType::F32),
+                allow_extractor: true,
+                m: Some(m),
+                k: Some(k),
+                n: Some(n),
+            };
+            if n > 1 {
+                let (mmm, packing, pe) = dispatch.pick(&query).context("no bf16 x bf16 kernel")?;
+                assert_eq!((mmm.name(), packing), (sme_mmm_f32_32x32.name.as_str(), 2));
+                assert!(pe.is_none());
+            }
+            let (mmm, packing): (&dyn MatMatMul, usize) = (&*sme_mmm_f32_32x32, 2);
+            let a: Vec<f32> = (0..m * k).map(|i| ((i * 7 % 23) as f32 - 11.0) / 8.0).collect();
+            let b: Vec<f32> = (0..k * n).map(|i| ((i * 5 % 13) as f32 - 6.0) / 4.0).collect();
+            let a = tract_ndarray::Array2::from_shape_vec((m, k), a)?.into_tensor();
+            let b = tract_ndarray::Array2::from_shape_vec((k, n), b)?.into_tensor();
+            let (pack_a, pack_b) = &mmm.packings()[packing];
+            let pa = pack_a.prepare_one(&*a.cast_to_dt(DatumType::BF16)?, 1, 0)?;
+            let pb = pack_b.prepare_one(&*b.cast_to_dt(DatumType::BF16)?, 0, 1)?;
+            let mut c = Tensor::zero::<f32>(&[m, n])?;
+            unsafe {
+                let store = mmm.c_view(Some(0), Some(1)).wrap(&mut c.view_mut());
+                mmm.run(
+                    m,
+                    n,
+                    &[
+                        FusedSpec::AddMatMul {
+                            a: AsInputValue::Borrowed(&*pa),
+                            b: AsInputValue::Borrowed(&*pb),
+                            packing,
+                        },
+                        FusedSpec::Store(store),
+                    ],
+                )?;
+            }
+            let expected = a
+                .to_plain_array_view::<f32>()?
+                .into_dimensionality::<tract_ndarray::Ix2>()?
+                .dot(&b.to_plain_array_view::<f32>()?.into_dimensionality::<tract_ndarray::Ix2>()?)
+                .into_tensor();
+            c.close_enough(&expected, Approximation::Close)
+                .with_context(|| format!("m={m} n={n} {}", mmm.name()))?;
+        }
+        Ok(())
+    }
+
+    /// f16 matmuls from 32 columns run on the f16 packing of the SME tile, narrower ones stay off
+    /// it.
+    #[test]
+    fn sme_f16_from_32_columns() -> TractResult<()> {
+        use crate::mmm::Query;
+        use tract_data::internal::*;
+        if !crate::isa::native().has(crate::isa::Isa::Aarch64Sme) {
+            return Ok(());
+        }
+        let dispatch = crate::MmmDispatch::native();
+        for n in [1usize, 8, 31, 32, 512] {
+            let query = Query {
+                weight: DatumType::F16.into(),
+                activation: DatumType::F16,
+                accumulators: tvec!(DatumType::F16, DatumType::F32),
+                store: Some(DatumType::F16),
+                allow_extractor: true,
+                m: Some(4096),
+                k: Some(4096),
+                n: Some(n),
+            };
+            let (mmm, packing, _) = dispatch.pick(&query).context("no f16 kernel")?;
+            let on_sme = (mmm.name(), packing) == (sme_mmm_f32_32x32.name.as_str(), 3);
+            assert_eq!(on_sme, n >= 32, "n={n} picked {}", mmm.name());
+        }
+        Ok(())
     }
 
     #[test]
@@ -340,7 +453,7 @@ mod tests {
             let pb = pack_b.prepare_one(&packed_b, 0, 1).unwrap();
             let mut found = tract_data::internal::Tensor::zero::<f32>(&[n, m]).unwrap();
             unsafe {
-                let c = sme_mmm_f32_32x32.c_view(Some(1), Some(0)).wrap(&found.view_mut());
+                let c = sme_mmm_f32_32x32.c_view(Some(1), Some(0)).wrap(&mut found.view_mut());
                 sme_mmm_f32_32x32
                     .run(
                         m,
@@ -412,7 +525,7 @@ mod tests {
         let bias_t = tract_data::internal::Tensor::from_shape(&[m], &bias).unwrap();
         let cap_t = tract_data::internal::tensor0(cap);
         unsafe {
-            let c = sme_mmm_f32_32x32.c_view(Some(0), Some(1)).wrap(&found.view_mut());
+            let c = sme_mmm_f32_32x32.c_view(Some(0), Some(1)).wrap(&mut found.view_mut());
             let mut ops = vec![FusedSpec::AddMatMul {
                 a: AsInputValue::Borrowed(&*pa),
                 b: AsInputValue::Borrowed(&*pb),
@@ -457,14 +570,21 @@ mod tests {
             return;
         }
         for fuse in [false, true] {
-            for (m, k, n) in
-                [(1usize, 4usize, 32usize), (12, 96, 64), (12, 96, 40), (16, 8, 32), (16, 3, 96)]
-            {
+            for (m, k, n) in [
+                (1usize, 4usize, 32usize),
+                (12, 96, 64),
+                (12, 96, 40),
+                (16, 8, 32),
+                (16, 3, 96),
+                (12, 0, 32),
+            ] {
                 check_live_rows(0, m, k, n, fuse);
             }
         }
         for (m, k, n) in [
             (17usize, 8usize, 32usize),
+            (17, 0, 32),
+            (40, 0, 64),
             (24, 8, 64),
             (32, 8, 32),
             (40, 8, 64),

@@ -1,4 +1,3 @@
-use tract_linalg::Scaler;
 use tract_ndarray::Ix2;
 use tract_num_traits::One;
 
@@ -7,30 +6,76 @@ use super::eval::dequant_inputs;
 use crate::internal::*;
 use crate::ops::einsum::block_quant_aware_input_shape;
 
-#[derive(Debug, Default)]
-pub struct EinSumToPrefixMatmulCtx {
-    pub ensure_strict_matmul_semantic: bool,
+/// What [`rewrite_einsum_to_prefix_matmul`] produces matmuls for, which decides the einsums it
+/// rewrites. A standard matmul carries no compute type, so the serialization targets only take
+/// einsums whose output type is the standard matmul one, and emit `compute_dt: None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PrefixMatMulTarget {
+    /// Lowering for execution: every non-quantized matmul einsum, carrying its resolved compute
+    /// type.
+    #[default]
+    Device,
+    /// A format that writes a standard matmul or falls back to an einsum (NNEF): only einsums
+    /// with an unspecified compute type, so a dump/load cycle keeps it unspecified.
+    StandardMatMulOrEinSum,
+    /// A format with no einsum fallback (tflite): unspecified compute types, or explicit ones
+    /// equal to the standard matmul type of the inputs.
+    StandardMatMulOnly,
 }
 
+/// Rewrites matmul-shaped [`EinSum`](super::EinSum)s as [`PrefixMatMul`]s for `target`. Einsums
+/// the target cannot express are left untouched, so a serializer can still write them as
+/// einsums.
 pub fn rewrite_einsum_to_prefix_matmul(
     model: &mut TypedModel,
-    ensure_strict_matmul_semantic: bool,
+    target: PrefixMatMulTarget,
 ) -> TractResult<()> {
     super::einsum_matmul::merge_consecutive_same_role_axes(model)?;
     super::einsum_matmul::detect_all(model)?;
-    let ctx = EinSumToPrefixMatmulCtx { ensure_strict_matmul_semantic };
-    Rewriter::default().with_rule_for("einsum-to-prefix-matmul", rule).rewrite(&ctx, model)
+    Rewriter::default().with_rule_for("einsum-to-prefix-matmul", rule).rewrite(&target, model)
+}
+
+/// Whether the translation to [`PrefixMatMul`] sets the transpose flag of an interface whose axes are `order`: it
+/// reads the interface as `{prefix}{second}{first}` rather than `{prefix}{first}{second}` when that takes fewer axis
+/// ops. `output` is for the result, which the matmul produces rather than reads. Only reads its arguments, so the
+/// layout planner can ask it how an `EinSum` in a given layout would be translated.
+pub(crate) fn transposed(
+    order: &str,
+    prefix: &str,
+    first: char,
+    second: char,
+    output: bool,
+) -> TractResult<bool> {
+    let ops = |mm: String| -> TractResult<usize> {
+        let expr = if output { format!("{mm}->{order}") } else { format!("{order}->{mm}") };
+        Ok(expr.parse::<AxesMapping>()?.translate_to_axis_ops()?.len())
+    };
+    Ok(ops(format!("{prefix}{first}{second}"))? > ops(format!("{prefix}{second}{first}"))?)
 }
 
 fn rule(
-    ctx: &EinSumToPrefixMatmulCtx,
+    target: &PrefixMatMulTarget,
     model: &TypedModel,
     node: &TypedNode,
     node_name: &str,
     op: &EinSumMatMul,
 ) -> TractResult<Option<TypedModelPatch>> {
     // PrefixMatMul cannot carry the bias and input quantization parameters of a quantized einsum.
-    rule_if!(op.q_params.is_none() && node.inputs.len() == 2);
+    rule_if!(!op.quantized && node.inputs.len() == 2);
+    let facts = model.node_input_facts(node.id)?;
+    let compute_dt = op.effective_compute_dt(&facts)?;
+    if *target != PrefixMatMulTarget::Device {
+        let semantic_dt = matmul_semantic_output_dt(
+            &facts[0].datum_type,
+            facts[0].is_plain(),
+            &facts[1].datum_type,
+            facts[1].is_plain(),
+        );
+        rule_if!(compute_dt == semantic_dt);
+        if *target == PrefixMatMulTarget::StandardMatMulOrEinSum {
+            rule_if!(op.compute_dt.is_none());
+        }
+    }
     let prefix: String = op
         .axes
         .iter_all_axes()
@@ -49,7 +94,7 @@ fn rule(
         format!("{a_order_es}->{a_order_mm}").parse::<AxesMapping>()?.translate_to_axis_ops()?;
     let a_transform_t =
         format!("{a_order_es}->{a_order_mm_t}").parse::<AxesMapping>()?.translate_to_axis_ops()?;
-    let transpose_a = a_transform.len() > a_transform_t.len();
+    let transpose_a = transposed(&a_order_es, &prefix, m, k, false)?;
     let a_transform = if transpose_a { a_transform_t } else { a_transform };
     let name = format!("{node_name}.fix_a");
     for op in a_transform {
@@ -63,7 +108,7 @@ fn rule(
         format!("{b_order_es}->{b_order_mm}").parse::<AxesMapping>()?.translate_to_axis_ops()?;
     let b_transform_t =
         format!("{b_order_es}->{b_order_mm_t}").parse::<AxesMapping>()?.translate_to_axis_ops()?;
-    let transpose_b = b_transform.len() > b_transform_t.len();
+    let transpose_b = transposed(&b_order_es, &prefix, k, n, false)?;
     let b_transform = if transpose_b { b_transform_t } else { b_transform };
     let name = format!("{node_name}.fix_b");
     for op in b_transform {
@@ -77,35 +122,14 @@ fn rule(
         format!("{c_order_mm}->{c_order_es}").parse::<AxesMapping>()?.translate_to_axis_ops()?;
     let c_transform_t =
         format!("{c_order_mm_t}->{c_order_es}").parse::<AxesMapping>()?.translate_to_axis_ops()?;
-    let transpose_c = c_transform.len() > c_transform_t.len();
+    let transpose_c = transposed(&c_order_es, &prefix, m, n, true)?;
     let c_transform = if transpose_c { c_transform_t } else { c_transform };
 
-    let operating_dt = if ctx.ensure_strict_matmul_semantic {
-        let input_facts = model.node_input_facts(node.id)?;
-        let a_dt = input_facts[0].datum_type;
-        let b_dt = input_facts[1].datum_type;
-        let operating_dt = op.operating_dt;
-        let a_plain = input_facts[0].is_plain();
-        let b_plain = input_facts[1].is_plain();
-        let allowed_dt = matmul_semantic_output_dt(&a_dt, a_plain, &b_dt, b_plain);
-
-        ensure!(
-            operating_dt == allowed_dt,
-            format!(
-                "Strict matmul semantic require operating_dt to be {allowed_dt:?} \
-                for (a: {a_dt:?}, b:{b_dt:?}) but got {:?}.",
-                op.operating_dt
-            )
-        );
-
-        None
-    } else {
-        Some(op.operating_dt)
-    };
+    let compute_dt = (*target == PrefixMatMulTarget::Device).then_some(compute_dt);
 
     wire = patch.wire_node(
         node_name,
-        PrefixMatMul { transpose_a, transpose_b, transpose_c, quantize_output: None, operating_dt },
+        PrefixMatMul { transpose_a, transpose_b, transpose_c, compute_dt },
         &wire,
     )?;
 
@@ -135,13 +159,17 @@ fn matmul_semantic_output_dt(
     }
 }
 
+/// Batched matmul over a common prefix of axes, broadcasting unit prefix axes.
+///
+/// `compute_dt` has [`EinSum`](super::EinSum)'s meaning and is also the output type. `None` is
+/// the standard matmul semantics (output in the plain operand's type): it is what
+/// serialization's strict rewrite produces, while lowering for a device sets the resolved type.
 #[derive(Clone, Debug, Copy, PartialEq, Eq)]
 pub struct PrefixMatMul {
     pub transpose_a: bool,
     pub transpose_b: bool,
     pub transpose_c: bool,
-    pub quantize_output: Option<DatumType>,
-    pub operating_dt: Option<DatumType>,
+    pub compute_dt: Option<DatumType>,
 }
 
 impl PrefixMatMul {
@@ -198,8 +226,8 @@ impl Op for PrefixMatMul {
 
     fn info(&self) -> TractResult<Vec<String>> {
         Ok(vec![format!(
-            "transpose_a: {} transpose_b: {} transpose_c: {} q: {:?}",
-            self.transpose_a, self.transpose_b, self.transpose_c, self.quantize_output
+            "transpose_a: {} transpose_b: {} transpose_c: {} compute: {:?}",
+            self.transpose_a, self.transpose_b, self.transpose_c, self.compute_dt
         )])
     }
 
@@ -210,43 +238,26 @@ impl EvalOp for PrefixMatMul {
     op_out_of_plan!();
 
     fn eval(&self, _ctx: &EvalContext, inputs: TVec<TValue>) -> TractResult<TVec<TValue>> {
-        let c_dt = self.operating_dt.unwrap_or_else(|| {
+        let c_dt = self.compute_dt.unwrap_or_else(|| {
             let a_dt = inputs[0].datum_type();
             let b_dt = inputs[1].datum_type();
             matmul_semantic_output_dt(&a_dt, inputs[0].is_plain(), &b_dt, inputs[1].is_plain())
         });
 
-        let inputs = dequant_inputs(c_dt, inputs)?;
+        // f16 and bf16 accumulate in f32 and round once: a sequential half-precision dot
+        // product stops absorbing terms long before the K of a real matmul.
+        let acc_dt = match c_dt {
+            DatumType::F16 | DatumType::BF16 => DatumType::F32,
+            dt => dt,
+        };
+        let inputs = dequant_inputs(acc_dt, inputs)?;
 
         let output_shape = self.output_shape(inputs[0].shape(), inputs[1].shape());
 
-        if let Some(qp) = self.quantize_output {
-            let mut acc = Tensor::zero_dt(i32::datum_type(), &output_shape)?;
-            let mut a_i32 = inputs[0].cast_to::<i32>()?.into_owned();
-            a_i32
-                .try_as_plain_ram_mut()?
-                .as_slice_mut::<i32>()?
-                .iter_mut()
-                .for_each(|x| *x -= inputs[0].datum_type().zp_scale().0);
-            let mut b_i32 = inputs[1].cast_to::<i32>()?.into_owned();
-            b_i32
-                .try_as_plain_ram_mut()?
-                .as_slice_mut::<i32>()?
-                .iter_mut()
-                .for_each(|x| *x -= inputs[1].datum_type().zp_scale().0);
-            self.mm::<i32>(&mut acc, &a_i32, &b_i32)?;
-            let scale = inputs[0].datum_type().zp_scale().1 * inputs[1].datum_type().zp_scale().1
-                / qp.zp_scale().1;
-            let scaler = Scaler::new(scale, tract_linalg::mmm::RoundingPolicy::Even);
-            acc.to_plain_array_view_mut::<i32>()?.iter_mut().for_each(|x| *x = *x * scaler);
-            let mut c: Tensor = acc.cast_to_dt(qp.unquantized())?.into_owned();
-            unsafe { c.set_datum_type(qp) };
-            Ok(tvec!(c.into_tvalue()))
-        } else {
-            let mut c = Tensor::zero_dt(c_dt, &output_shape)?;
-            dispatch_floatlike!(Self::mm(c_dt)(self, &mut c, &inputs[0], &inputs[1]))?;
-            Ok(tvec!(c.into_tvalue()))
-        }
+        let mut c = Tensor::zero_dt(acc_dt, &output_shape)?;
+        dispatch_floatlike!(Self::mm(acc_dt)(self, &mut c, &inputs[0], &inputs[1]))?;
+        let c = if acc_dt == c_dt { c } else { c.cast_to_dt(c_dt)?.into_owned() };
+        Ok(tvec!(c.into_tvalue()))
     }
 }
 
@@ -257,7 +268,7 @@ impl TypedOp for PrefixMatMul {
         };
         let a_shape = block_quant_aware_input_shape(a)?;
         let b_shape = block_quant_aware_input_shape(b)?;
-        let dt = self.quantize_output.or(self.operating_dt).unwrap_or(matmul_semantic_output_dt(
+        let dt = self.compute_dt.unwrap_or(matmul_semantic_output_dt(
             &a.datum_type,
             a.is_plain(),
             &b.datum_type,
@@ -370,7 +381,7 @@ mod test {
             let sb = model.add_source("b", f32::fact(self.b.shape()))?;
             let einsum = model.wire_node(
                 "einsum",
-                EinSum::new(self.expr.parse().unwrap(), f32::datum_type()),
+                EinSum::with_default_compute(self.expr.parse().unwrap(), f32::datum_type()),
                 &[sa, sb],
             )?;
             model.select_output_outlets(&einsum)?;
@@ -378,7 +389,10 @@ mod test {
             let b = self.b.clone().into_tvalue();
             let inputs = tvec!(a, b);
             let reference = TypedRunnableModel::new(model.clone())?.run(inputs.clone())?.remove(0);
-            rewrite_einsum_to_prefix_matmul(&mut model, true)?;
+            rewrite_einsum_to_prefix_matmul(
+                &mut model,
+                PrefixMatMulTarget::StandardMatMulOrEinSum,
+            )?;
             assert!(model.nodes.iter().all(|n| !n.op_is::<EinSum>()));
             let test = TypedRunnableModel::new(model)?.run(inputs)?.remove(0);
             reference.close_enough(&test, true)
@@ -544,12 +558,45 @@ mod test {
     }
 
     #[test]
+    fn bf16_accumulates_in_f32() -> TractResult<()> {
+        let k = 4096;
+        let a = Tensor::from_shape(&[1, k], &vec![bf16::ONE; k])?;
+        let b = Tensor::from_shape(&[k, 1], &vec![bf16::ONE; k])?;
+        let op = PrefixMatMul {
+            transpose_a: false,
+            transpose_b: false,
+            transpose_c: false,
+            compute_dt: Some(DatumType::BF16),
+        };
+        let c = args_1!(op.eval(&EvalContext::out_of_plan(), tvec!(a.into(), b.into()))?);
+        assert_eq!(c.into_tensor(), tensor2(&[[bf16::from_f32(k as f32)]]));
+        Ok(())
+    }
+
+    #[test]
+    fn f16_accumulates_in_f32() -> TractResult<()> {
+        let k = 4096;
+        let a = Tensor::from_shape(&[1, k], &vec![f16::ONE; k])?;
+        let b = Tensor::from_shape(&[k, 1], &vec![f16::ONE; k])?;
+        let op = PrefixMatMul {
+            transpose_a: false,
+            transpose_b: false,
+            transpose_c: false,
+            compute_dt: Some(DatumType::F16),
+        };
+        let c = args_1!(op.eval(&EvalContext::out_of_plan(), tvec!(a.into(), b.into()))?);
+        assert_eq!(c.into_tensor(), tensor2(&[[f16::from_f32(k as f32)]]));
+        Ok(())
+    }
+
+    #[test]
     fn q() -> TractResult<()> {
         let qp = QParams::ZpScale { zero_point: 0, scale: 0.1 };
         let op = EinSum {
             axes: "mk,kn,m,,,,,,->mn".parse()?,
-            operating_dt: i32::datum_type(),
-            q_params: Some(DatumType::QI8(qp)),
+            compute_dt: Some(i32::datum_type()),
+            out_dt: DatumType::QI8(qp),
+            quantized: true,
         };
         let mut model = TypedModelPatch::default();
         let inputs = [
@@ -565,7 +612,7 @@ mod test {
         ];
         let wire = model.wire_node("einsum", op.clone(), &inputs)?;
         model.select_output_outlets(&wire)?;
-        rewrite_einsum_to_prefix_matmul(&mut model, true)?;
+        rewrite_einsum_to_prefix_matmul(&mut model, PrefixMatMulTarget::StandardMatMulOrEinSum)?;
         assert!(model.nodes.iter().all(|n| !n.op_is::<EinSum>()));
         Ok(())
     }

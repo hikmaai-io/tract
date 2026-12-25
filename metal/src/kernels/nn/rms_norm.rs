@@ -1,4 +1,5 @@
 use crate::encoder::EncoderExt;
+use crate::kernels::is_metal_bf16;
 use crate::kernels::utils;
 use crate::{LibraryName, MetalStream};
 use metal::MTLSize;
@@ -10,7 +11,7 @@ pub struct RmsNorm;
 
 impl RmsNorm {
     pub fn is_supported_dt(dt: DatumType) -> bool {
-        matches!(dt, DatumType::F32 | DatumType::F16)
+        matches!(dt, DatumType::F32 | DatumType::F16) || is_metal_bf16(dt)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -21,20 +22,31 @@ impl RmsNorm {
         is_l4: bool,
         scaled: bool,
         with_residual: bool,
-        round_scale_f16: bool,
+        round_scale: Option<DatumType>,
     ) -> TractResult<String> {
         ensure!(Self::is_supported_dt(in_dt), "Unsupported dt {:?} for metal rmsop", in_dt);
         ensure!(Self::is_supported_dt(out_dt), "Unsupported out dt {:?} for metal rmsop", out_dt);
+        ensure!(
+            !matches!(
+                (in_dt, out_dt),
+                (DatumType::F16, DatumType::BF16) | (DatumType::BF16, DatumType::F16)
+            ),
+            "No metal rmsop between f16 and bf16"
+        );
         let iname = DeviceTensor::tname(in_dt)?;
         let oname = DeviceTensor::tname(out_dt)?;
-        ensure!(!round_scale_f16 || scaled, "round_scale_f16 requires a scale");
-        let variant = match (scaled, with_residual, round_scale_f16) {
-            (true, true, false) => "rms_norm_scaled_add",
-            (true, true, true) => "rms_norm_scaled_r16_add",
-            (true, false, false) => "rms_norm_scaled",
-            (true, false, true) => "rms_norm_scaled_r16",
-            (false, true, _) => "rms_norm_add",
-            (false, false, _) => "rms_norm",
+        ensure!(round_scale.is_none() || scaled, "round_scale requires a scale");
+        let round = match round_scale {
+            None => "",
+            Some(DatumType::F16) => "_r16",
+            Some(DatumType::BF16) => "_rb16",
+            Some(dt) => bail!("Unsupported scale rounding {dt:?} for metal rmsop"),
+        };
+        let variant = match (scaled, with_residual) {
+            (true, true) => format!("rms_norm_scaled{round}_add"),
+            (true, false) => format!("rms_norm_scaled{round}"),
+            (false, true) => "rms_norm_add".to_string(),
+            (false, false) => "rms_norm".to_string(),
         };
         if !is_l4 {
             Ok(format!("nn_ops::{variant}_nd3_{iname}_{oname}"))
@@ -54,7 +66,7 @@ impl RmsNorm {
     ) -> TractResult<DeviceTensor> {
         let out_dt = out_dt.unwrap_or(input.datum_type());
         let output = unsafe { DeviceTensor::uninitialized_dt(out_dt, input.shape())? };
-        self.dispatch_eval(stream, input, None, scale, false, axis, eps, &output, None)?;
+        self.dispatch_eval(stream, input, None, scale, None, axis, eps, &output, None)?;
         stream.wait_until_completed()?;
         Ok(output)
     }
@@ -70,7 +82,7 @@ impl RmsNorm {
         input: &DeviceTensor,
         residual: Option<&DeviceTensor>,
         scale: Option<&DeviceTensor>,
-        round_scale_f16: bool,
+        round_scale: Option<DatumType>,
         axis: usize,
         eps: &Tensor,
         output: &DeviceTensor,
@@ -108,7 +120,7 @@ impl RmsNorm {
                     true,
                     scale.is_some(),
                     residual.is_some(),
-                    round_scale_f16,
+                    round_scale,
                 )?,
             )?;
 
@@ -180,7 +192,7 @@ impl RmsNorm {
                     false,
                     scale.is_some(),
                     residual.is_some(),
-                    round_scale_f16,
+                    round_scale,
                 )?,
             )?;
 
@@ -233,7 +245,7 @@ pub fn metal_rms_norm_dispatch(
     input: &DeviceTensor,
     residual: Option<&DeviceTensor>,
     scale: Option<&DeviceTensor>,
-    round_scale_f16: bool,
+    round_scale: Option<DatumType>,
     axis: usize,
     eps: &Tensor,
     output: &DeviceTensor,
@@ -245,7 +257,7 @@ pub fn metal_rms_norm_dispatch(
             input,
             residual,
             scale,
-            round_scale_f16,
+            round_scale,
             axis,
             eps,
             output,
@@ -262,7 +274,7 @@ crate::register_metal_op!(tract_transformers::ops::rms_norm::RmsNorm, |source, n
         false,
         false,
         None,
-        false,
+        None,
         "Metal",
         metal_rms_norm_dispatch,
     ))))
@@ -273,14 +285,17 @@ crate::register_metal_op!(tract_core::ops::nn::ScaledRmsNorm, |source, node, op|
     rule_if!(RmsNorm::is_supported_dt(input_facts[0].datum_type));
     rule_if!(op.out_dt.map(RmsNorm::is_supported_dt).unwrap_or(true));
     rule_if!(input_facts[1].datum_type == DatumType::F32);
-    rule_if!(op.scale_dt.is_none_or(|dt| matches!(dt, DatumType::F16 | DatumType::F32)));
+    rule_if!(
+        op.scale_dt
+            .is_none_or(|dt| matches!(dt, DatumType::F16 | DatumType::F32) || is_metal_bf16(dt))
+    );
     Ok(Some(Box::new(tract_gpu::ops::rms_norm::GpuRmsNorm::new(
         op.axis,
         op.eps.clone(),
         true,
         false,
         op.out_dt,
-        op.scale_dt == Some(DatumType::F16),
+        op.scale_dt.filter(|dt| *dt != DatumType::F32),
         "Metal",
         metal_rms_norm_dispatch,
     ))))
@@ -399,7 +414,7 @@ mod tests {
                 &input_m,
                 None,
                 Some(&scale_m),
-                scale_dt == Some(DatumType::F16),
+                scale_dt.filter(|dt| *dt != DatumType::F32),
                 axis,
                 &eps,
                 &output_m,
@@ -409,8 +424,13 @@ mod tests {
             let metal_output = output_m.to_host()?.into_tensor();
 
             ensure!(metal_output.datum_type() == out_dt);
+            let approx = if out_dt == DatumType::BF16 {
+                Approximation::VeryApproximate
+            } else {
+                Approximation::Approximate
+            };
             cpu_output
-                .close_enough(&metal_output, Approximation::Approximate)
+                .close_enough(&metal_output, approx)
                 .with_context(|| format!("Cpu: {cpu_output:?}, Metal: {metal_output:?}"))?;
             Ok(())
         })
@@ -427,6 +447,18 @@ mod tests {
                 scaled_test_case::<f16>(shape, axis, DatumType::F16, scale_dt)?;
                 scaled_test_case::<f16>(shape, axis, DatumType::F32, scale_dt)?;
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_rms_scaled_round_bf16() -> TractResult<()> {
+        if !crate::metal_supports_bf16() {
+            return Ok(());
+        }
+        for (shape, axis) in [(&[6usize, 8][..], 1), (&[6, 9][..], 1), (&[8, 5][..], 0)] {
+            scaled_test_case::<f32>(shape, axis, DatumType::F32, Some(DatumType::BF16))?;
+            scaled_test_case::<f32>(shape, axis, DatumType::BF16, Some(DatumType::BF16))?;
         }
         Ok(())
     }

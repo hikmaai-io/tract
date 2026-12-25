@@ -1,7 +1,9 @@
 use cudarc::driver::LaunchConfig;
 use tract_core::internal::*;
+use tract_core::ops::nn::ClampedSwiGlu;
 use tract_core::tract_linalg::WeightType;
 use tract_core::tract_linalg::block_quant::BlockQuantFact;
+use tract_gpu::ops::clamped_swiglu::GpuClampedSwiGlu;
 use tract_gpu::ops::routing::FusePairPolicy;
 use tract_gpu::ops::routing::GpuRouteSelect;
 use tract_gpu::ops::routing::GpuRoutedCombine;
@@ -93,6 +95,7 @@ const CUDA_ROUTING_KERNELS: RoutingKernels = RoutingKernels {
     combine: |values, weights, k, out| {
         crate::with_cuda_stream(|s| combine(s, values, weights, k, out))
     },
+    combine_bf16: || true,
 };
 
 crate::register_cuda_op!(RouteSelect, |source, node, op| {
@@ -105,13 +108,68 @@ crate::register_cuda_op!(RoutedCombine, |source, node, op| {
         .map(|op| Box::new(op) as _))
 });
 
+fn clamped_swiglu(
+    stream: &TractCudaStream,
+    gate: &DeviceTensor,
+    up: &DeviceTensor,
+    alpha: f32,
+    limit: f32,
+    out: &DeviceTensor,
+) -> TractResult<()> {
+    ensure!(up.datum_type() == gate.datum_type() && up.shape() == gate.shape());
+    ensure!(out.datum_type() == DatumType::F32 && out.shape() == gate.shape());
+    let name = format!("clamped_swiglu_{}", DeviceTensor::tname(gate.datum_type())?);
+    let func = cuda_context().load_pipeline(LibraryName::Routing, name)?;
+    let views = [gate, up, out].map(get_cuda_view);
+    let mut args = TractLaunchArgs::new(stream, &func);
+    for view in &views {
+        args.push_view(view);
+    }
+    args.push::<f32>(alpha);
+    args.push::<f32>(limit);
+    args.push::<i64>(out.len() as i64);
+    args.launch(LaunchConfig {
+        grid_dim: (out.len().div_ceil(256).max(1) as u32, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    })
+}
+
+crate::register_cuda_op!(ClampedSwiGlu, |source, node, op| {
+    let facts = source.node_input_facts(node.id)?;
+    Ok(GpuClampedSwiGlu::from_tract_core(
+        op,
+        &facts,
+        "Cuda",
+        |gate, up, alpha, limit, out| {
+            crate::with_cuda_stream(|s| clamped_swiglu(s, gate, up, alpha, limit, out))
+        },
+        |dt| matches!(dt, DatumType::F32 | DatumType::F16 | DatumType::BF16),
+    )
+    .map(|op| Box::new(op) as _))
+});
+
 const ROUTED_WARPS: u32 = 4;
 const ROUTED_ROWS: usize = 4;
 
-/// The expert weights the routed kernels read: a [`GpuWeightFormat`], `[E, N, K]`. Each format
-/// has its kernels in `routing.cu`, named by [`GpuWeightFormat::name`].
+/// The expert weights the routed kernels read: `[E, N, K]` in a format [`has_routed_kernels`].
 fn supports(weights: &TypedFact) -> bool {
-    weights.rank() == 3 && GpuWeightFormat::of_fact(weights).is_some()
+    weights.rank() == 3 && GpuWeightFormat::of_fact(weights).is_some_and(has_routed_kernels)
+}
+
+/// Whether `routing.cu` has kernels for `format`, named by [`GpuWeightFormat::name`].
+fn has_routed_kernels(format: GpuWeightFormat) -> bool {
+    match format {
+        GpuWeightFormat::Q40
+        | GpuWeightFormat::Q20T
+        | GpuWeightFormat::F16
+        | GpuWeightFormat::BF16
+        | GpuWeightFormat::F32 => true,
+        GpuWeightFormat::Q80
+        | GpuWeightFormat::Q4K
+        | GpuWeightFormat::Q5K
+        | GpuWeightFormat::Q6K => false,
+    }
 }
 
 /// The format of these weights.

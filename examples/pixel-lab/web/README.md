@@ -6,14 +6,21 @@ leaves the machine.
 
 ## How it works
 
-The page offers MediaPipe, PP-HumanSegV2, webcam MODNet, five Longpipe landscape mattes, and RVM
-in fp16 and fp32. MediaPipe and the fp32 RVM are fetched from Hugging Face. The others are written
-into `dist/models` when the site is built, then kept in the browser's cache:
+The page offers MediaPipe, MediaPipe multiclass, PP-HumanSegV2, webcam MODNet, five Longpipe
+landscape mattes, and RVM in fp16 and fp32. MediaPipe Selfie and the fp32 RVM are fetched from
+Hugging Face. The others are written into `dist/models` when the site is built, then kept in the
+browser's cache:
 
 - MediaPipe Selfie Segmentation (0.5 MB), fast, as its
   [square](https://huggingface.co/onnx-community/mediapipe_selfie_segmentation) (256 × 256 mask)
   and [landscape](https://huggingface.co/onnx-community/mediapipe_selfie_segmentation_landscape)
   (256 × 144 mask) models. The page lists the one whose shape matches the capture size.
+- [MediaPipe multiclass](https://ai.google.dev/edge/mediapipe/solutions/vision/image_segmenter#multiclass-model)
+  (16.3 MB, 256 × 256 mask), a closer outline than the Selfie model, and slower. It splits a frame
+  into background, hair, body skin, face skin, clothes and others. The mask is everything that is not
+  background. The frame is stretched to the square, as MediaPipe does, so it is listed for every
+  capture size. Google publishes a TFLite file. `prepare-models.py` downloads it and
+  `selfie_multiclass.py` writes it as ONNX, with the softmax and the background class in the graph.
 - [PP-HumanSegV2](https://github.com/PaddlePaddle/PaddleSeg) Lite (3.7 MB), the 256 × 144 person
   channel, shown for a 16:9 capture. That sliced ONNX is not published upstream, so
   `prepare-models.py` downloads it from tract-test-assets while the site is built.
@@ -36,8 +43,8 @@ Both RVM files read the camera frame at the capture size. The downsample ratio i
 at scale 1. The page shows that factor for the capture size, as `R=0.4` or `R=1.0`, and does not
 offer another. The mask stays the camera size.
 
-MediaPipe, PP-HumanSegV2, and MODNet are Apache 2.0. Longpipe is MIT. `site/models.mjs` lists every
-entry with its source, size and input normalization.
+The MediaPipe models, PP-HumanSegV2, and MODNet are Apache 2.0. Longpipe is MIT. `site/models.mjs`
+lists every entry with its source, size and input normalization.
 
 `?deskmem=640x360` plays `vcd-seated.mp4` from the page directory instead of opening the camera.
 The recording is not in the repository. Stop clears that source, so the next Start can load it
@@ -75,9 +82,10 @@ The mask controls sit under the view picker. “Smooth mask edges” is on by de
 it softens the mask and pulls the edge onto the camera image whether or not the mask moves.
 “Hold uncertain mask” is on by default for the single-frame models, and hidden for RVM. Once per new
 mask, at the mask's resolution, each new score is mixed toward the previous blended score by how
-close it sits to one half. A sure 0 or 1 replaces that history. A score near one half keeps most of
-it. The picture then shows background at or below 0.1 and solid person at or above 0.7. The next
-mask blends against the mix, before that picture step. “Smooth mask edges” is the separate step
+close it sits to one half. A sure 0 or 1 replaces that history. A score of one half keeps 70%
+of it. The picture then runs the mix through a smooth step, background below 0.225 and solid person
+above 0.685, so a score crossing a threshold does not pop. The next mask blends against the mix,
+before that picture step. “Smooth mask edges” is the separate step
 that feathers the outline onto the camera picture. It does not remember the previous frame. The first mask passes through. Turning the hold off
 forgets the previous mask. RVM already carries a recurrent state, so the blend is not applied to it.
 “Move the mask with the camera” is off unless the visitor turns it on. While it is off, the

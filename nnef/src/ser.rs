@@ -8,7 +8,10 @@ use tract_itertools::Itertools;
 
 pub fn rewrite_model(model: &mut TypedModel) -> TractResult<()> {
     model.prop_consts()?;
-    tract_core::ops::einsum::prefix_matmul::rewrite_einsum_to_prefix_matmul(model, true)?;
+    tract_core::ops::einsum::prefix_matmul::rewrite_einsum_to_prefix_matmul(
+        model,
+        tract_core::ops::einsum::prefix_matmul::PrefixMatMulTarget::StandardMatMulOrEinSum,
+    )?;
     Rewriter::default()
         .with_rule_for(
             "rewrite_block_quant_const_to_scalar",
@@ -434,6 +437,11 @@ impl<'a> IntoAst<'a> {
                     Self::dump_rec_tensor(&tensor.to_plain_array_view::<f16>()?, |f| numeric(f))
                         .into();
                 return Ok(invocation("tract_core_cast", &[array], &[("to", string("f16"))]));
+            } else if have_tract_core && tensor.datum_type() == DatumType::BF16 {
+                let array =
+                    Self::dump_rec_tensor(&tensor.to_plain_array_view::<bf16>()?, |f| numeric(f))
+                        .into();
+                return Ok(invocation("tract_core_cast", &[array], &[("to", string("bf16"))]));
             } else if have_tract_core
                 && tensor.datum_type().is_integer()
                 && let Ok(value) = tensor.cast_to::<i64>()

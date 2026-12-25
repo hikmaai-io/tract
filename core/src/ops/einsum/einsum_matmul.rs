@@ -199,8 +199,7 @@ fn merge_same_role_axes_rule(
         for &drop in &drop_set {
             new_axes = new_axes.remove_axis(drop)?;
         }
-        let new_op =
-            EinSum { axes: new_axes, operating_dt: op.operating_dt, q_params: op.q_params };
+        let new_op = EinSum { axes: new_axes, ..op.clone() };
         let mut result = patch.wire_node(node_name, new_op, &wires)?;
 
         // Reshape output to split the merged axis back
@@ -461,7 +460,7 @@ impl Debug for EinSumMatMul {
             f,
             "EinsumMatMul: {} {:?} m: {}={}; k: {}={}; n: {}={}",
             self.op.axes,
-            self.op.operating_dt,
+            self.op.compute_dt_display(),
             self.m_axis,
             self.m,
             self.k_axis,
@@ -506,17 +505,42 @@ impl TypedOp for EinSumMatMul {
     ) -> TractResult<Option<TypedModelPatch>> {
         // deal with parametric quantization extra inputs
         if node.inputs.len() == 9 {
-            ensure!(self.op.q_params.is_some());
+            ensure!(self.op.quantized);
             return dequant(model, node, self).map(Some);
         }
         ensure!(node.inputs.len() == 2);
         let (a, b) = model.node_input_facts(node.id)?.into_iter().collect_tuple().unwrap();
+        let both_bf16 = a.datum_type == DatumType::BF16 && b.datum_type == DatumType::BF16;
+        let bf16_dot = both_bf16 && bf16_runnable(DatumType::BF16);
+        let bf16_weights = |w: &TypedFact, x: &TypedFact| {
+            w.datum_type == DatumType::BF16
+                && w.konst.is_some()
+                && x.konst.is_none()
+                && !bf16_dot
+                && bf16_runnable(f32::datum_type())
+        };
+        let compute_dt = self.op.effective_compute_dt(&[a, b])?;
+        let bf16_wired = compute_dt == f32::datum_type()
+            && (bf16_dot
+                || (bf16_weights(a, b) && b.datum_type == f32::datum_type())
+                || (bf16_weights(b, a) && a.datum_type == f32::datum_type()));
+        if (a.datum_type == DatumType::BF16 || b.datum_type == DatumType::BF16) && !bf16_wired {
+            let mut f32_op = self.clone();
+            f32_op.op.compute_dt = Some(f32::datum_type());
+            f32_op.op.out_dt = f32::datum_type();
+            let keep = [bf16_dot || bf16_weights(a, b), bf16_dot || bf16_weights(b, a)];
+            return crate::ops::cast::wire_bf16_through_f32(model, node, f32_op, &keep).map(Some);
+        }
         // at this stage a and b must NOT be packed yet. if they are exotic, we can assume it's just compression
         let must_transpose = if let Some(of) = a.exotic_fact() {
             ensure!(of.is::<BlockQuantFact>());
             false
         } else if let Some(of) = b.exotic_fact() {
             ensure!(of.is::<BlockQuantFact>());
+            true
+        } else if a.datum_type == DatumType::BF16 && !both_bf16 {
+            false
+        } else if b.datum_type == DatumType::BF16 && !both_bf16 {
             true
         } else if self.m == self.n {
             // Either side fits the kernel equally, so keep the constant on A: it
@@ -532,6 +556,7 @@ impl TypedOp for EinSumMatMul {
         };
         if must_transpose {
             let mut op = self.clone();
+            op.op.compute_dt = Some(compute_dt);
             op.op.axes.iter_all_axes_mut().for_each(|axis| axis.inputs.swap(0, 1));
             std::mem::swap(&mut op.m_axis, &mut op.n_axis);
             std::mem::swap(&mut op.m, &mut op.n);
@@ -554,17 +579,24 @@ impl TypedOp for EinSumMatMul {
     as_op!();
 }
 
-pub(crate) fn detect_rule(
-    _ctx: &(),
-    model: &TypedModel,
-    node: &TypedNode,
-    _name: &str,
-    op: &EinSum,
-) -> TractResult<Option<TypedModelPatch>> {
-    rule_if!(node.inputs.len() == (2 + op.q_params.is_some() as usize * 7));
-    let input_facts = model.node_input_facts(node.id)?;
-    let input_shapes = op.actual_input_shapes_from_facts(&input_facts)?;
-    let output_shape = super::eval::output_shape(&op.axes, &input_shapes)?;
+/// What [`detect_rule`] makes of an `EinSum` with these input and output shapes: a matmul with its `m`, `k` and `n`
+/// axes, a matmul once its several `k` axes are regrouped or a missing `k`, `m` or `n` axis is injected, or not a
+/// matmul. Only reads the op, so the layout planner can ask it about an `EinSum` it does not rewrite.
+pub(crate) enum MatMulRoles<'a> {
+    MatMul { m: &'a Axis, k: &'a Axis, n: &'a Axis },
+    RegroupK(TVec<&'a Axis>),
+    InjectK,
+    InjectMOrN { n: bool },
+    NotAMatMul,
+}
+
+/// The [`MatMulRoles`] of `op` for these input and output shapes.
+pub(crate) fn matmul_roles<'a>(
+    op: &'a EinSum,
+    input_shapes: &[impl AsRef<[TDim]>],
+    output_shape: &[TDim],
+) -> MatMulRoles<'a> {
+    let input_shapes: Vec<&[TDim]> = input_shapes.iter().map(|s| s.as_ref()).collect();
     let k_axes: TVec<&Axis> = op
         .axes
         .iter_all_axes()
@@ -581,11 +613,11 @@ pub(crate) fn detect_rule(
         .collect::<TVec<_>>();
 
     let k_axis = if non_trivial_k_axis.len() > 1 {
-        return regroup_k_axes(op, model, node, non_trivial_k_axis);
+        return MatMulRoles::RegroupK(non_trivial_k_axis);
     } else {
         non_trivial_k_axis.first().or_else(|| k_axes.first()).copied()
     };
-    let Some(k_axis) = k_axis else { return inject_k_axis(op, model, node).map(Some) };
+    let Some(k_axis) = k_axis else { return MatMulRoles::InjectK };
 
     let mut possible_m_axes: Vec<_> = op
         .axes
@@ -607,9 +639,7 @@ pub(crate) fn detect_rule(
         .into_iter()
         .max_by_key(|a| input_shapes[0][a.inputs[0][0]].as_i64().unwrap_or(i64::MAX));
 
-    let Some(m_axis) = m_axis else {
-        return inject_m_or_n_axis(op, model, node, false).map(Some);
-    };
+    let Some(m_axis) = m_axis else { return MatMulRoles::InjectMOrN { n: false } };
 
     let n_axis = op
         .axes
@@ -621,9 +651,7 @@ pub(crate) fn detect_rule(
                 && *a != m_axis
         })
         .max_by_key(|a| input_shapes[1][a.inputs[1][0]].as_i64().unwrap_or(i64::MAX));
-    let Some(n_axis) = n_axis else {
-        return inject_m_or_n_axis(op, model, node, true).map(Some);
-    };
+    let Some(n_axis) = n_axis else { return MatMulRoles::InjectMOrN { n: true } };
     for axis in op.axes.iter_all_axes() {
         let one = TDim::one();
         let in_left =
@@ -632,13 +660,30 @@ pub(crate) fn detect_rule(
             axis.inputs[1].first().map(|pos| &input_shapes[1][*pos]).unwrap_or(&one) != &one;
         let in_out = axis.outputs[0].first().map(|pos| &output_shape[*pos]).unwrap_or(&one) != &one;
         if (in_left ^ in_right) && !in_out {
-            return Ok(None);
-            // return Ok(AxesOrPatch::NotAMatMul(
-            //     "non trivial single-side disappearing axis",
-            //     vec![axis],
-            // ));
+            return MatMulRoles::NotAMatMul;
         }
     }
+    MatMulRoles::MatMul { m: m_axis, k: k_axis, n: n_axis }
+}
+
+pub(crate) fn detect_rule(
+    _ctx: &(),
+    model: &TypedModel,
+    node: &TypedNode,
+    _name: &str,
+    op: &EinSum,
+) -> TractResult<Option<TypedModelPatch>> {
+    rule_if!(node.inputs.len() == (2 + op.quantized as usize * 7));
+    let input_facts = model.node_input_facts(node.id)?;
+    let input_shapes = op.actual_input_shapes_from_facts(&input_facts)?;
+    let output_shape = super::eval::output_shape(&op.axes, &input_shapes)?;
+    let (m_axis, k_axis, n_axis) = match matmul_roles(op, &input_shapes, &output_shape) {
+        MatMulRoles::MatMul { m, k, n } => (m, k, n),
+        MatMulRoles::RegroupK(k_axes) => return regroup_k_axes(op, model, node, k_axes),
+        MatMulRoles::InjectK => return inject_k_axis(op, model, node).map(Some),
+        MatMulRoles::InjectMOrN { n } => return inject_m_or_n_axis(op, model, node, n).map(Some),
+        MatMulRoles::NotAMatMul => return Ok(None),
+    };
     let m = input_shapes[0][m_axis.inputs[0][0]].clone();
     let k = input_shapes[0][k_axis.inputs[0][0]].clone();
     let n = input_shapes[1][n_axis.inputs[1][0]].clone();
@@ -820,6 +865,7 @@ fn dequant(
 ) -> TractResult<TypedModelPatch> {
     let name = &node.name;
     let mut patch = TypedModelPatch::new("Dequantizing einsum");
+    let compute_dt = op.op.effective_compute_dt(&model.node_input_facts(node.id)?)?;
 
     let k_axis = op.k_axis();
 
@@ -843,11 +889,7 @@ fn dequant(
 
     let mut output = patch.wire_node(
         &node.name,
-        EinSum {
-            q_params: None,
-            axes: op.axes.extract_sub_mapping(&[0, 1], &[0])?,
-            operating_dt: op.operating_dt,
-        },
+        EinSum::new(op.axes.extract_sub_mapping(&[0, 1], &[0])?, compute_dt),
         &[a, b],
     )?;
 
@@ -869,7 +911,7 @@ fn dequant(
     let k = model.outlet_fact(node.inputs[0])?.shape[k_axis.inputs[0][0]].clone();
     let output = compensate_zero_points(&mut patch, name, output[0], k, a0, b0, sum_a[0], sum_b[0])
         .context("Zero point compensation")?;
-    let output = requant(&mut patch, name, output, op.q_params.unwrap(), abc_scale, c0)?;
+    let output = requant(&mut patch, name, output, op.out_dt, abc_scale, c0)?;
     patch.shunt_outside(model, node.id.into(), output)?;
     Ok(patch)
 }
@@ -1027,4 +1069,28 @@ fn optimized_mat_mul(
     let output = patch.wire_node(name, opt, &[pa, pb])?[0];
     patch.shunt_outside(model, node.id.into(), output)?;
     Ok(Some(patch))
+}
+
+/// Whether bf16 weights should meet `activation` activations without a cast. Against f32 ones
+/// (through a panel extractor), any suitable kernel will do, so constant bf16 weights can stay
+/// bf16. Against bf16 ones, a platform tier must prefer a bf16 kernel: a host whose bf16
+/// kernels lose to its f32 matrix units keeps casting both operands to f32.
+fn bf16_runnable(activation: DatumType) -> bool {
+    let query = tract_linalg::mmm::Query {
+        weight: DatumType::BF16.into(),
+        activation,
+        accumulators: tvec!(f32::datum_type()),
+        store: Some(f32::datum_type()),
+        allow_extractor: true,
+        m: None,
+        k: None,
+        n: None,
+    };
+    let dispatch = tract_linalg::MmmDispatch::native();
+    let suitable = dispatch.suitable(&query);
+    if activation == DatumType::BF16 {
+        dispatch.preferred(&query, &suitable).is_some()
+    } else {
+        !suitable.is_empty()
+    }
 }

@@ -214,7 +214,7 @@ template <typename F, typename Op, typename IdxT>
     if (nthreads <= tpsg) {
         auto acc = op.simd_reduce(partial_acc, reduce_dim);
         if (tiisg == 0) {
-            output[out_idx] = acc;
+            output[out_idx] = F(acc);
         }
         return;
     }
@@ -235,7 +235,7 @@ template <typename F, typename Op, typename IdxT>
         }
         auto total = op.simd_reduce(acc, reduce_dim);
         if (tiisg == 0) {
-            output[out_idx] = total;
+            output[out_idx] = F(total);
         }
     }
 }
@@ -263,6 +263,36 @@ INSTANTIATE_REDUCE(prod, Prod, f32, float)
 INSTANTIATE_REDUCE(prod, Prod, f16, half)
 INSTANTIATE_REDUCE(all, All, bool, char)
 INSTANTIATE_REDUCE(any, Any, bool, char)
+
+#if __METAL_VERSION__ >= 310
+// simd reductions take no `bfloat`: bf16 reduces with the f32 op, widening each element.
+template <typename Op> struct BF16In {
+    typedef typename Op::acc_t acc_t;
+
+    acc_t simd_reduce(acc_t val, size_t reduce_dim) { return Op().simd_reduce(val, reduce_dim); }
+
+    acc_t simd_accumulate(acc_t val) { return Op().simd_accumulate(val); }
+
+    acc_t combine(acc_t a, acc_t b) { return Op().combine(a, b); }
+
+    static constexpr constant acc_t init = Op::init;
+
+    acc_t operator()(acc_t acc, bfloat a) { return Op()(acc, static_cast<float>(a)); }
+};
+
+#define INSTANTIATE_REDUCE_BF16(name, op)                                      \
+    template [[host_name("nn_ops::reduce_" #name "_nd3_bf16")]] [[kernel]]      \
+    reduce_nd3_t reduce_nd3<bfloat, BF16In<op<float>>, uint>;                  \
+    template [[host_name("nn_ops::reduce_" #name "_nd3_bf16_large")]] [[kernel]] \
+    reduce_nd3_t reduce_nd3<bfloat, BF16In<op<float>>, size_t>;
+
+INSTANTIATE_REDUCE_BF16(mean, Mean)
+INSTANTIATE_REDUCE_BF16(mean_of_squares, MeanOfSquares)
+INSTANTIATE_REDUCE_BF16(sum, Sum)
+INSTANTIATE_REDUCE_BF16(min, Min)
+INSTANTIATE_REDUCE_BF16(max, Max)
+INSTANTIATE_REDUCE_BF16(prod, Prod)
+#endif
 
 // The best (value, index) pair over a simdgroup's active lanes: the extreme
 // value first, then the lowest (or, with LAST, highest) index holding it.
@@ -363,6 +393,9 @@ typedef decltype(arg_reduce_nd3<float, true, false, uint>) arg_reduce_nd3_t;
 
 INSTANTIATE_ARG_REDUCE(f32, float)
 INSTANTIATE_ARG_REDUCE(f16, half)
+#if __METAL_VERSION__ >= 310
+INSTANTIATE_ARG_REDUCE(bf16, bfloat)
+#endif
 
 template <typename FI, typename FO>
 [[kernel]] void rms_norm_nd3(device const void *input_b, constant void *eps_b,
@@ -462,7 +495,35 @@ template <typename I4, typename O4>
     }
 }
 
-template <typename FI, typename FO, bool ROUND_F16>
+// Rounds the normalized value to the norm's own precision before the gamma multiply:
+// 0 keeps f32, 1 rounds through half, 2 through bfloat.
+template <int ROUND>
+float round_rms_normed(float normed) {
+    if (ROUND == 1) {
+        return float(half(normed));
+    }
+#if __METAL_VERSION__ >= 310
+    if (ROUND == 2) {
+        return float(bfloat(normed));
+    }
+#endif
+    return normed;
+}
+
+template <int ROUND>
+float4 round_rms_normed(float4 normed) {
+    if (ROUND == 1) {
+        return float4(half4(normed));
+    }
+#if __METAL_VERSION__ >= 310
+    if (ROUND == 2) {
+        return float4(bfloat4(normed));
+    }
+#endif
+    return normed;
+}
+
+template <typename FI, typename FO, int ROUND>
 [[kernel]] void rms_norm_scaled_nd3(device const void *input_b,
                              constant void *eps_b,
                              device const float *scale,
@@ -515,14 +576,12 @@ template <typename FI, typename FO, bool ROUND_F16>
         // own precision before the gamma multiply; keeping the f32
         // accumulator here would make the op more precise than that graph.
         float normed = static_cast<float>(input[idx]) * norm;
-        if (ROUND_F16) {
-            normed = static_cast<float>(static_cast<half>(normed));
-        }
+        normed = round_rms_normed<ROUND>(normed);
         output[idx] = static_cast<FO>(normed * scale[i]);
     }
 }
 
-template <typename I4, typename O4, bool ROUND_F16>
+template <typename I4, typename O4, int ROUND>
 [[kernel]] void rms_norm_scaled_nd2_l4(device const char *input_b,
                                 constant char *eps_b,
                                 device const float4 *scale4,
@@ -568,9 +627,7 @@ template <typename I4, typename O4, bool ROUND_F16>
     device O4 *y = (device O4 *)output_b + tgpig * n_div_4;
     for (size_t i = tpitg; i < n_div_4; i += ntg) {
         float4 normed = static_cast<float4>(x[i]) * scale;
-        if (ROUND_F16) {
-            normed = static_cast<float4>(static_cast<half4>(normed));
-        }
+        normed = round_rms_normed<ROUND>(normed);
         y[i] = static_cast<O4>(normed * scale4[i]);
     }
 }
@@ -694,7 +751,7 @@ template <typename I4, typename O4>
     }
 }
 
-template <typename FI, typename FO, bool ROUND_F16>
+template <typename FI, typename FO, int ROUND>
 [[kernel]] void rms_norm_scaled_add_nd3(device const void *input_b,
                              device const void *res_b,
                              constant void *eps_b,
@@ -752,14 +809,12 @@ template <typename FI, typename FO, bool ROUND_F16>
         auto idx = base_idx + i * strides[1];
         const FI v = input[idx] + res[idx];
         float normed = static_cast<float>(v) * norm;
-        if (ROUND_F16) {
-            normed = static_cast<float>(static_cast<half>(normed));
-        }
+        normed = round_rms_normed<ROUND>(normed);
         output[idx] = static_cast<FO>(normed * scale[i]);
     }
 }
 
-template <typename I4, typename O4, bool ROUND_F16>
+template <typename I4, typename O4, int ROUND>
 [[kernel]] void rms_norm_scaled_add_nd2_l4(device const char *input_b,
                                 device const char *res_b,
                                 constant char *eps_b,
@@ -811,21 +866,19 @@ template <typename I4, typename O4, bool ROUND_F16>
     device O4 *y = (device O4 *)output_b + tgpig * n_div_4;
     for (size_t i = tpitg; i < n_div_4; i += ntg) {
         float4 normed = static_cast<float4>(x[i] + r[i]) * scale;
-        if (ROUND_F16) {
-            normed = static_cast<float4>(static_cast<half4>(normed));
-        }
+        normed = round_rms_normed<ROUND>(normed);
         y[i] = static_cast<O4>(normed * scale4[i]);
     }
 }
 
 typedef decltype(rms_norm_nd3<float, float>) rms_norm_nd3_t;
 typedef decltype(rms_norm_nd2_l4<float4, float4>) rms_norm_nd2_l4_t;
-typedef decltype(rms_norm_scaled_nd3<float, float, false>) rms_norm_scaled_nd3_t;
-typedef decltype(rms_norm_scaled_nd2_l4<float4, float4, false>) rms_norm_scaled_nd2_l4_t;
+typedef decltype(rms_norm_scaled_nd3<float, float, 0>) rms_norm_scaled_nd3_t;
+typedef decltype(rms_norm_scaled_nd2_l4<float4, float4, 0>) rms_norm_scaled_nd2_l4_t;
 typedef decltype(rms_norm_add_nd3<float, float>) rms_norm_add_nd3_t;
 typedef decltype(rms_norm_add_nd2_l4<float4, float4>) rms_norm_add_nd2_l4_t;
-typedef decltype(rms_norm_scaled_add_nd3<float, float, false>) rms_norm_scaled_add_nd3_t;
-typedef decltype(rms_norm_scaled_add_nd2_l4<float4, float4, false>)
+typedef decltype(rms_norm_scaled_add_nd3<float, float, 0>) rms_norm_scaled_add_nd3_t;
+typedef decltype(rms_norm_scaled_add_nd2_l4<float4, float4, 0>)
     rms_norm_scaled_add_nd2_l4_t;
 
 template [[host_name("nn_ops::rms_norm_nd3_f32_f32")]] [[kernel]]
@@ -833,98 +886,180 @@ template [[host_name("nn_ops::rms_norm_nd3_f32_f32")]] [[kernel]]
 template [[host_name("nn_ops::rms_norm_nd2_l4_f32_f32")]] [[kernel]]
     rms_norm_nd2_l4_t rms_norm_nd2_l4<float4, float4>;
 template [[host_name("nn_ops::rms_norm_scaled_nd3_f32_f32")]] [[kernel]]
-    rms_norm_scaled_nd3_t rms_norm_scaled_nd3<float, float, false>;
+    rms_norm_scaled_nd3_t rms_norm_scaled_nd3<float, float, 0>;
 template [[host_name("nn_ops::rms_norm_scaled_r16_nd3_f32_f32")]] [[kernel]]
-    rms_norm_scaled_nd3_t rms_norm_scaled_nd3<float, float, true>;
+    rms_norm_scaled_nd3_t rms_norm_scaled_nd3<float, float, 1>;
 template [[host_name("nn_ops::rms_norm_scaled_nd2_l4_f32_f32")]] [[kernel]]
-    rms_norm_scaled_nd2_l4_t rms_norm_scaled_nd2_l4<float4, float4, false>;
+    rms_norm_scaled_nd2_l4_t rms_norm_scaled_nd2_l4<float4, float4, 0>;
 template [[host_name("nn_ops::rms_norm_scaled_r16_nd2_l4_f32_f32")]] [[kernel]]
-    rms_norm_scaled_nd2_l4_t rms_norm_scaled_nd2_l4<float4, float4, true>;
+    rms_norm_scaled_nd2_l4_t rms_norm_scaled_nd2_l4<float4, float4, 1>;
 template [[host_name("nn_ops::rms_norm_nd3_f32_f16")]] [[kernel]]
     rms_norm_nd3_t rms_norm_nd3<float, half>;
 template [[host_name("nn_ops::rms_norm_nd2_l4_f32_f16")]] [[kernel]]
     rms_norm_nd2_l4_t rms_norm_nd2_l4<float4, half4>;
 template [[host_name("nn_ops::rms_norm_scaled_nd3_f32_f16")]] [[kernel]]
-    rms_norm_scaled_nd3_t rms_norm_scaled_nd3<float, half, false>;
+    rms_norm_scaled_nd3_t rms_norm_scaled_nd3<float, half, 0>;
 template [[host_name("nn_ops::rms_norm_scaled_r16_nd3_f32_f16")]] [[kernel]]
-    rms_norm_scaled_nd3_t rms_norm_scaled_nd3<float, half, true>;
+    rms_norm_scaled_nd3_t rms_norm_scaled_nd3<float, half, 1>;
 template [[host_name("nn_ops::rms_norm_scaled_nd2_l4_f32_f16")]] [[kernel]]
-    rms_norm_scaled_nd2_l4_t rms_norm_scaled_nd2_l4<float4, half4, false>;
+    rms_norm_scaled_nd2_l4_t rms_norm_scaled_nd2_l4<float4, half4, 0>;
 template [[host_name("nn_ops::rms_norm_scaled_r16_nd2_l4_f32_f16")]] [[kernel]]
-    rms_norm_scaled_nd2_l4_t rms_norm_scaled_nd2_l4<float4, half4, true>;
+    rms_norm_scaled_nd2_l4_t rms_norm_scaled_nd2_l4<float4, half4, 1>;
 template [[host_name("nn_ops::rms_norm_nd3_f16_f32")]] [[kernel]]
     rms_norm_nd3_t rms_norm_nd3<half, float>;
 template [[host_name("nn_ops::rms_norm_nd2_l4_f16_f32")]] [[kernel]]
     rms_norm_nd2_l4_t rms_norm_nd2_l4<half4, float4>;
 template [[host_name("nn_ops::rms_norm_scaled_nd3_f16_f32")]] [[kernel]]
-    rms_norm_scaled_nd3_t rms_norm_scaled_nd3<half, float, false>;
+    rms_norm_scaled_nd3_t rms_norm_scaled_nd3<half, float, 0>;
 template [[host_name("nn_ops::rms_norm_scaled_r16_nd3_f16_f32")]] [[kernel]]
-    rms_norm_scaled_nd3_t rms_norm_scaled_nd3<half, float, true>;
+    rms_norm_scaled_nd3_t rms_norm_scaled_nd3<half, float, 1>;
 template [[host_name("nn_ops::rms_norm_scaled_nd2_l4_f16_f32")]] [[kernel]]
-    rms_norm_scaled_nd2_l4_t rms_norm_scaled_nd2_l4<half4, float4, false>;
+    rms_norm_scaled_nd2_l4_t rms_norm_scaled_nd2_l4<half4, float4, 0>;
 template [[host_name("nn_ops::rms_norm_scaled_r16_nd2_l4_f16_f32")]] [[kernel]]
-    rms_norm_scaled_nd2_l4_t rms_norm_scaled_nd2_l4<half4, float4, true>;
+    rms_norm_scaled_nd2_l4_t rms_norm_scaled_nd2_l4<half4, float4, 1>;
 template [[host_name("nn_ops::rms_norm_nd3_f16_f16")]] [[kernel]]
     rms_norm_nd3_t rms_norm_nd3<half, half>;
 template [[host_name("nn_ops::rms_norm_nd2_l4_f16_f16")]] [[kernel]]
     rms_norm_nd2_l4_t rms_norm_nd2_l4<half4, half4>;
 template [[host_name("nn_ops::rms_norm_scaled_nd3_f16_f16")]] [[kernel]]
-    rms_norm_scaled_nd3_t rms_norm_scaled_nd3<half, half, false>;
+    rms_norm_scaled_nd3_t rms_norm_scaled_nd3<half, half, 0>;
 template [[host_name("nn_ops::rms_norm_scaled_r16_nd3_f16_f16")]] [[kernel]]
-    rms_norm_scaled_nd3_t rms_norm_scaled_nd3<half, half, true>;
+    rms_norm_scaled_nd3_t rms_norm_scaled_nd3<half, half, 1>;
 template [[host_name("nn_ops::rms_norm_scaled_nd2_l4_f16_f16")]] [[kernel]]
-    rms_norm_scaled_nd2_l4_t rms_norm_scaled_nd2_l4<half4, half4, false>;
+    rms_norm_scaled_nd2_l4_t rms_norm_scaled_nd2_l4<half4, half4, 0>;
 template [[host_name("nn_ops::rms_norm_scaled_r16_nd2_l4_f16_f16")]] [[kernel]]
-    rms_norm_scaled_nd2_l4_t rms_norm_scaled_nd2_l4<half4, half4, true>;
+    rms_norm_scaled_nd2_l4_t rms_norm_scaled_nd2_l4<half4, half4, 1>;
 
 template [[host_name("nn_ops::rms_norm_add_nd3_f32_f32")]] [[kernel]]
     rms_norm_add_nd3_t rms_norm_add_nd3<float, float>;
 template [[host_name("nn_ops::rms_norm_add_nd2_l4_f32_f32")]] [[kernel]]
     rms_norm_add_nd2_l4_t rms_norm_add_nd2_l4<float4, float4>;
 template [[host_name("nn_ops::rms_norm_scaled_add_nd3_f32_f32")]] [[kernel]]
-    rms_norm_scaled_add_nd3_t rms_norm_scaled_add_nd3<float, float, false>;
+    rms_norm_scaled_add_nd3_t rms_norm_scaled_add_nd3<float, float, 0>;
 template [[host_name("nn_ops::rms_norm_scaled_r16_add_nd3_f32_f32")]] [[kernel]]
-    rms_norm_scaled_add_nd3_t rms_norm_scaled_add_nd3<float, float, true>;
+    rms_norm_scaled_add_nd3_t rms_norm_scaled_add_nd3<float, float, 1>;
 template [[host_name("nn_ops::rms_norm_scaled_add_nd2_l4_f32_f32")]] [[kernel]]
-    rms_norm_scaled_add_nd2_l4_t rms_norm_scaled_add_nd2_l4<float4, float4, false>;
+    rms_norm_scaled_add_nd2_l4_t rms_norm_scaled_add_nd2_l4<float4, float4, 0>;
 template [[host_name("nn_ops::rms_norm_scaled_r16_add_nd2_l4_f32_f32")]] [[kernel]]
-    rms_norm_scaled_add_nd2_l4_t rms_norm_scaled_add_nd2_l4<float4, float4, true>;
+    rms_norm_scaled_add_nd2_l4_t rms_norm_scaled_add_nd2_l4<float4, float4, 1>;
 template [[host_name("nn_ops::rms_norm_add_nd3_f32_f16")]] [[kernel]]
     rms_norm_add_nd3_t rms_norm_add_nd3<float, half>;
 template [[host_name("nn_ops::rms_norm_add_nd2_l4_f32_f16")]] [[kernel]]
     rms_norm_add_nd2_l4_t rms_norm_add_nd2_l4<float4, half4>;
 template [[host_name("nn_ops::rms_norm_scaled_add_nd3_f32_f16")]] [[kernel]]
-    rms_norm_scaled_add_nd3_t rms_norm_scaled_add_nd3<float, half, false>;
+    rms_norm_scaled_add_nd3_t rms_norm_scaled_add_nd3<float, half, 0>;
 template [[host_name("nn_ops::rms_norm_scaled_r16_add_nd3_f32_f16")]] [[kernel]]
-    rms_norm_scaled_add_nd3_t rms_norm_scaled_add_nd3<float, half, true>;
+    rms_norm_scaled_add_nd3_t rms_norm_scaled_add_nd3<float, half, 1>;
 template [[host_name("nn_ops::rms_norm_scaled_add_nd2_l4_f32_f16")]] [[kernel]]
-    rms_norm_scaled_add_nd2_l4_t rms_norm_scaled_add_nd2_l4<float4, half4, false>;
+    rms_norm_scaled_add_nd2_l4_t rms_norm_scaled_add_nd2_l4<float4, half4, 0>;
 template [[host_name("nn_ops::rms_norm_scaled_r16_add_nd2_l4_f32_f16")]] [[kernel]]
-    rms_norm_scaled_add_nd2_l4_t rms_norm_scaled_add_nd2_l4<float4, half4, true>;
+    rms_norm_scaled_add_nd2_l4_t rms_norm_scaled_add_nd2_l4<float4, half4, 1>;
 template [[host_name("nn_ops::rms_norm_add_nd3_f16_f32")]] [[kernel]]
     rms_norm_add_nd3_t rms_norm_add_nd3<half, float>;
 template [[host_name("nn_ops::rms_norm_add_nd2_l4_f16_f32")]] [[kernel]]
     rms_norm_add_nd2_l4_t rms_norm_add_nd2_l4<half4, float4>;
 template [[host_name("nn_ops::rms_norm_scaled_add_nd3_f16_f32")]] [[kernel]]
-    rms_norm_scaled_add_nd3_t rms_norm_scaled_add_nd3<half, float, false>;
+    rms_norm_scaled_add_nd3_t rms_norm_scaled_add_nd3<half, float, 0>;
 template [[host_name("nn_ops::rms_norm_scaled_r16_add_nd3_f16_f32")]] [[kernel]]
-    rms_norm_scaled_add_nd3_t rms_norm_scaled_add_nd3<half, float, true>;
+    rms_norm_scaled_add_nd3_t rms_norm_scaled_add_nd3<half, float, 1>;
 template [[host_name("nn_ops::rms_norm_scaled_add_nd2_l4_f16_f32")]] [[kernel]]
-    rms_norm_scaled_add_nd2_l4_t rms_norm_scaled_add_nd2_l4<half4, float4, false>;
+    rms_norm_scaled_add_nd2_l4_t rms_norm_scaled_add_nd2_l4<half4, float4, 0>;
 template [[host_name("nn_ops::rms_norm_scaled_r16_add_nd2_l4_f16_f32")]] [[kernel]]
-    rms_norm_scaled_add_nd2_l4_t rms_norm_scaled_add_nd2_l4<half4, float4, true>;
+    rms_norm_scaled_add_nd2_l4_t rms_norm_scaled_add_nd2_l4<half4, float4, 1>;
 template [[host_name("nn_ops::rms_norm_add_nd3_f16_f16")]] [[kernel]]
     rms_norm_add_nd3_t rms_norm_add_nd3<half, half>;
 template [[host_name("nn_ops::rms_norm_add_nd2_l4_f16_f16")]] [[kernel]]
     rms_norm_add_nd2_l4_t rms_norm_add_nd2_l4<half4, half4>;
 template [[host_name("nn_ops::rms_norm_scaled_add_nd3_f16_f16")]] [[kernel]]
-    rms_norm_scaled_add_nd3_t rms_norm_scaled_add_nd3<half, half, false>;
+    rms_norm_scaled_add_nd3_t rms_norm_scaled_add_nd3<half, half, 0>;
 template [[host_name("nn_ops::rms_norm_scaled_r16_add_nd3_f16_f16")]] [[kernel]]
-    rms_norm_scaled_add_nd3_t rms_norm_scaled_add_nd3<half, half, true>;
+    rms_norm_scaled_add_nd3_t rms_norm_scaled_add_nd3<half, half, 1>;
 template [[host_name("nn_ops::rms_norm_scaled_add_nd2_l4_f16_f16")]] [[kernel]]
-    rms_norm_scaled_add_nd2_l4_t rms_norm_scaled_add_nd2_l4<half4, half4, false>;
+    rms_norm_scaled_add_nd2_l4_t rms_norm_scaled_add_nd2_l4<half4, half4, 0>;
 template [[host_name("nn_ops::rms_norm_scaled_r16_add_nd2_l4_f16_f16")]] [[kernel]]
-    rms_norm_scaled_add_nd2_l4_t rms_norm_scaled_add_nd2_l4<half4, half4, true>;
+    rms_norm_scaled_add_nd2_l4_t rms_norm_scaled_add_nd2_l4<half4, half4, 1>;
+#if __METAL_VERSION__ >= 310
+template [[host_name("nn_ops::rms_norm_nd3_bf16_bf16")]] [[kernel]]
+    rms_norm_nd3_t rms_norm_nd3<bfloat, bfloat>;
+template [[host_name("nn_ops::rms_norm_nd2_l4_bf16_bf16")]] [[kernel]]
+    rms_norm_nd2_l4_t rms_norm_nd2_l4<bfloat4, bfloat4>;
+template [[host_name("nn_ops::rms_norm_scaled_nd3_bf16_bf16")]] [[kernel]]
+    rms_norm_scaled_nd3_t rms_norm_scaled_nd3<bfloat, bfloat, 0>;
+template [[host_name("nn_ops::rms_norm_scaled_nd2_l4_bf16_bf16")]] [[kernel]]
+    rms_norm_scaled_nd2_l4_t rms_norm_scaled_nd2_l4<bfloat4, bfloat4, 0>;
+template [[host_name("nn_ops::rms_norm_add_nd3_bf16_bf16")]] [[kernel]]
+    rms_norm_add_nd3_t rms_norm_add_nd3<bfloat, bfloat>;
+template [[host_name("nn_ops::rms_norm_add_nd2_l4_bf16_bf16")]] [[kernel]]
+    rms_norm_add_nd2_l4_t rms_norm_add_nd2_l4<bfloat4, bfloat4>;
+template [[host_name("nn_ops::rms_norm_scaled_add_nd3_bf16_bf16")]] [[kernel]]
+    rms_norm_scaled_add_nd3_t rms_norm_scaled_add_nd3<bfloat, bfloat, 0>;
+template [[host_name("nn_ops::rms_norm_scaled_add_nd2_l4_bf16_bf16")]] [[kernel]]
+    rms_norm_scaled_add_nd2_l4_t rms_norm_scaled_add_nd2_l4<bfloat4, bfloat4, 0>;
+template [[host_name("nn_ops::rms_norm_nd3_bf16_f32")]] [[kernel]]
+    rms_norm_nd3_t rms_norm_nd3<bfloat, float>;
+template [[host_name("nn_ops::rms_norm_nd2_l4_bf16_f32")]] [[kernel]]
+    rms_norm_nd2_l4_t rms_norm_nd2_l4<bfloat4, float4>;
+template [[host_name("nn_ops::rms_norm_scaled_nd3_bf16_f32")]] [[kernel]]
+    rms_norm_scaled_nd3_t rms_norm_scaled_nd3<bfloat, float, 0>;
+template [[host_name("nn_ops::rms_norm_scaled_nd2_l4_bf16_f32")]] [[kernel]]
+    rms_norm_scaled_nd2_l4_t rms_norm_scaled_nd2_l4<bfloat4, float4, 0>;
+template [[host_name("nn_ops::rms_norm_add_nd3_bf16_f32")]] [[kernel]]
+    rms_norm_add_nd3_t rms_norm_add_nd3<bfloat, float>;
+template [[host_name("nn_ops::rms_norm_add_nd2_l4_bf16_f32")]] [[kernel]]
+    rms_norm_add_nd2_l4_t rms_norm_add_nd2_l4<bfloat4, float4>;
+template [[host_name("nn_ops::rms_norm_scaled_add_nd3_bf16_f32")]] [[kernel]]
+    rms_norm_scaled_add_nd3_t rms_norm_scaled_add_nd3<bfloat, float, 0>;
+template [[host_name("nn_ops::rms_norm_scaled_add_nd2_l4_bf16_f32")]] [[kernel]]
+    rms_norm_scaled_add_nd2_l4_t rms_norm_scaled_add_nd2_l4<bfloat4, float4, 0>;
+template [[host_name("nn_ops::rms_norm_nd3_f32_bf16")]] [[kernel]]
+    rms_norm_nd3_t rms_norm_nd3<float, bfloat>;
+template [[host_name("nn_ops::rms_norm_nd2_l4_f32_bf16")]] [[kernel]]
+    rms_norm_nd2_l4_t rms_norm_nd2_l4<float4, bfloat4>;
+template [[host_name("nn_ops::rms_norm_scaled_nd3_f32_bf16")]] [[kernel]]
+    rms_norm_scaled_nd3_t rms_norm_scaled_nd3<float, bfloat, 0>;
+template [[host_name("nn_ops::rms_norm_scaled_nd2_l4_f32_bf16")]] [[kernel]]
+    rms_norm_scaled_nd2_l4_t rms_norm_scaled_nd2_l4<float4, bfloat4, 0>;
+template [[host_name("nn_ops::rms_norm_add_nd3_f32_bf16")]] [[kernel]]
+    rms_norm_add_nd3_t rms_norm_add_nd3<float, bfloat>;
+template [[host_name("nn_ops::rms_norm_add_nd2_l4_f32_bf16")]] [[kernel]]
+    rms_norm_add_nd2_l4_t rms_norm_add_nd2_l4<float4, bfloat4>;
+template [[host_name("nn_ops::rms_norm_scaled_add_nd3_f32_bf16")]] [[kernel]]
+    rms_norm_scaled_add_nd3_t rms_norm_scaled_add_nd3<float, bfloat, 0>;
+template [[host_name("nn_ops::rms_norm_scaled_add_nd2_l4_f32_bf16")]] [[kernel]]
+    rms_norm_scaled_add_nd2_l4_t rms_norm_scaled_add_nd2_l4<float4, bfloat4, 0>;
+template [[host_name("nn_ops::rms_norm_scaled_rb16_nd3_bf16_bf16")]] [[kernel]]
+    rms_norm_scaled_nd3_t rms_norm_scaled_nd3<bfloat, bfloat, 2>;
+template [[host_name("nn_ops::rms_norm_scaled_rb16_nd2_l4_bf16_bf16")]] [[kernel]]
+    rms_norm_scaled_nd2_l4_t rms_norm_scaled_nd2_l4<bfloat4, bfloat4, 2>;
+template [[host_name("nn_ops::rms_norm_scaled_rb16_add_nd3_bf16_bf16")]] [[kernel]]
+    rms_norm_scaled_add_nd3_t rms_norm_scaled_add_nd3<bfloat, bfloat, 2>;
+template [[host_name("nn_ops::rms_norm_scaled_rb16_add_nd2_l4_bf16_bf16")]] [[kernel]]
+    rms_norm_scaled_add_nd2_l4_t rms_norm_scaled_add_nd2_l4<bfloat4, bfloat4, 2>;
+template [[host_name("nn_ops::rms_norm_scaled_rb16_nd3_bf16_f32")]] [[kernel]]
+    rms_norm_scaled_nd3_t rms_norm_scaled_nd3<bfloat, float, 2>;
+template [[host_name("nn_ops::rms_norm_scaled_rb16_nd2_l4_bf16_f32")]] [[kernel]]
+    rms_norm_scaled_nd2_l4_t rms_norm_scaled_nd2_l4<bfloat4, float4, 2>;
+template [[host_name("nn_ops::rms_norm_scaled_rb16_add_nd3_bf16_f32")]] [[kernel]]
+    rms_norm_scaled_add_nd3_t rms_norm_scaled_add_nd3<bfloat, float, 2>;
+template [[host_name("nn_ops::rms_norm_scaled_rb16_add_nd2_l4_bf16_f32")]] [[kernel]]
+    rms_norm_scaled_add_nd2_l4_t rms_norm_scaled_add_nd2_l4<bfloat4, float4, 2>;
+template [[host_name("nn_ops::rms_norm_scaled_rb16_nd3_f32_bf16")]] [[kernel]]
+    rms_norm_scaled_nd3_t rms_norm_scaled_nd3<float, bfloat, 2>;
+template [[host_name("nn_ops::rms_norm_scaled_rb16_nd2_l4_f32_bf16")]] [[kernel]]
+    rms_norm_scaled_nd2_l4_t rms_norm_scaled_nd2_l4<float4, bfloat4, 2>;
+template [[host_name("nn_ops::rms_norm_scaled_rb16_add_nd3_f32_bf16")]] [[kernel]]
+    rms_norm_scaled_add_nd3_t rms_norm_scaled_add_nd3<float, bfloat, 2>;
+template [[host_name("nn_ops::rms_norm_scaled_rb16_add_nd2_l4_f32_bf16")]] [[kernel]]
+    rms_norm_scaled_add_nd2_l4_t rms_norm_scaled_add_nd2_l4<float4, bfloat4, 2>;
+template [[host_name("nn_ops::rms_norm_scaled_rb16_nd3_f32_f32")]] [[kernel]]
+    rms_norm_scaled_nd3_t rms_norm_scaled_nd3<float, float, 2>;
+template [[host_name("nn_ops::rms_norm_scaled_rb16_nd2_l4_f32_f32")]] [[kernel]]
+    rms_norm_scaled_nd2_l4_t rms_norm_scaled_nd2_l4<float4, float4, 2>;
+template [[host_name("nn_ops::rms_norm_scaled_rb16_add_nd3_f32_f32")]] [[kernel]]
+    rms_norm_scaled_add_nd3_t rms_norm_scaled_add_nd3<float, float, 2>;
+template [[host_name("nn_ops::rms_norm_scaled_rb16_add_nd2_l4_f32_f32")]] [[kernel]]
+    rms_norm_scaled_add_nd2_l4_t rms_norm_scaled_add_nd2_l4<float4, float4, 2>;
+#endif
 
 struct Sigmoid {
     template <typename T> T operator()(T x) {
@@ -940,7 +1075,8 @@ template <typename T>
     device const T *input = (device const T *)input_b;
     device T *output = (device T *)output_b;
 
-    output[tpig] = Sigmoid()(static_cast<float>(input[tpig])) * input[tpig];
+    float x = static_cast<float>(input[tpig]);
+    output[tpig] = static_cast<T>(Sigmoid()(x) * x);
 }
 
 typedef decltype(silu<float>) silu_t;
@@ -962,6 +1098,16 @@ template [[host_name("nn_ops::silu_f16")]] [[kernel]] silu_t silu<half>;
 template [[host_name("nn_ops::silu_4_f32")]] [[kernel]] silu_4_t silu_4<float4>;
 template [[host_name("nn_ops::silu_4_f16")]] [[kernel]] silu_4_t silu_4<half4>;
 
+#if __METAL_VERSION__ >= 310
+[[host_name("nn_ops::silu_4_bf16")]] [[kernel]] void silu_4_bf16(device const void *input_b, device void *output_b,
+                            uint tpig [[thread_position_in_grid]]) {
+    float4 x = float4(((device const bfloat4 *)input_b)[tpig]);
+    ((device bfloat4 *)output_b)[tpig] = bfloat4(x / (1.0f + exp(-x)));
+}
+
+template [[host_name("nn_ops::silu_bf16")]] [[kernel]] silu_t silu<bfloat>;
+#endif
+
 template <typename T>
 [[kernel]] void leaky_relu(device const void *input_b [[buffer(0)]],
                            device void *output_b [[buffer(1)]],
@@ -977,6 +1123,16 @@ typedef decltype(leaky_relu<float>) leaky_relu_t;
 
 template [[host_name("nn_ops::leaky_relu_f32")]] [[kernel]] leaky_relu_t leaky_relu<float>;
 template [[host_name("nn_ops::leaky_relu_f16")]] [[kernel]] leaky_relu_t leaky_relu<half>;
+
+#if __METAL_VERSION__ >= 310
+[[host_name("nn_ops::leaky_relu_bf16")]] [[kernel]] void leaky_relu_bf16(device const void *input_b [[buffer(0)]],
+                                device void *output_b [[buffer(1)]],
+                                constant float &alpha [[buffer(2)]],
+                                uint tpig [[thread_position_in_grid]]) {
+    float x = float(((device const bfloat *)input_b)[tpig]);
+    ((device bfloat *)output_b)[tpig] = bfloat(x >= 0.0f ? x : alpha * x);
+}
+#endif
 
 // Bit test, so fast math cannot fold it away.
 METAL_FUNC bool is_neg_inf(float v) { return as_type<uint>(v) == 0xff800000u; }
@@ -1122,6 +1278,17 @@ softmax_nd3_contig_f16_t softmax_nd3_contig<half, half4, false>;
 template [[host_name("nn_ops::log_softmax_nd3_contig_f16")]] [[kernel]]
 softmax_nd3_contig_f16_t softmax_nd3_contig<half, half4, true>;
 
+#if __METAL_VERSION__ >= 310
+template [[host_name("nn_ops::softmax_nd3_bf16")]] [[kernel]] softmax_nd3_t
+    softmax_nd3<bfloat, false>;
+template [[host_name("nn_ops::log_softmax_nd3_bf16")]] [[kernel]] softmax_nd3_t
+    softmax_nd3<bfloat, true>;
+template [[host_name("nn_ops::softmax_nd3_contig_bf16")]] [[kernel]]
+softmax_nd3_contig_f32_t softmax_nd3_contig<bfloat, bfloat4, false>;
+template [[host_name("nn_ops::log_softmax_nd3_contig_bf16")]] [[kernel]]
+softmax_nd3_contig_f32_t softmax_nd3_contig<bfloat, bfloat4, true>;
+#endif
+
 template <typename F>
 [[kernel]] void scaled_masked_softmax_nd5(
     device const void *input_b, device const void *mask_b,
@@ -1250,6 +1417,10 @@ template [[host_name("nn_ops::scaled_masked_softmax_nd5_"
 template [[host_name("nn_ops::scaled_masked_softmax_nd5_"
                      "f16")]] [[kernel]] scaled_masked_softmax_nd5_t
     scaled_masked_softmax_nd5<half>;
+#if __METAL_VERSION__ >= 310
+template [[host_name("nn_ops::scaled_masked_softmax_nd5_bf16")]] [[kernel]]
+    scaled_masked_softmax_nd5_t scaled_masked_softmax_nd5<bfloat>;
+#endif
 
 // Bool-mask variant: mask is uchar (0/1).  Masked positions are substituted
 // with -inf before softmax (so exp(-inf)=0 naturally zeroes them in the
@@ -1371,6 +1542,10 @@ template [[host_name("nn_ops::scaled_bool_masked_softmax_nd5_"
 template [[host_name("nn_ops::scaled_bool_masked_softmax_nd5_"
                      "f16")]] [[kernel]] scaled_bool_masked_softmax_nd5_t
     scaled_bool_masked_softmax_nd5<half>;
+#if __METAL_VERSION__ >= 310
+template [[host_name("nn_ops::scaled_bool_masked_softmax_nd5_bf16")]] [[kernel]]
+    scaled_bool_masked_softmax_nd5_t scaled_bool_masked_softmax_nd5<bfloat>;
+#endif
 
 constant float GELU_COEF_A = 0.044715f;
 constant float SQRT_2_OVER_PI = 0.79788456080286535587989211986876f;
@@ -1421,8 +1596,15 @@ template
 template
     [[host_name("nn_ops::gelu_approx_fast_f16")]] [[kernel]] gelu_approx_fast_t
         gelu_approx_fast<half>;
+#if __METAL_VERSION__ >= 310
+template [[host_name("nn_ops::gelu_approx_bf16")]] [[kernel]] gelu_approx_t
+    gelu_approx<bfloat>;
+template [[host_name("nn_ops::gelu_approx_fast_bf16")]] [[kernel]] gelu_approx_fast_t
+    gelu_approx_fast<bfloat>;
+#endif
 
-template <typename T>
+// Acc is the arithmetic type: T itself, or float for bf16.
+template <typename T, typename Acc = T>
 [[kernel]] void apply_rope_nd2(device const void *input_b [[buffer(0)]],
                                device const void *cos_b [[buffer(1)]],
                                device const void *sin_b [[buffer(2)]],
@@ -1450,13 +1632,14 @@ template <typename T>
     auto cos_sin_idx = indices_to_idx_2(tpig, cos_sin_strides);
     auto rot_cos_sin_idx = indices_to_idx_2(rotated_tpig, cos_sin_strides);
 
-    output[out_idx] =
-        input[idx] * cos[cos_sin_idx] - input[rot_idx] * sin[cos_sin_idx];
-    output[out_rot_idx] = input[rot_idx] * cos[rot_cos_sin_idx] +
-                          input[idx] * sin[rot_cos_sin_idx];
+    Acc x = Acc(input[idx]);
+    Acc x_rot = Acc(input[rot_idx]);
+    output[out_idx] = T(x * Acc(cos[cos_sin_idx]) - x_rot * Acc(sin[cos_sin_idx]));
+    output[out_rot_idx] = T(x_rot * Acc(cos[rot_cos_sin_idx]) + x * Acc(sin[rot_cos_sin_idx]));
 }
 
-template <typename T>
+// Acc is the arithmetic type: T itself, or float for bf16.
+template <typename T, typename Acc = T>
 [[kernel]] void apply_rope_nd3(device const void *input_b [[buffer(0)]],
                                device const void *cos_b [[buffer(1)]],
                                device const void *sin_b [[buffer(2)]],
@@ -1484,13 +1667,14 @@ template <typename T>
     auto cos_sin_idx = indices_to_idx_3(tpig, cos_sin_strides);
     auto rot_cos_sin_idx = indices_to_idx_3(rotated_tpig, cos_sin_strides);
 
-    output[out_idx] =
-        input[idx] * cos[cos_sin_idx] - input[rot_idx] * sin[cos_sin_idx];
-    output[out_rot_idx] = input[rot_idx] * cos[rot_cos_sin_idx] +
-                          input[idx] * sin[rot_cos_sin_idx];
+    Acc x = Acc(input[idx]);
+    Acc x_rot = Acc(input[rot_idx]);
+    output[out_idx] = T(x * Acc(cos[cos_sin_idx]) - x_rot * Acc(sin[cos_sin_idx]));
+    output[out_rot_idx] = T(x_rot * Acc(cos[rot_cos_sin_idx]) + x * Acc(sin[rot_cos_sin_idx]));
 }
 
-template <typename T>
+// Acc is the arithmetic type: T itself, or float for bf16.
+template <typename T, typename Acc = T>
 [[kernel]] void apply_rope_nd4(device const void *input_b [[buffer(0)]],
                                device const void *cos_b [[buffer(1)]],
                                device const void *sin_b [[buffer(2)]],
@@ -1519,10 +1703,10 @@ template <typename T>
     auto rot_cos_sin_idx =
         indices_to_idx_4(rotated_tpig, shape, cos_sin_strides);
 
-    output[out_idx] =
-        input[idx] * cos[cos_sin_idx] - input[rot_idx] * sin[cos_sin_idx];
-    output[out_rot_idx] = input[rot_idx] * cos[rot_cos_sin_idx] +
-                          input[idx] * sin[rot_cos_sin_idx];
+    Acc x = Acc(input[idx]);
+    Acc x_rot = Acc(input[rot_idx]);
+    output[out_idx] = T(x * Acc(cos[cos_sin_idx]) - x_rot * Acc(sin[cos_sin_idx]));
+    output[out_rot_idx] = T(x_rot * Acc(cos[rot_cos_sin_idx]) + x * Acc(sin[rot_cos_sin_idx]));
 }
 
 typedef decltype(apply_rope_nd2<float>) apply_rope_nd2_t;
@@ -1542,6 +1726,14 @@ template [[host_name("nn_ops::apply_rope_nd3_f16")]] [[kernel]] apply_rope_nd3_t
     apply_rope_nd3<half>;
 template [[host_name("nn_ops::apply_rope_nd4_f16")]] [[kernel]] apply_rope_nd4_t
     apply_rope_nd4<half>;
+#if __METAL_VERSION__ >= 310
+template [[host_name("nn_ops::apply_rope_nd2_bf16")]] [[kernel]] apply_rope_nd2_t
+    apply_rope_nd2<bfloat, float>;
+template [[host_name("nn_ops::apply_rope_nd3_bf16")]] [[kernel]] apply_rope_nd3_t
+    apply_rope_nd3<bfloat, float>;
+template [[host_name("nn_ops::apply_rope_nd4_bf16")]] [[kernel]] apply_rope_nd4_t
+    apply_rope_nd4<bfloat, float>;
+#endif
 
 // Group norm over an (outer, pre, channels, post) view, in three passes.
 // Stats writes `entries` (count, mean, m2) Welford triples per group: channel
@@ -1729,6 +1921,14 @@ template [[host_name("nn_ops::group_norm_apply_f32")]] [[kernel]]
     group_norm_apply_t group_norm_apply<float>;
 template [[host_name("nn_ops::group_norm_apply_f16")]] [[kernel]]
     group_norm_apply_t group_norm_apply<half>;
+#if __METAL_VERSION__ >= 310
+template [[host_name("nn_ops::group_norm_stats_bf16")]] [[kernel]]
+    group_norm_stats_t group_norm_stats<bfloat>;
+template [[host_name("nn_ops::group_norm_stats_channel_last_bf16")]] [[kernel]]
+    group_norm_stats_channel_last_t group_norm_stats_channel_last<bfloat>;
+template [[host_name("nn_ops::group_norm_apply_bf16")]] [[kernel]]
+    group_norm_apply_t group_norm_apply<bfloat>;
+#endif
 
 static inline float layer_norm_threadgroup_sum(float v, threadgroup float *shared, uint nsg,
                                                uint sgitg, uint tiisg) {
@@ -1785,6 +1985,9 @@ typedef decltype(layer_norm<float>) layer_norm_t;
 
 template [[host_name("nn_ops::layer_norm_f32")]] [[kernel]] layer_norm_t layer_norm<float>;
 template [[host_name("nn_ops::layer_norm_f16")]] [[kernel]] layer_norm_t layer_norm<half>;
+#if __METAL_VERSION__ >= 310
+template [[host_name("nn_ops::layer_norm_bf16")]] [[kernel]] layer_norm_t layer_norm<bfloat>;
+#endif
 
 // Mamba-2 recurrence: one simdgroup per state row (batch, head, p), the row's
 // N values spread over the lanes and kept in registers across the S steps.
@@ -1855,3 +2058,12 @@ INSTANTIATE_MAMBA2_STATES(f32, float, f32, float)
 INSTANTIATE_MAMBA2_STATES(f32, float, f16, half)
 INSTANTIATE_MAMBA2_STATES(f16, half, f32, float)
 INSTANTIATE_MAMBA2_STATES(f16, half, f16, half)
+#if __METAL_VERSION__ >= 310
+INSTANTIATE_MAMBA2(f32, float, f32, float, bf16, bfloat)
+INSTANTIATE_MAMBA2(f32, float, bf16, bfloat, f32, float)
+INSTANTIATE_MAMBA2(f32, float, bf16, bfloat, bf16, bfloat)
+INSTANTIATE_MAMBA2(bf16, bfloat, f32, float, f32, float)
+INSTANTIATE_MAMBA2(bf16, bfloat, f32, float, bf16, bfloat)
+INSTANTIATE_MAMBA2(bf16, bfloat, bf16, bfloat, f32, float)
+INSTANTIATE_MAMBA2(bf16, bfloat, bf16, bfloat, bf16, bfloat)
+#endif

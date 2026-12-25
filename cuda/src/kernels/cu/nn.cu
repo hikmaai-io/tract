@@ -203,6 +203,9 @@ template <> struct ArgLimit<float> {
 template <> struct ArgLimit<__half> {
     __device__ __forceinline__ static float max() { return 65504.0f; }
 };
+template <> struct ArgLimit<__nv_bfloat16> {
+    __device__ __forceinline__ static float max() { return 3.38953139e38f; }
+};
 
 // Strict total order on (value, index) pairs: the reduction result does not
 // depend on how threads split the axis.
@@ -312,60 +315,34 @@ arg_reduce(const T *input, int64_t *output, const int32_t shape_0,
     INSTANTIATE_ARG_REDUCE_1(argmin_last, name, T, false, true, bname,         \
                              block_size)
 
-extern "C" __global__ void gelu_approx_f32(const float *input, float *output,
-                                           int32_t len) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < len) {
-        float x = input[i];
-        float output_f32 = 0.5 * x *
-                           (1.0 + tanhf(SQRT_2_OVER_PI *
-                                        (x + GELU_COEF_A * powf(x, (float)3))));
-        output[i] = output_f32;
-    }
-}
-
-extern "C" __global__ void gelu_approx_f16(const __half *input, __half *output,
-                                           int32_t len) {
+template <typename T, bool FAST>
+static __device__ __forceinline__ void gelu_approx(const T *input, T *output, int32_t len) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < len) {
         float x = (float)input[i];
-        float output_f32 = 0.5 * x *
-                           (1.0 + tanhf(SQRT_2_OVER_PI *
-                                        (x + GELU_COEF_A * powf(x, (float)3))));
-        output[i] = (__half)output_f32;
+        float p = FAST ? x * x : x * x * x;
+        output[i] = (T)(0.5f * x * (1.0f + tanhf(SQRT_2_OVER_PI * (x + GELU_COEF_A * p))));
     }
 }
 
-extern "C" __global__ void gelu_approx_fast_f32(const float *input,
-                                                float *output, int32_t len) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < len) {
-        float x = input[i];
-        float output_f32 = 0.5 * x *
-                           (1.0 + tanhf(SQRT_2_OVER_PI *
-                                        (x + GELU_COEF_A * powf(x, (float)2))));
-        output[i] = output_f32;
+#define INSTANTIATE_GELU_APPROX(tname, T)                                                          \
+    extern "C" __global__ void gelu_approx_##tname(const T *input, T *output, int32_t len) {       \
+        gelu_approx<T, false>(input, output, len);                                                 \
+    }                                                                                              \
+    extern "C" __global__ void gelu_approx_fast_##tname(const T *input, T *output, int32_t len) {  \
+        gelu_approx<T, true>(input, output, len);                                                  \
     }
-}
 
-extern "C" __global__ void gelu_approx_fast_f16(const __half *input,
-                                                __half *output, int32_t len) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < len) {
-        float x = (float)input[i];
-        float output_f32 = 0.5 * x *
-                           (1.0 + tanhf(SQRT_2_OVER_PI *
-                                        (x + GELU_COEF_A * powf(x, (float)2))));
-        output[i] = (__half)output_f32;
-    }
-}
+INSTANTIATE_GELU_APPROX(f32, float)
+INSTANTIATE_GELU_APPROX(f16, __half)
+INSTANTIATE_GELU_APPROX(bf16, __nv_bfloat16)
 
 extern "C" __global__ void leaky_relu_f32(const float *input, float *output,
                                           int32_t len, float alpha) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < len) {
         float x = input[i];
-        output[i] = x * (x < 0 ? alpha : 1.0);
+        output[i] = x * (x < 0 ? alpha : 1.0f);
     }
 }
 
@@ -378,6 +355,30 @@ extern "C" __global__ void leaky_relu_f16(const __half *input, __half *output,
         output[i] = x * (x < (__half)0.0 ? alpha_f16 : (__half)1.0);
     }
 }
+
+extern "C" __global__ void leaky_relu_bf16(const __nv_bfloat16 *input,
+                                           __nv_bfloat16 *output, int32_t len,
+                                           float alpha) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < len) {
+        float x = (float)input[i];
+        output[i] = (__nv_bfloat16)(x * (x < 0 ? alpha : 1.0f));
+    }
+}
+
+#define INSTANTIATE_NAN_REPLACE(name, T)                                       \
+    extern "C" __global__ void nan_replace_##name(const T *input, T *output,   \
+                                                  int32_t len, float value) {  \
+        int i = blockIdx.x * blockDim.x + threadIdx.x;                         \
+        if (i < len) {                                                         \
+            T x = input[i];                                                    \
+            output[i] = isnan((float)x) ? (T)value : x;                        \
+        }                                                                      \
+    }
+
+INSTANTIATE_NAN_REPLACE(f32, float)
+INSTANTIATE_NAN_REPLACE(f16, __half)
+INSTANTIATE_NAN_REPLACE(bf16, __nv_bfloat16)
 
 static __device__ __forceinline__ int
 indices_to_idx_2(int x, int y, int x_strides, int y_strides) {
@@ -402,9 +403,9 @@ indices_to_idx_4(int x, int y, int z, int x_shape, int y_shape, int z_shape,
     return idx;
 }
 
-#define INSTANTIATE_APPLY_ROPE(name, T)                                        \
+#define INSTANTIATE_APPLY_ROPE(name, T, CosT, AccT)                                        \
     extern "C" __global__ void apply_rope_nd2_##name(                          \
-        const T *input, const T *cos, const T *sin, T *output,                 \
+        const T *input, const CosT *cos, const CosT *sin, T *output,                 \
         int32_t in_shape_0, int32_t in_shape_1, int32_t in_strides_0,          \
         int32_t in_strides_1, int32_t cos_sin_strides_0,                       \
         int32_t cos_sin_strides_1, int32_t out_strides_0,                      \
@@ -431,14 +432,16 @@ indices_to_idx_4(int x, int y, int z, int x_shape, int y_shape, int z_shape,
             indices_to_idx_2(rotated_idx_x, thread_idx_y, cos_sin_strides_1,   \
                              cos_sin_strides_0);                               \
                                                                                \
-        output[out_idx] =                                                      \
-            input[idx] * cos[cos_sin_idx] - input[rot_idx] * sin[cos_sin_idx]; \
-        output[out_rot_idx] = input[rot_idx] * cos[rot_cos_sin_idx] +          \
-                              input[idx] * sin[rot_cos_sin_idx];               \
+        const AccT x0 = (AccT)input[idx];                                      \
+        const AccT x1 = (AccT)input[rot_idx];                                  \
+        output[out_idx] = (T)(x0 * (AccT)cos[cos_sin_idx] -                    \
+                              x1 * (AccT)sin[cos_sin_idx]);                    \
+        output[out_rot_idx] = (T)(x1 * (AccT)cos[rot_cos_sin_idx] +            \
+                                  x0 * (AccT)sin[rot_cos_sin_idx]);            \
     }                                                                          \
                                                                                \
     extern "C" __global__ void apply_rope_nd3_##name(                          \
-        const T *input, const T *cos, const T *sin, T *output,                 \
+        const T *input, const CosT *cos, const CosT *sin, T *output,                 \
         int32_t in_shape_0, int32_t in_shape_1, int32_t in_shape_2,            \
         int32_t in_strides_0, int32_t in_strides_1, int32_t in_strides_2,      \
         int32_t cos_sin_strides_0, int32_t cos_sin_strides_1,                  \
@@ -472,14 +475,16 @@ indices_to_idx_4(int x, int y, int z, int x_shape, int y_shape, int z_shape,
             rotated_idx_x, thread_idx_y, thread_idx_z, cos_sin_strides_2,      \
             cos_sin_strides_1, cos_sin_strides_0);                             \
                                                                                \
-        output[out_idx] =                                                      \
-            input[idx] * cos[cos_sin_idx] - input[rot_idx] * sin[cos_sin_idx]; \
-        output[out_rot_idx] = input[rot_idx] * cos[rot_cos_sin_idx] +          \
-                              input[idx] * sin[rot_cos_sin_idx];               \
+        const AccT x0 = (AccT)input[idx];                                      \
+        const AccT x1 = (AccT)input[rot_idx];                                  \
+        output[out_idx] = (T)(x0 * (AccT)cos[cos_sin_idx] -                    \
+                              x1 * (AccT)sin[cos_sin_idx]);                    \
+        output[out_rot_idx] = (T)(x1 * (AccT)cos[rot_cos_sin_idx] +            \
+                                  x0 * (AccT)sin[rot_cos_sin_idx]);            \
     }                                                                          \
                                                                                \
     extern "C" __global__ void apply_rope_nd4_##name(                          \
-        const T *input, const T *cos, const T *sin, T *output,                 \
+        const T *input, const CosT *cos, const CosT *sin, T *output,                 \
         int32_t in_shape_0, int32_t in_shape_1, int32_t in_shape_2,            \
         int32_t in_shape_3, int32_t in_strides_0, int32_t in_strides_1,        \
         int32_t in_strides_2, int32_t in_strides_3, int32_t cos_sin_strides_0, \
@@ -521,10 +526,12 @@ indices_to_idx_4(int x, int y, int z, int x_shape, int y_shape, int z_shape,
             in_shape_1, in_shape_0, cos_sin_strides_3, cos_sin_strides_2,      \
             cos_sin_strides_1, cos_sin_strides_0);                             \
                                                                                \
-        output[out_idx] =                                                      \
-            input[idx] * cos[cos_sin_idx] - input[rot_idx] * sin[cos_sin_idx]; \
-        output[out_rot_idx] = input[rot_idx] * cos[rot_cos_sin_idx] +          \
-                              input[idx] * sin[rot_cos_sin_idx];               \
+        const AccT x0 = (AccT)input[idx];                                      \
+        const AccT x1 = (AccT)input[rot_idx];                                  \
+        output[out_idx] = (T)(x0 * (AccT)cos[cos_sin_idx] -                    \
+                              x1 * (AccT)sin[cos_sin_idx]);                    \
+        output[out_rot_idx] = (T)(x1 * (AccT)cos[rot_cos_sin_idx] +            \
+                                  x0 * (AccT)sin[rot_cos_sin_idx]);            \
     }
 
 // A running exp-sum taken from its max `from` to `to`. A sum that has only
@@ -890,8 +897,10 @@ __device__ __forceinline__ InT load_normed_input(const InT *x, const InT *residu
     }
 }
 
+// `ScaleRoundT` is the precision the normalized value is rounded to before the scale
+// multiply: `float` leaves the accumulator untouched.
 template <typename InT, typename OutT, int BLOCK_SIZE, bool HAS_RESIDUAL, bool HAS_SCALE,
-          bool ROUND_SCALE_F16>
+          typename ScaleRoundT>
 __device__ void rms_norm_body(const InT *x, const InT *residual, const float *scale,
                                OutT *dst, InT *sum_out, const int32_t shape_0,
                                const int32_t shape_1, const int32_t shape_2,
@@ -939,40 +948,43 @@ __device__ void rms_norm_body(const InT *x, const InT *residual, const float *sc
             // The graph this fusion replaces materializes the norm output at
             // its own precision before the gamma multiply; keeping the f32
             // accumulator here would make the op more precise than that graph.
-            if constexpr (ROUND_SCALE_F16) {
-                normed = (float)(__half)normed;
-            }
+            normed = (float)(ScaleRoundT)normed;
             normed *= scale[i];
         }
         dst[idx] = (OutT)normed;
     }
 }
 
-#define INSTANTIATE_RMS_NORM_VARIANT(suffix, has_residual, has_scale, round16,   \
+#define INSTANTIATE_RMS_NORM_VARIANT(suffix, has_residual, has_scale, RoundT,    \
                                      iname, InT, oname, OutT, bname, block_size)  \
     extern "C" __global__ void rms_norm##suffix##_##bname##iname##_##oname(     \
         const InT *x, const InT *residual, const float *scale, OutT *dst,       \
         InT *sum_out, const int32_t shape_0, const int32_t shape_1,             \
         const int32_t shape_2, const int32_t strides_0, const int32_t strides_1, \
         const int32_t strides_2, const float eps) {                             \
-        rms_norm_body<InT, OutT, block_size, has_residual, has_scale, round16>( \
+        rms_norm_body<InT, OutT, block_size, has_residual, has_scale, RoundT>(  \
             x, residual, scale, dst, sum_out, shape_0, shape_1, shape_2,        \
             strides_0, strides_1, strides_2, eps);                              \
     }
 
+#define INSTANTIATE_RMS_NORM_SCALED(suffix, RoundT, iname, InT, oname, OutT,    \
+                                    bname, block_size)                          \
+    INSTANTIATE_RMS_NORM_VARIANT(_scaled##suffix, false, true, RoundT, iname,   \
+                                  InT, oname, OutT, bname, block_size)          \
+    INSTANTIATE_RMS_NORM_VARIANT(_scaled##suffix##_add, true, true, RoundT,     \
+                                  iname, InT, oname, OutT, bname, block_size)
+
 #define INSTANTIATE_RMS_NORM_INOUT(iname, InT, oname, OutT, bname, block_size)  \
-    INSTANTIATE_RMS_NORM_VARIANT(, false, false, false, iname, InT, oname,      \
+    INSTANTIATE_RMS_NORM_VARIANT(, false, false, float, iname, InT, oname,      \
                                   OutT, bname, block_size)                      \
-    INSTANTIATE_RMS_NORM_VARIANT(_scaled, false, true, false, iname, InT,       \
-                                  oname, OutT, bname, block_size)               \
-    INSTANTIATE_RMS_NORM_VARIANT(_scaled_r16, false, true, true, iname, InT,    \
-                                  oname, OutT, bname, block_size)               \
-    INSTANTIATE_RMS_NORM_VARIANT(_add, true, false, false, iname, InT, oname,   \
+    INSTANTIATE_RMS_NORM_VARIANT(_add, true, false, float, iname, InT, oname,   \
                                   OutT, bname, block_size)                      \
-    INSTANTIATE_RMS_NORM_VARIANT(_scaled_add, true, true, false, iname, InT,    \
-                                  oname, OutT, bname, block_size)               \
-    INSTANTIATE_RMS_NORM_VARIANT(_scaled_r16_add, true, true, true, iname, InT, \
-                                  oname, OutT, bname, block_size)
+    INSTANTIATE_RMS_NORM_SCALED(, float, iname, InT, oname, OutT, bname,        \
+                                block_size)                                     \
+    INSTANTIATE_RMS_NORM_SCALED(_r16, __half, iname, InT, oname, OutT, bname,   \
+                                block_size)                                     \
+    INSTANTIATE_RMS_NORM_SCALED(_rbf16, __nv_bfloat16, iname, InT, oname, OutT, \
+                                bname, block_size)
 
 // Layer norm, one warp per contiguous row: the row is held in registers (`NV` 16-byte
 // vectors per lane), so it is read once, its variance taken from the centered values, and
@@ -1114,27 +1126,42 @@ __device__ void layer_norm_strided(const T *x, const float *scale, const float *
 
 INSTANTIATE_LAYER_NORM(f32, float)
 INSTANTIATE_LAYER_NORM(f16, __half)
+INSTANTIATE_LAYER_NORM(bf16, __nv_bfloat16)
 
-INSTANTIATE_APPLY_ROPE(f32, float)
-INSTANTIATE_APPLY_ROPE(f16, __half)
+INSTANTIATE_APPLY_ROPE(f32, float, float, float)
+INSTANTIATE_APPLY_ROPE(f16, __half, __half, __half)
+INSTANTIATE_APPLY_ROPE(bf16, __nv_bfloat16, __nv_bfloat16, __nv_bfloat16)
+// Half input and output with f32 cos/sin, computed in f32 and rounded once.
+INSTANTIATE_APPLY_ROPE(f16_f32, __half, float, float)
+INSTANTIATE_APPLY_ROPE(bf16_f32, __nv_bfloat16, float, float)
 
 INSTANTIATE_RMS_NORM_INOUT(f32, float, f32, float, small_, 32)
 INSTANTIATE_RMS_NORM_INOUT(f32, float, f32, float, , 1024)
 INSTANTIATE_RMS_NORM_INOUT(f16, __half, f16, __half, small_, 32)
 INSTANTIATE_RMS_NORM_INOUT(f16, __half, f16, __half, , 1024)
+INSTANTIATE_RMS_NORM_INOUT(bf16, __nv_bfloat16, bf16, __nv_bfloat16, small_, 32)
+INSTANTIATE_RMS_NORM_INOUT(bf16, __nv_bfloat16, bf16, __nv_bfloat16, , 1024)
 INSTANTIATE_RMS_NORM_INOUT(f16, __half, f32, float, small_, 32)
 INSTANTIATE_RMS_NORM_INOUT(f16, __half, f32, float, , 1024)
 INSTANTIATE_RMS_NORM_INOUT(f32, float, f16, __half, small_, 32)
 INSTANTIATE_RMS_NORM_INOUT(f32, float, f16, __half, , 1024)
+INSTANTIATE_RMS_NORM_INOUT(bf16, __nv_bfloat16, f32, float, small_, 32)
+INSTANTIATE_RMS_NORM_INOUT(bf16, __nv_bfloat16, f32, float, , 1024)
+INSTANTIATE_RMS_NORM_INOUT(f32, float, bf16, __nv_bfloat16, small_, 32)
+INSTANTIATE_RMS_NORM_INOUT(f32, float, bf16, __nv_bfloat16, , 1024)
 
 INSTANTIATE_SOFTMAX(f32, float, softmax, small_, 32, false)
 INSTANTIATE_SOFTMAX(f32, float, softmax, , 1024, false)
 INSTANTIATE_SOFTMAX(f16, __half, softmax, small_, 32, false)
 INSTANTIATE_SOFTMAX(f16, __half, softmax, , 1024, false)
+INSTANTIATE_SOFTMAX(bf16, __nv_bfloat16, softmax, small_, 32, false)
+INSTANTIATE_SOFTMAX(bf16, __nv_bfloat16, softmax, , 1024, false)
 INSTANTIATE_SOFTMAX(f32, float, log_softmax, small_, 32, true)
 INSTANTIATE_SOFTMAX(f32, float, log_softmax, , 1024, true)
 INSTANTIATE_SOFTMAX(f16, __half, log_softmax, small_, 32, true)
 INSTANTIATE_SOFTMAX(f16, __half, log_softmax, , 1024, true)
+INSTANTIATE_SOFTMAX(bf16, __nv_bfloat16, log_softmax, small_, 32, true)
+INSTANTIATE_SOFTMAX(bf16, __nv_bfloat16, log_softmax, , 1024, true)
 
 // Max and exp-sum of the whole block, in every thread. blockDim.x is a
 // multiple of WARP_SIZE.
@@ -1231,6 +1258,7 @@ static __device__ void softmax_split_finalize(const T *x, T *dst,
 
 INSTANTIATE_SOFTMAX_SPLIT(f32, float)
 INSTANTIATE_SOFTMAX_SPLIT(f16, __half)
+INSTANTIATE_SOFTMAX_SPLIT(bf16, __nv_bfloat16)
 
 #define INSTANTIATE_SCALED_MASKED_SOFTMAX_FOR_T(name, T)                       \
     INSTANTIATE_SCALED_MASKED_SOFTMAX(name, T, 32_, 32)                        \
@@ -1262,17 +1290,23 @@ INSTANTIATE_SOFTMAX_SPLIT(f16, __half)
 
 INSTANTIATE_SCALED_MASKED_SOFTMAX_FOR_T(f32, float)
 INSTANTIATE_SCALED_MASKED_SOFTMAX_FOR_T(f16, __half)
+INSTANTIATE_SCALED_MASKED_SOFTMAX_FOR_T(bf16, __nv_bfloat16)
 INSTANTIATE_SCALED_BOOL_MASKED_SOFTMAX_FOR_T(f32, float)
 INSTANTIATE_SCALED_BOOL_MASKED_SOFTMAX_FOR_T(f16, __half)
+INSTANTIATE_SCALED_BOOL_MASKED_SOFTMAX_FOR_T(bf16, __nv_bfloat16)
 
 INSTANTIATE_REDUCE(f32, float, small_, 32)
 INSTANTIATE_REDUCE(f32, float, , 1024)
 INSTANTIATE_REDUCE(f16, __half, small_, 32)
 INSTANTIATE_REDUCE(f16, __half, , 1024)
+INSTANTIATE_REDUCE(bf16, __nv_bfloat16, small_, 32)
+INSTANTIATE_REDUCE(bf16, __nv_bfloat16, , 1024)
 INSTANTIATE_ARG_REDUCE(f32, float, small_, 32)
 INSTANTIATE_ARG_REDUCE(f32, float, , 1024)
 INSTANTIATE_ARG_REDUCE(f16, __half, small_, 32)
 INSTANTIATE_ARG_REDUCE(f16, __half, , 1024)
+INSTANTIATE_ARG_REDUCE(bf16, __nv_bfloat16, small_, 32)
+INSTANTIATE_ARG_REDUCE(bf16, __nv_bfloat16, , 1024)
 INSTANTIATE_REDUCE_1(any, bool, char, BoolOrOp, small_, 32)
 INSTANTIATE_REDUCE_1(any, bool, char, BoolOrOp, , 1024)
 INSTANTIATE_REDUCE_1(all, bool, char, BoolAndOp, small_, 32)
@@ -1373,8 +1407,10 @@ pool_2d(const T *input, T *output, int32_t n, int32_t c, int32_t ih, int32_t iw,
 
 INSTANTIATE_POOL(max, true, f32, float)
 INSTANTIATE_POOL(max, true, f16, __half)
+INSTANTIATE_POOL(max, true, bf16, __nv_bfloat16)
 INSTANTIATE_POOL(sum, false, f32, float)
 INSTANTIATE_POOL(sum, false, f16, __half)
+INSTANTIATE_POOL(sum, false, bf16, __nv_bfloat16)
 
 // Group norm over an (outer, pre, channels, post) view, in three passes.
 // Stats writes `entries` (count, mean, m2) Welford triples per group: channel
@@ -1539,6 +1575,7 @@ __device__ void group_norm_apply(const T *x, const float *partials, T *y, int32_
 
 INSTANTIATE_GROUP_NORM(f32, float)
 INSTANTIATE_GROUP_NORM(f16, __half)
+INSTANTIATE_GROUP_NORM(bf16, __nv_bfloat16)
 
 // Mamba-2 recurrence: one warp per state row (batch, head, p), the row's N
 // values spread over the lanes and kept in registers across the S steps.
@@ -1612,3 +1649,11 @@ INSTANTIATE_MAMBA2_STATES(f32, float, f32, float)
 INSTANTIATE_MAMBA2_STATES(f32, float, f16, __half)
 INSTANTIATE_MAMBA2_STATES(f16, __half, f32, float)
 INSTANTIATE_MAMBA2_STATES(f16, __half, f16, __half)
+INSTANTIATE_MAMBA2(f32, float, f32, float, bf16, __nv_bfloat16)
+INSTANTIATE_MAMBA2(f32, float, bf16, __nv_bfloat16, f32, float)
+INSTANTIATE_MAMBA2(f32, float, bf16, __nv_bfloat16, bf16, __nv_bfloat16)
+INSTANTIATE_MAMBA2(bf16, __nv_bfloat16, f32, float, f32, float)
+INSTANTIATE_MAMBA2(bf16, __nv_bfloat16, f32, float, bf16, __nv_bfloat16)
+INSTANTIATE_MAMBA2(bf16, __nv_bfloat16, bf16, __nv_bfloat16, f32, float)
+INSTANTIATE_MAMBA2(bf16, __nv_bfloat16, bf16, __nv_bfloat16, bf16,
+                   __nv_bfloat16)

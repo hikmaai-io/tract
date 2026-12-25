@@ -1,6 +1,7 @@
 use crate::internal::*;
 use crate::ops::array::MultiBroadcastTo;
-use tract_data::half::slice::HalfFloatSliceExt;
+use tract_linalg::half_slice::f16_to_f32;
+use tract_linalg::half_slice::f32_to_f16;
 use tract_linalg::multithread::par_chunks_mut;
 
 pub fn cast(to: DatumType) -> Cast {
@@ -26,6 +27,80 @@ pub fn wire_cast(
         wires.push(wire);
     }
     Ok(wires)
+}
+
+/// Evaluates a BF16 op through its F32 implementation. `eval` receives the type it must
+/// produce: F32 in place of a BF16 `out_dt`, any other type unchanged (comparisons stay
+/// bool). A BF16 result is rounded once, from the F32 output.
+pub(crate) fn eval_bf16_through_f32(
+    out_dt: DatumType,
+    eval: impl FnOnce(DatumType) -> TractResult<Tensor>,
+) -> TractResult<Tensor> {
+    if out_dt == DatumType::BF16 {
+        Ok(eval(DatumType::F32)?.cast_to::<bf16>()?.into_owned())
+    } else {
+        eval(out_dt)
+    }
+}
+
+/// Evaluates an op whose output type follows its bf16 inputs through its f32 implementation:
+/// bf16 inputs are widened to f32 and f32 outputs rounded back to bf16 once.
+pub(crate) fn eval_op_bf16_through_f32(
+    inputs: TVec<TValue>,
+    eval: impl FnOnce(TVec<TValue>) -> TractResult<TVec<TValue>>,
+) -> TractResult<TVec<TValue>> {
+    let inputs = inputs
+        .into_iter()
+        .map(|t| {
+            if t.datum_type() == DatumType::BF16 {
+                Ok(t.cast_to::<f32>()?.into_owned().into_tvalue())
+            } else {
+                Ok(t)
+            }
+        })
+        .collect::<TractResult<TVec<_>>>()?;
+    eval(inputs)?
+        .into_iter()
+        .map(|t| {
+            if t.datum_type() == DatumType::F32 {
+                Ok(t.cast_to::<bf16>()?.into_owned().into_tvalue())
+            } else {
+                Ok(t)
+            }
+        })
+        .collect()
+}
+
+/// Replaces `node` by `f32_op` on f32 copies of its bf16 inputs: the codegen route for ops
+/// with no bf16 kernel. Inputs flagged in `keep_bf16` are wired as they are, for an `f32_op`
+/// that reads them in bf16 itself. A bf16 output is rounded back once; an output declared in
+/// another type (f32 accumulation of bf16 operands) is left as `f32_op` produces it.
+pub(crate) fn wire_bf16_through_f32(
+    model: &TypedModel,
+    node: &TypedNode,
+    f32_op: impl Into<Box<dyn TypedOp>>,
+    keep_bf16: &[bool],
+) -> TractResult<TypedModelPatch> {
+    let mut patch = TypedModelPatch::new("bf16 through f32");
+    let mut inputs = patch.taps(model, &node.inputs)?;
+    for (ix, input) in inputs.iter_mut().enumerate() {
+        if patch.outlet_fact(*input)?.datum_type == DatumType::BF16
+            && !keep_bf16.get(ix).copied().unwrap_or(false)
+        {
+            *input = patch.wire_node(
+                format!("{}.input_{ix}_as_f32", node.name),
+                cast(f32::datum_type()),
+                &[*input],
+            )?[0];
+        }
+    }
+    let output_dt = model.outlet_fact(node.id.into())?.datum_type;
+    let mut output = patch.wire_node(format!("{}.f32", node.name), f32_op, &inputs)?[0];
+    if output_dt == DatumType::BF16 {
+        output = patch.wire_node(&node.name, cast(DatumType::BF16), &[output])?[0];
+    }
+    patch.shunt_outside(model, node.id.into(), output)?;
+    Ok(patch)
 }
 
 #[derive(Debug, Clone, new, Hash, PartialEq, Eq)]
@@ -67,8 +142,8 @@ impl EvalOp for Cast {
     }
 }
 
-/// An f16 to f32 or f32 to f16 cast, converted with the half slice conversions
-/// across the executor's threads; `None` for any other pair of types.
+/// An f16 to f32 or f32 to f16 cast, converted across the executor's threads; `None` for any
+/// other pair of types.
 pub(crate) fn par_half_cast(input: &Tensor, to: DatumType) -> TractResult<Option<Tensor>> {
     let from = input.datum_type();
     if !matches!((from, to), (DatumType::F16, DatumType::F32) | (DatumType::F32, DatumType::F16)) {
@@ -82,13 +157,13 @@ pub(crate) fn par_half_cast(input: &Tensor, to: DatumType) -> TractResult<Option
         if from == DatumType::F16 {
             let src = src.as_slice::<f16>()?;
             par_chunks_mut(dst.as_slice_mut::<f32>()?, 1, len, |first, chunk| {
-                src[first..][..chunk.len()].convert_to_f32_slice(chunk);
+                f16_to_f32(&src[first..][..chunk.len()], chunk);
                 Ok(())
             })?;
         } else {
             let src = src.as_slice::<f32>()?;
             par_chunks_mut(dst.as_slice_mut::<f16>()?, 1, len, |first, chunk| {
-                chunk.convert_from_f32_slice(&src[first..][..chunk.len()]);
+                f32_to_f16(&src[first..][..chunk.len()], chunk);
                 Ok(())
             })?;
         }

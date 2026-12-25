@@ -1,4 +1,4 @@
-pub(crate) mod quant_act_q81;
+pub(crate) mod quant_act_q8_1;
 
 use cudarc::cublas::{self, CudaBlas, Gemm};
 use cudarc::cublaslt::{Matmul, MatmulConfig};
@@ -15,11 +15,11 @@ use tract_gpu::utils::{as_quant_fact, get_quant_fact};
 use crate::GGML_Q_ROW_PADDING;
 use crate::context::{TractCudaStream, cuda_context};
 use crate::kernels::launch_args::TractLaunchArgs;
-use crate::kernels::matmul::quant_act_q81::{QUANTIZE_BLOCK_SIZE, QUANTIZE_BLOCK_SIZE_MMQ};
+use crate::kernels::matmul::quant_act_q8_1::{QUANTIZE_BLOCK_SIZE, QUANTIZE_BLOCK_SIZE_MMQ};
 use crate::kernels::{
     LibraryName, get_cuda_view, get_cuda_view_mut, get_sliced_cuda_view, get_sliced_cuda_view_mut,
 };
-use crate::utils::{get_ggml_q_fact, get_ggml_q81_fact};
+use crate::utils::{get_ggml_q_fact, get_ggml_q8_1_fact};
 
 use DatumType::{F16, F32};
 
@@ -45,7 +45,7 @@ fn squeeze_batch_axes(s: &[usize]) -> TractResult<TVec<usize>> {
     Ok(tvec![s[..rank - 2].iter().product(), s[rank - 2], s[rank - 1],])
 }
 
-fn mmq_get_nbytes_shared_q40(mmq_weights: usize, mmq_act: usize) -> usize {
+fn mmq_get_nbytes_shared(mmq_weights: usize, mmq_act: usize) -> usize {
     let nb_ids = mmq_weights * size_of::<i32>();
     let mmq_tile_w_l = MMQ_MMA_TILE_X_K_Q8_0;
     let nbs_w = mmq_act * mmq_tile_w_l * size_of::<i32>();
@@ -59,10 +59,10 @@ pub fn get_concrete_shapes(
     a: &DeviceTensor,
     b: &DeviceTensor,
 ) -> TractResult<(Vec<usize>, Vec<usize>)> {
-    let q81_a = get_ggml_q81_fact(a);
-    ensure!(get_ggml_q_fact(b).is_none() || q81_a.is_some());
+    let q8_1_a = get_ggml_q8_1_fact(a);
+    ensure!(get_ggml_q_fact(b).is_none() || q8_1_a.is_some());
 
-    let a_shape = match q81_a {
+    let a_shape = match q8_1_a {
         Some(bqf) => {
             let concrete = bqf.concrete_in_shape()?;
             a.shape().iter().copied().chain(concrete.iter().copied()).collect()
@@ -342,7 +342,7 @@ where
                 &act_view.transmute::<F>(act_view.len() / size_of::<F>()).unwrap(),
                 &mut c_view.transmute_mut::<F>(c_view.len() / size_of::<F>()).unwrap(),
             )
-        };
+        }?;
     }
 
     if let Some((start, end)) = events {
@@ -351,17 +351,21 @@ where
     Ok(())
 }
 
-/// f16 GEMM with the per-output-feature `bias` (length `n`) added by cuBLASLt's bias
-/// epilogue, in the F32 accumulator before the output is rounded.
-fn dispatch_cublaslt_gemm_bias(
+/// f16 or bf16 GEMM with the per-output-feature `bias` (length `n`) added by cuBLASLt's bias
+/// epilogue, in the F32 accumulator before the output is rounded. `F` is the type of the
+/// activations, weights, bias and output.
+fn dispatch_cublaslt_gemm_bias<F: Datum>(
     stream: &TractCudaStream,
     weights: &DeviceTensor,
     activs: &DeviceTensor,
     c: &DeviceTensor,
     bias: &DeviceTensor,
     params: GemmParams,
-) -> TractResult<()> {
-    ensure!(params.dts == [DatumType::F16; 3] && bias.datum_type() == DatumType::F16);
+) -> TractResult<()>
+where
+    cudarc::cublaslt::CudaBlasLT: Matmul<F>,
+{
+    ensure!(params.dts == [F::datum_type(); 3] && bias.datum_type() == F::datum_type());
     ensure!(bias.len() == params.n);
     let events = stream.record_profile_events()?;
     let lt = stream.cublas_lt()?;
@@ -398,10 +402,10 @@ fn dispatch_cublaslt_gemm_bias(
         unsafe {
             lt.matmul(
                 cfg,
-                &w_view.transmute::<f16>(w_view.len() / size_of::<f16>()).unwrap(),
-                &act_view.transmute::<f16>(act_view.len() / size_of::<f16>()).unwrap(),
-                &mut c_view.transmute_mut::<f16>(c_view.len() / size_of::<f16>()).unwrap(),
-                Some(&bias_view.transmute::<f16>(params.n).unwrap()),
+                &w_view.transmute::<F>(w_view.len() / size_of::<F>()).unwrap(),
+                &act_view.transmute::<F>(act_view.len() / size_of::<F>()).unwrap(),
+                &mut c_view.transmute_mut::<F>(c_view.len() / size_of::<F>()).unwrap(),
+                Some(&bias_view.transmute::<F>(params.n).unwrap()),
                 None,
             )
         }?;
@@ -421,9 +425,10 @@ fn kernel_name_ggml_q(
 ) -> TractResult<(LibraryName, String)> {
     let need_check = !params.n.is_multiple_of(mmq_act);
     let fixup_str = if fixup { "stream_k_fixup_" } else { "" };
-    let (library, tag) = crate::utils::ggml_q_kernels(format)
+    let format = crate::utils::ggml_quant(format)
         .with_context(|| format!("No GGML quantized kernel for {format:?}"))?;
-    Ok((library, format!("mul_mat_{tag}_{fixup_str}{mmq_w}_8_{need_check}")))
+    let name = format.name();
+    Ok((LibraryName::GgmlQ(format), format!("mul_mat_{name}_{fixup_str}{mmq_w}_8_{need_check}")))
 }
 
 fn find_best_mmq_w(smbpo: usize, m: usize) -> usize {
@@ -434,7 +439,7 @@ fn find_best_mmq_w(smbpo: usize, m: usize) -> usize {
     while mmq_w <= MMQ_X_MAX && ntiles_w_best > 1 {
         mmq_w += 8;
         let granularity = if mmq_w >= 48 { 16 } else { 8 };
-        if (mmq_w % granularity != 0 || mmq_get_nbytes_shared_q40(mmq_w, MMQ_X_MAX) > smbpo) {
+        if (mmq_w % granularity != 0 || mmq_get_nbytes_shared(mmq_w, MMQ_X_MAX) > smbpo) {
             continue;
         }
         let ntiles_w = m.div_ceil(mmq_w);
@@ -557,7 +562,7 @@ fn dispatch_ggml_matmul_q(
     let batch_ratio = params.act_batch / params.w_batch;
 
     let mmq_w_best = find_best_mmq_w(props.sharedMemPerBlockOptin, params.m);
-    let nbytes_shared = mmq_get_nbytes_shared_q40(mmq_w_best, MMQ_X_MAX);
+    let nbytes_shared = mmq_get_nbytes_shared(mmq_w_best, MMQ_X_MAX);
 
     let ntx = params.m.div_ceil(mmq_w_best);
     let nty = params.n.div_ceil(MMQ_X_MAX);
@@ -622,9 +627,11 @@ fn dispatch_ggml_matvec_q(
 
     let batch_ratio = params.act_batch / params.w_batch;
 
-    let (library, tag) = crate::utils::ggml_q_kernels(format)
+    let format = crate::utils::ggml_quant(format)
         .with_context(|| format!("No GGML quantized kernel for {format:?}"))?;
-    let func = context.load_pipeline(library, format!("mul_vec_{tag}_m_{}", params.m))?;
+    let library = LibraryName::GgmlQ(format);
+    let func =
+        context.load_pipeline(library, format!("mul_vec_{}_m_{}", format.name(), params.m))?;
     let mut launch_args = TractLaunchArgs::new(stream, &func);
     launch_args.push_view(weights);
     launch_args.push_view(activs);
@@ -674,7 +681,7 @@ impl GgmlGemm {
         b_dt: DatumType,
     ) -> TractResult<TVec<TypedFact>> {
         let out_dt = self.output_dt(a_dt, b_dt)?;
-        ensure!([DatumType::F16, DatumType::F32].contains(&out_dt));
+        ensure!([DatumType::F16, DatumType::BF16, DatumType::F32].contains(&out_dt));
         Ok(tvec!(out_dt.fact(shape)))
     }
 
@@ -757,9 +764,20 @@ impl GgmlGemm {
             out.shape(),
         )?;
 
+        if params.k == 0 {
+            ensure!(bias.is_none(), "GEMM with an empty contraction and a bias");
+            let len = out.len() * out.datum_type().size_of();
+            stream.memset_zeros(&mut get_sliced_cuda_view_mut(out, 0, len)?)?;
+            return Ok(());
+        }
+
         if let Some(bias) = bias {
             ensure!(get_ggml_q_fact(weights).is_none());
-            dispatch_cublaslt_gemm_bias(stream, weights, activs, out, bias, params)?;
+            if bias.datum_type() == DatumType::BF16 {
+                dispatch_cublaslt_gemm_bias::<bf16>(stream, weights, activs, out, bias, params)?;
+            } else {
+                dispatch_cublaslt_gemm_bias::<f16>(stream, weights, activs, out, bias, params)?;
+            }
         } else if let Some(bqf) = get_ggml_q_fact(weights) {
             let act_view = get_cuda_view(activs);
             let w_view = get_cuda_view(weights);
@@ -793,6 +811,8 @@ impl GgmlGemm {
             dispatch_ggml_skinny_f32(stream, weights, activs, out, params)?;
         } else if activs.datum_type() == DatumType::F32 {
             dispatch_cublas_gemm::<f32>(stream, weights, activs, out, params)?;
+        } else if activs.datum_type() == DatumType::BF16 {
+            dispatch_cublas_gemm::<bf16>(stream, weights, activs, out, params)?;
         } else {
             ensure!(activs.datum_type() == F16);
             dispatch_cublas_gemm::<f16>(stream, weights, activs, out, params)?;
@@ -806,7 +826,7 @@ impl GgmlGemm {
 mod tests {
     use super::*;
 
-    use crate::kernels::matmul::quant_act_q81::GgmlQuantQ81;
+    use crate::kernels::matmul::quant_act_q8_1::GgmlQuantQ81;
     use crate::ops::GgmlQuantQ81Fact;
     use crate::utils::pad_ggml_q;
     use num_traits::AsPrimitive;
@@ -815,7 +835,9 @@ mod tests {
     use proptest::prelude::*;
     use tract_core::ops::einsum::prefix_matmul::PrefixMatMul;
     use tract_core::tract_data::itertools::Itertools;
-    use tract_core::tract_linalg::block_quant::{BlockQuant, BlockQuantStorage, Q4_0};
+    use tract_core::tract_linalg::block_quant::{
+        BlockQuant, BlockQuantStorage, Q4_0, Q4_K, Q5_K, Q6_K, Q8_0,
+    };
     use tract_gpu::tensor::IntoDevice;
 
     pub(crate) fn run_mmm_test_case(
@@ -860,6 +882,13 @@ mod tests {
                 )?
             };
 
+            if act_dt == DatumType::BF16 {
+                activs = activs.cast_to_dt(DatumType::BF16)?.into_owned();
+            }
+            if w_dt == DatumType::BF16 {
+                weights = weights.cast_to_dt(DatumType::BF16)?.into_owned();
+            }
+
             let cuda_output = GgmlGemm.eval(
                 stream,
                 &activs.clone().into_device()?,
@@ -870,8 +899,7 @@ mod tests {
                 transpose_a,
                 transpose_b,
                 transpose_c: false,
-                quantize_output: None,
-                operating_dt: Some(act_dt),
+                compute_dt: Some(act_dt),
             };
 
             // Compare to full precision
@@ -904,6 +932,11 @@ mod tests {
         run_mmm_test_case((2, 1, 8, 62, 2), false, true, F16, F16)?;
         run_mmm_test_case((2, 2, 2, 128, 9), false, true, F16, F16)?;
         run_mmm_test_case((4, 1, 1, 128, 9), false, true, F16, F16)?;
+
+        run_mmm_test_case((1, 1, 1, 2, 1), false, true, DatumType::BF16, DatumType::BF16)?;
+        run_mmm_test_case((2, 1, 8, 62, 2), false, true, DatumType::BF16, DatumType::BF16)?;
+        run_mmm_test_case((2, 2, 3, 128, 9), false, true, DatumType::BF16, DatumType::BF16)?;
+        run_mmm_test_case((4, 1, 1, 4096, 33), false, true, DatumType::BF16, DatumType::BF16)?;
         Ok(())
     }
 
@@ -1097,7 +1130,7 @@ mod tests {
         fn mmm_ggml_prop_f32(pb in <MmmProblem<f32>>::arbitrary_with(
             MmmProblemParams {
                 force_k_as_inner_axis: true,
-                q4_0_weights: false,
+                weights_format: None,
             }
         )) {
             let output = pb.run().unwrap();
@@ -1108,7 +1141,7 @@ mod tests {
         fn mmm_ggml_prop_f16(pb in <MmmProblem<f16>>::arbitrary_with(
             MmmProblemParams {
                 force_k_as_inner_axis: true,
-                q4_0_weights: false,
+                weights_format: None,
             }
         )) {
             let output = pb.run().unwrap();
@@ -1119,7 +1152,51 @@ mod tests {
         fn mmm_ggml_prop_q4(pb in <MmmProblem<f32>>::arbitrary_with(
             MmmProblemParams {
                 force_k_as_inner_axis: true,
-                q4_0_weights: true,
+                weights_format: Some(&Q4_0),
+            }
+        )) {
+            let output = pb.run().unwrap();
+            prop_assert!(output.close_enough(&pb.reference().unwrap(), Approximation::VeryApproximate).is_ok())
+        }
+
+        #[test]
+        fn mmm_ggml_prop_q4_k(pb in <MmmProblem<f32>>::arbitrary_with(
+            MmmProblemParams {
+                force_k_as_inner_axis: true,
+                weights_format: Some(&Q4_K),
+            }
+        )) {
+            let output = pb.run().unwrap();
+            prop_assert!(output.close_enough(&pb.reference().unwrap(), Approximation::VeryApproximate).is_ok())
+        }
+
+        #[test]
+        fn mmm_ggml_prop_q5_k(pb in <MmmProblem<f32>>::arbitrary_with(
+            MmmProblemParams {
+                force_k_as_inner_axis: true,
+                weights_format: Some(&Q5_K),
+            }
+        )) {
+            let output = pb.run().unwrap();
+            prop_assert!(output.close_enough(&pb.reference().unwrap(), Approximation::VeryApproximate).is_ok())
+        }
+
+        #[test]
+        fn mmm_ggml_prop_q6_k(pb in <MmmProblem<f32>>::arbitrary_with(
+            MmmProblemParams {
+                force_k_as_inner_axis: true,
+                weights_format: Some(&Q6_K),
+            }
+        )) {
+            let output = pb.run().unwrap();
+            prop_assert!(output.close_enough(&pb.reference().unwrap(), Approximation::VeryApproximate).is_ok())
+        }
+
+        #[test]
+        fn mmm_ggml_prop_q8_0(pb in <MmmProblem<f32>>::arbitrary_with(
+            MmmProblemParams {
+                force_k_as_inner_axis: true,
+                weights_format: Some(&Q8_0),
             }
         )) {
             let output = pb.run().unwrap();
@@ -1130,26 +1207,33 @@ mod tests {
     /// Tiles over 64 rows need more shared memory than a kernel is granted by default.
     #[test]
     fn mmm_ggml_q4_tall_tile() -> TractResult<()> {
-        let (b, m, k, n) = (1, 128, 64, 128);
-        let data = |len: usize| (0..len).map(|i| (i % 7) as f32 / 7.0).collect();
-        let pb = MmmProblem::<f32> {
-            b,
-            m,
-            k,
-            n,
-            lhs: data(b * m * k),
-            transpose_lhs: false,
-            rhs: data(b * n * k),
-            transpose_rhs: true,
-            q4_0: true,
-        };
-        pb.run()?.close_enough(&pb.reference()?, Approximation::VeryApproximate)
+        let formats: [(&'static dyn BlockQuant, usize); 5] =
+            [(&Q4_0, 64), (&Q8_0, 64), (&Q4_K, 768), (&Q5_K, 768), (&Q6_K, 768)];
+        for (format, k) in formats {
+            let (b, m, n) = (1, 128, 128);
+            let data = |len: usize| (0..len).map(|i| (i % 7) as f32 / 7.0).collect();
+            let pb = MmmProblem::<f32> {
+                b,
+                m,
+                k,
+                n,
+                lhs: data(b * m * k),
+                transpose_lhs: false,
+                rhs: data(b * n * k),
+                transpose_rhs: true,
+                weights_format: Some(format),
+            };
+            pb.run()?
+                .close_enough(&pb.reference()?, Approximation::VeryApproximate)
+                .with_context(|| format!("{format}"))?;
+        }
+        Ok(())
     }
 
     #[derive(Default, Debug, Clone)]
     pub struct MmmProblemParams {
         pub force_k_as_inner_axis: bool,
-        pub q4_0_weights: bool,
+        pub weights_format: Option<&'static dyn BlockQuant>,
     }
 
     #[derive(Debug)]
@@ -1166,7 +1250,7 @@ mod tests {
         pub transpose_lhs: bool,
         pub rhs: Vec<F>,
         pub transpose_rhs: bool,
-        pub q4_0: bool,
+        pub weights_format: Option<&'static dyn BlockQuant>,
     }
 
     impl<F> Arbitrary for MmmProblem<F>
@@ -1180,8 +1264,8 @@ mod tests {
         fn arbitrary_with(params: MmmProblemParams) -> Self::Strategy {
             (1usize..4, 1usize..16, 1usize..128, 1usize..16)
                 .prop_flat_map(move |(b, m, mut k, n)| {
-                    if params.q4_0_weights {
-                        k = k.div_ceil(32) * 32
+                    if let Some(format) = params.weights_format {
+                        k = k.next_multiple_of(format.block_len())
                     };
 
                     let lhs_len = b * m * k;
@@ -1211,7 +1295,7 @@ mod tests {
                         transpose_lhs,
                         rhs,
                         transpose_rhs,
-                        q4_0: params.q4_0_weights,
+                        weights_format: params.weights_format,
                     }
                 })
                 .boxed()
@@ -1228,8 +1312,7 @@ mod tests {
                 transpose_a: self.transpose_lhs,
                 transpose_b: self.transpose_rhs,
                 transpose_c: false,
-                quantize_output: None,
-                operating_dt: Some(F::datum_type()),
+                compute_dt: Some(F::datum_type()),
             };
 
             let lhs_tensor = if self.transpose_lhs {
@@ -1243,8 +1326,8 @@ mod tests {
                 Tensor::from_shape(&[self.b, self.k, self.n], &self.rhs)?
             };
 
-            if self.q4_0 {
-                rhs_tensor = Q4_0.simulate_precision_loss(rhs_tensor, 2)?
+            if let Some(format) = self.weights_format {
+                rhs_tensor = format.simulate_precision_loss(rhs_tensor, 2)?
             };
             let output = matmul.eval(
                 &EvalContext::out_of_plan(),
@@ -1261,7 +1344,7 @@ mod tests {
                 } else {
                     let mut lhs =
                         Tensor::from_shape(&[self.b, self.m, self.k], &self.lhs)?.into_device()?;
-                    if self.q4_0 {
+                    if self.weights_format.is_some() {
                         let act_shape_tdim: ShapeFact = tvec![
                             TDim::Val(self.b as i64),
                             TDim::Val(self.m as i64),
@@ -1279,10 +1362,8 @@ mod tests {
                     lhs
                 };
                 let rhs = if self.transpose_rhs {
-                    if !self.q4_0 {
-                        Tensor::from_shape(&[self.b, self.n, self.k], &self.rhs)?
-                    } else {
-                        let w_quant = Q4_0.quant_f32(
+                    if let Some(format) = self.weights_format {
+                        let w_quant = format.quant_f32(
                             &self
                                 .rhs
                                 .clone()
@@ -1291,15 +1372,17 @@ mod tests {
                                 .collect_vec(),
                         )?;
                         let bqs = BlockQuantStorage::new(
-                            Box::new(Q4_0),
+                            tract_core::dyn_clone::clone_box(format),
                             self.b * self.n,
                             self.k,
                             Arc::new(w_quant),
                         )?;
-                        let padded_q40 = pad_ggml_q(&bqs, self.b * self.n, self.k)?;
+                        let padded = pad_ggml_q(&bqs, self.b * self.n, self.k)?;
                         let padded_k = self.k.next_multiple_of(crate::GGML_Q_ROW_PADDING);
-                        padded_q40
+                        padded
                             .into_tensor_with_shape(f32::datum_type(), &[self.b, self.n, padded_k])
+                    } else {
+                        Tensor::from_shape(&[self.b, self.n, self.k], &self.rhs)?
                     }
                 } else {
                     Tensor::from_shape(&[self.b, self.k, self.n], &self.rhs)?

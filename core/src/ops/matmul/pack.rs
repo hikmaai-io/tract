@@ -81,7 +81,7 @@ impl EvalOp for OptMatMulPack {
 }
 
 crate::declare_knob!(
-    scopable TRACT_LAZY_PACK_MIN_BYTES,
+    prepare TRACT_LAZY_PACK_MIN_BYTES,
     usize,
     default_lazy_pack_min_bytes(),
     "Runtime A operand bytes from which a matmul packs panel by panel inside the kernel loop rather than up front, read when the matmul is lowered. Defaults to one core's share of L2, or never when that share is under 512 KiB or unknown."
@@ -97,7 +97,7 @@ fn default_lazy_pack_min_bytes() -> usize {
 }
 
 crate::declare_knob!(
-    TRACT_KEPT_PACK_BYTES,
+    global TRACT_KEPT_PACK_BYTES,
     usize,
     64 << 20,
     "Bytes of packed matmul operands a session may keep between turns to repack in place."
@@ -320,46 +320,51 @@ impl OptMatMulPack {
                     LazyPackedInput::new(format, arc.clone(), offset, self.k_axis, self.mn_axis)?;
                 values.push(match lazy {
                     Some(lazy) => Box::new(lazy),
-                    None => unsafe {
-                        let view =
-                            TensorView::from_bytes(&input, offset, input.shape(), input.strides());
+                    None => {
+                        let view = TensorView::from_bytes(
+                            &input,
+                            offset as usize,
+                            input.shape(),
+                            input.strides(),
+                        )?;
                         format.prepare_one_view(&view, self.k_axis, self.mn_axis)?
-                    },
+                    }
                 });
             }
             let stores = PackedMatrixStorage::new_batched(&output_shape, values)
                 .into_tensor(input.datum_type());
             return Ok(tvec!(stores.into_tvalue()));
         }
-        unsafe {
-            let stores = if output_shape.iter().all(|d| *d == 1) {
-                let packed = packer.prepare_one_view(&input.view(), self.k_axis, self.mn_axis)?;
-                PackedMatrixStorage::new_batched(&output_shape, tvec![packed])
-                    .into_tensor(input.datum_type())
-            } else {
-                let mut bc_shape: TVec<usize> = input.shape().into();
-                bc_shape[self.k_axis] = 1;
-                bc_shape[self.mn_axis] = 1;
+        let stores = if output_shape.iter().all(|d| *d == 1) {
+            let packed = packer.prepare_one_view(&input.view(), self.k_axis, self.mn_axis)?;
+            PackedMatrixStorage::new_batched(&output_shape, tvec![packed])
+                .into_tensor(input.datum_type())
+        } else {
+            let mut bc_shape: TVec<usize> = input.shape().into();
+            bc_shape[self.k_axis] = 1;
+            bc_shape[self.mn_axis] = 1;
 
-                let mut values: TVec<Box<dyn MMMInputValue>> =
-                    TVec::with_capacity(output_shape.iter().product());
-                for coord in indices(&*bc_shape) {
-                    let offset = coord
-                        .as_array_view()
-                        .iter()
-                        .zip(input.strides())
-                        .map(|(x, s)| *x as isize * s)
-                        .sum::<isize>()
-                        * input.datum_type().size_of() as isize;
-                    let view =
-                        TensorView::from_bytes(&input, offset, input.shape(), input.strides());
-                    values.push(packer.prepare_one_view(&view, self.k_axis, self.mn_axis)?);
-                }
-                PackedMatrixStorage::new_batched(&output_shape, values)
-                    .into_tensor(input.datum_type())
-            };
-            Ok(tvec!(stores.into_tvalue()))
-        }
+            let mut values: TVec<Box<dyn MMMInputValue>> =
+                TVec::with_capacity(output_shape.iter().product());
+            for coord in indices(&*bc_shape) {
+                let offset = coord
+                    .as_array_view()
+                    .iter()
+                    .zip(input.strides())
+                    .map(|(x, s)| *x as isize * s)
+                    .sum::<isize>()
+                    * input.datum_type().size_of() as isize;
+                let view = TensorView::from_bytes(
+                    &input,
+                    offset as usize,
+                    input.shape(),
+                    input.strides(),
+                )?;
+                values.push(packer.prepare_one_view(&view, self.k_axis, self.mn_axis)?);
+            }
+            PackedMatrixStorage::new_batched(&output_shape, values).into_tensor(input.datum_type())
+        };
+        Ok(tvec!(stores.into_tvalue()))
     }
 
     /// The plain packed format `input` of this shape is packed with, if any:
@@ -398,7 +403,8 @@ impl OptMatMulPack {
         bc_shape[self.k_axis] = 1;
         bc_shape[self.mn_axis] = 1;
         for (value, coord) in storage.values_mut().iter_mut().zip(indices(&*bc_shape)) {
-            let view = TensorView::offsetting(input, coord.slice())?;
+            // `coord` walks `bc_shape`, which is `input`'s shape with two axes at 1.
+            let view = unsafe { input.view_offsetting_unchecked(coord.slice()) };
             let packed = value.downcast_mut::<EagerPackedInput>().unwrap();
             format.repack_tensor_view(packed, &view, self.k_axis, self.mn_axis)?;
         }

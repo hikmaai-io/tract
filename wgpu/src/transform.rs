@@ -9,7 +9,9 @@ use tract_core::ops::array::Gather;
 use tract_core::ops::array::Topk;
 use tract_core::ops::cnn::conv::{rewrite_kernel_conv_in_oihw, rewrite_kernel_deconv_in_oihw};
 use tract_core::ops::cnn::{Conv, Deconv, rewrite_conv_1d_to_2d, rewrite_conv_with_n_axis};
-use tract_core::ops::einsum::prefix_matmul::{PrefixMatMul, rewrite_einsum_to_prefix_matmul};
+use tract_core::ops::einsum::prefix_matmul::{
+    PrefixMatMul, PrefixMatMulTarget, rewrite_einsum_to_prefix_matmul,
+};
 use tract_core::ops::konst::Const;
 use tract_core::ops::logic::Iff;
 use tract_core::ops::nn::resize::Resize;
@@ -66,6 +68,18 @@ macro_rules! register_wgpu_op {
 #[derive(Debug, Default)]
 pub struct WgpuTransform;
 
+/// Layout costs on wgpu: depthwise convolutions run several times faster NCHW, the convolutions Winograd takes are
+/// pinned there, since the rewrite only takes NCHW, and the matmul kernels run the order of channels-first pointwise
+/// convolutions faster.
+const WGPU_LAYOUT_COSTS: tract_core::optim::cnn_layout::mincut::LayoutCosts =
+    tract_core::optim::cnn_layout::mincut::LayoutCosts {
+        depthwise: tract_core::optim::cnn_layout::mincut::DepthwisePreference::Nchw,
+        nchw_pin: Some(crate::rewrite_rules::winograd_conv),
+        depthwise_other: 4.0,
+        gemm_other: 1.25,
+        ..tract_core::optim::cnn_layout::mincut::LayoutCosts::CPU
+    };
+
 impl ModelTransform for WgpuTransform {
     fn name(&self) -> StaticName {
         "wgpu-transform".into()
@@ -74,7 +88,11 @@ impl ModelTransform for WgpuTransform {
     fn transform(&self, model: &mut TypedModel) -> TractResult<()> {
         crate::kernels::pool::link_translators();
         let shader_f16 = wgpu_context().shader_f16();
-        tract_gpu::rewrite_rules::conv_nhwc::restore_channels_first(model)?;
+        tract_core::optim::cnn_layout::plan_with(
+            model,
+            tract_core::optim::cnn_layout::CnnLayout::Mincut,
+            &WGPU_LAYOUT_COSTS,
+        )?;
         Rewriter::default()
             .with_rule_for("flatten_unfused_sdpa", flatten_unfused_sdpa)
             .rewrite(&(), model)?;
@@ -87,7 +105,7 @@ impl ModelTransform for WgpuTransform {
             .rewrite(&(), model)?;
         // Pointwise convolutions reach the backend as EinSum, so a segmenter is
         // mostly matmuls until this runs.
-        rewrite_einsum_to_prefix_matmul(model, false)?;
+        rewrite_einsum_to_prefix_matmul(model, PrefixMatMulTarget::Device)?;
         Rewriter::default()
             .with_rule_for("rewrite_kernel_conv_in_oihw", rewrite_kernel_conv_in_oihw)
             .with_rule_for("rewrite_kernel_deconv_in_oihw", rewrite_kernel_deconv_in_oihw)
@@ -107,8 +125,15 @@ impl ModelTransform for WgpuTransform {
             )
             .with_rule_for("float_gather_nd_indices", float_gather_nd_indices)
             .with_rule_for("conv_to_winograd_f43", crate::rewrite_rules::conv_to_winograd_f43)
+            .with_rule_for(
+                "fold_zero_pad_into_stride2_conv",
+                crate::rewrite_rules::fold_zero_pad_into_stride2_conv,
+            )
             .rewrite(&(), model)?;
         *model = self.translate_model(model)?;
+        Rewriter::default()
+            .with_rule_for("fuse_guided_upsample", crate::rewrite_rules::fuse_guided_upsample)
+            .rewrite(&(), model)?;
         Rewriter::default()
             .with_rule_for("fuse_decoder_gate", crate::rewrite_rules::fuse_decoder_gate)
             .rewrite(&shader_f16, model)?;
@@ -132,9 +157,16 @@ impl ModelTransform for WgpuTransform {
             )
             .rewrite(&(), model)?;
         Rewriter::default()
+            .with_rule_for("fuse_window_into_gemm", crate::rewrite_rules::fuse_window_into_gemm)
+            .rewrite(&(), model)?;
+        Rewriter::default()
             .with_rule_for("fuse_gemm_epilogue", crate::rewrite_rules::fuse_gemm_epilogue)
             .with_rule_for("fuse_conv_epilogue", crate::rewrite_rules::fuse_conv_epilogue)
             .with_rule_for("fuse_deconv_epilogue", crate::rewrite_rules::fuse_deconv_epilogue)
+            .with_rule_for(
+                "fuse_layer_norm_epilogue",
+                crate::rewrite_rules::fuse_layer_norm_epilogue,
+            )
             .rewrite(&(), model)?;
         Rewriter::default()
             .with_rule_for("fuse_concat_resize", crate::rewrite_rules::fuse_concat_resize)
@@ -168,7 +200,9 @@ fn flatten_unfused_sdpa(
 /// The inputs a kernel reads as bool, bytes packed four to a word. Every other
 /// input of a translated node is a float.
 fn reads_bool_input(node: &TypedNode, slot: usize) -> bool {
-    slot == 1 && node.op_is::<tract_transformers::ops::scaled_masked_softmax::ScaledMaskedSoftmax>()
+    (slot == 1
+        && node.op_is::<tract_transformers::ops::scaled_masked_softmax::ScaledMaskedSoftmax>())
+        || (slot == 3 && node.op_is::<tract_transformers::ops::sdpa::Sdpa>())
 }
 
 fn try_make_wgpu_op(
@@ -402,7 +436,7 @@ fn split_multi_axis_reduce(
     let mut axes = op.axes.clone();
     axes.sort();
     for (i, &axis) in axes.iter().rev().enumerate() {
-        let single = Reduce { axes: tvec![axis], reducer: op.reducer };
+        let single = Reduce::new(tvec![axis], op.reducer);
         wire = patch.wire_node(format!("{node_name}.axis_{i}"), single, &[wire])?[0];
     }
     patch.shunt_outside(model, node.id.into(), wire)?;

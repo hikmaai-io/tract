@@ -4,14 +4,10 @@ use tract_gpu::tensor::DeviceTensor;
 
 use crate::kernels::shaders::{
     ChainStep, EntryPoint, GRID_LIMIT, LayoutKind, ModuleKey, ModuleKind, PipelineKey, ShaderDtype,
-    WORKGROUP, binary_ops_wgsl, epilogue_body, keys_for, pack_u32s, preamble, unary_ops_wgsl,
+    WORKGROUP, binary_ops_wgsl, epilogue_body, pack_u32s, preamble, unary_ops_wgsl,
 };
 use crate::utils::{element_offset, get_wgpu_buffer};
 use crate::with_wgpu_queue;
-
-pub fn all_pipeline_keys(shader_f16: bool) -> Vec<PipelineKey> {
-    keys_for(ModuleKind::Deconv, &["conv_transpose2d"], shader_f16)
-}
 
 fn as_u32_i32(v: i32) -> u32 {
     v as u32
@@ -339,6 +335,8 @@ mod tests {
                 kernel_format: KernelFormat::OIHW,
                 adjustments: tvec![0, 0],
                 group: 1,
+                compute_dt: None,
+                out_dt: f32::datum_type(),
             };
             let y = model.wire_node("deconv", deconv, &[x, k, bias])?[0];
             let y = model.wire_node("sigmoid", tract_core::ops::nn::sigmoid(), &[y])?[0];

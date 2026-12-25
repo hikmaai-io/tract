@@ -54,6 +54,13 @@ impl EvalOp for Downsample {
 
     fn eval(&self, _ctx: &EvalContext, inputs: TVec<TValue>) -> TractResult<TVec<TValue>> {
         let input = args_1!(inputs);
+        if self.stride > 0
+            && self.modulo <= input.shape()[self.axis]
+            && input.datum_type().is_copy()
+            && input.is_plain_ram()
+        {
+            return Ok(tvec!(self.eval_rows(&input)?.into_tvalue()));
+        }
         unsafe {
             let t = if self.modulo > input.shape()[self.axis] {
                 let mut shape: TVec<usize> = input.shape().into();
@@ -81,6 +88,43 @@ impl EvalOp for Downsample {
             };
             Ok(tvec!(t.into_tvalue()))
         }
+    }
+}
+
+impl Downsample {
+    /// Forward-strided downsampling of a plain copy tensor, row by row across the
+    /// executor. A row is the slab below the downsampled axis: output row `r` is
+    /// input row `modulo + (r % out_len) * stride` of block `r / out_len`, where a
+    /// block is everything below the axes before it.
+    fn eval_rows(&self, input: &Tensor) -> TractResult<Tensor> {
+        let dt = input.datum_type();
+        let shape = input.shape();
+        let in_len = shape[self.axis];
+        let out_len = (in_len - self.modulo).div_ceil(self.stride as usize);
+        let mut out_shape: TVec<usize> = shape.into();
+        out_shape[self.axis] = out_len;
+        let row = shape[self.axis + 1..].iter().product::<usize>() * dt.size_of();
+        let mut output = unsafe { Tensor::uninitialized_dt(dt, &out_shape)? };
+        if row == 0 || output.len() == 0 {
+            return Ok(output);
+        }
+        let src = input.as_bytes();
+        let elems = output.len();
+        tract_linalg::multithread::par_chunks_mut(
+            output.as_bytes_mut(),
+            row,
+            elems,
+            |first, chunk| {
+                for (ix, dst) in chunk.chunks_exact_mut(row).enumerate() {
+                    let r = first + ix;
+                    let at =
+                        (r / out_len) * in_len + self.modulo + (r % out_len) * self.stride as usize;
+                    dst.copy_from_slice(&src[at * row..][..row]);
+                }
+                Ok(())
+            },
+        )?;
+        Ok(output)
     }
 }
 
@@ -112,6 +156,20 @@ impl TypedOp for Downsample {
         }
         pull_downsample_up(model, node)
             .with_context(|| format!("Pulling {} over {}", node, model.node(node.inputs[0].node)))
+    }
+
+    /// Any change that keeps the downsampled axis whole: the axis follows it, input and output
+    /// take the same change.
+    fn change_axes(
+        &self,
+        model: &TypedModel,
+        node: &TypedNode,
+        _io: InOut,
+        change: &AxisOp,
+    ) -> TractResult<Option<AxisChangeConsequence>> {
+        rule_if_some!(axis = change.transform_axis(self.axis));
+        let op = Downsample { axis, ..self.clone() };
+        Ok(Some(AxisChangeConsequence::new(model, node, Some(Box::new(op)), change)))
     }
 
     as_op!();
@@ -166,4 +224,26 @@ fn pull_downsample_up(
         return Ok(Some(patch));
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn downsample_axis_follows_change() -> TractResult<()> {
+        let mut model = TypedModel::default();
+        let x = model.add_source("x", f32::fact([1, 3, 6, 8]))?;
+        let down = model.wire_node("down", Downsample::new(2, 2, 0), &[x])?;
+        model.select_output_outlets(&down)?;
+        let node = model.node(down[0].node);
+        let op = node.op_as::<Downsample>().unwrap();
+        let moved = op.change_axes(&model, node, InOut::In(0), &AxisOp::Move(1, 3))?.unwrap();
+        let moved = moved.substitute_op.unwrap();
+        ensure!(moved.downcast_ref::<Downsample>().unwrap().axis == 1);
+        ensure!(op.change_axes(&model, node, InOut::In(0), &AxisOp::Rm(2))?.is_none());
+        let added = op.change_axes(&model, node, InOut::Out(0), &AxisOp::Add(0))?.unwrap();
+        ensure!(added.substitute_op.unwrap().downcast_ref::<Downsample>().unwrap().axis == 3);
+        Ok(())
+    }
 }

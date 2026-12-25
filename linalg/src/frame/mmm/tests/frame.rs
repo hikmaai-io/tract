@@ -99,7 +99,7 @@ where
     let mut found = Tensor::zero::<TC>(&[m, n])?;
     let c_store = unsafe {
         ker.c_from_data_and_strides(TC::datum_type().size_of(), n as isize, 1)
-            .wrap(&found.view_mut())
+            .wrap(&mut found.view_mut())
     };
     let mut spec: TVec<FusedSpec> = spec.into();
     spec.push(FusedSpec::Store(c_store));
@@ -248,7 +248,7 @@ where
             ker,
             m,
             n,
-            &[FusedSpec::AddUnicast(store_spec.wrap(&d.view()))],
+            &[FusedSpec::AddUnicast(store_spec.wrap_read(&d.view()))],
             |r, c| view_d[(r, c)].as_(),
         )
     }
@@ -333,7 +333,7 @@ pub fn lazy_a<K: MatMatMulKer, TA: LADatum>(ker: &K) -> TractResult<()> {
         let run = |pa: &dyn MMMInputValue| -> TractResult<Tensor> {
             let mut c = Tensor::zero_dt(TA::datum_type(), &[m, n])?;
             unsafe {
-                let store = ker.c_view(Some(0), Some(1)).wrap(&c.view_mut());
+                let store = ker.c_view(Some(0), Some(1)).wrap(&mut c.view_mut());
                 ker.run(
                     m,
                     n,
@@ -350,6 +350,24 @@ pub fn lazy_a<K: MatMatMulKer, TA: LADatum>(ker: &K) -> TractResult<()> {
             Ok(c)
         };
         assert_eq!(run(&lazy)?, run(&*eager)?, "lazy A k={k} m={m} n={n}");
+    }
+    Ok(())
+}
+
+#[test]
+fn float_kernel_refuses_bf16_stores() -> TractResult<()> {
+    let ker = &*crate::generic::mmm::generic_f32_4x4;
+    let mut c = Tensor::zero_dt(DatumType::BF16, &[4, 4])?;
+    let operand = Tensor::zero_dt(DatumType::BF16, &[4, 4])?;
+    let mut f32_c = Tensor::zero::<f32>(&[4, 4])?;
+    unsafe {
+        let store = ker.c_view(Some(0), Some(1)).wrap(&mut c.view_mut());
+        assert!(ker.run(4, 4, &[FusedSpec::Store(store)]).is_err());
+        let unicast = ker.c_view(Some(0), Some(1)).wrap_read(&operand.view());
+        let f32_store = ker.c_view(Some(0), Some(1)).wrap(&mut f32_c.view_mut());
+        assert!(
+            ker.run(4, 4, &[FusedSpec::AddUnicast(unicast), FusedSpec::Store(f32_store)]).is_err()
+        );
     }
     Ok(())
 }

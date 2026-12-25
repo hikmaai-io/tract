@@ -89,8 +89,6 @@ fn transformed_weights(
     co: usize,
     ci: usize,
 ) -> TractResult<Tensor> {
-    // `cast_to` panics on a named weight it cannot load; this read fails instead.
-    kernel.try_as_plain_ram()?;
     let kernel = kernel.cast_to::<f32>()?;
     let kernel = kernel.try_as_plain_ram()?.as_slice::<f32>()?;
     let mut u = Tensor::zero_dt(dt, &[36, 1, co, ci])?;
@@ -101,6 +99,143 @@ fn transformed_weights(
         _ => transform_kernels(kernel, &mut u, |u: &mut [f32], v| u.copy_from_slice(v))?,
     }
     Ok(u)
+}
+
+/// The kernel's bytes as a plain tensor of its own. A named weight streams them, so its own
+/// cache stays empty and the bytes go when the caller drops them.
+fn read_kernel(kernel: &Tensor) -> TractResult<Tensor> {
+    let Some(named) = kernel.storage_as::<NamedStorage>() else {
+        return Ok(kernel.clone());
+    };
+    struct Fill<'a>(&'a mut [u8], usize);
+    impl WeightSink for Fill<'_> {
+        fn buffer(&mut self, _remaining: usize) -> TractResult<&mut [u8]> {
+            Ok(&mut self.0[self.1..])
+        }
+        fn filled(&mut self, len: usize) -> TractResult<()> {
+            self.1 += len;
+            Ok(())
+        }
+    }
+    let mut plain = Tensor::zero_dt(kernel.datum_type(), kernel.shape())?;
+    let mut fill = Fill(plain.as_bytes_mut(), 0);
+    named.stream_bytes(&mut fill)?;
+    ensure!(fill.1 == fill.0.len(), "Weight {:?} streamed short", named.name());
+    Ok(plain)
+}
+
+/// The Winograd-transformed weights of a 3x3 kernel, `[36, 1, co, ci]` in `dt`, computed only
+/// when needed: a GPU upload computes, uploads and drops them, one convolution at a time, and
+/// a host read computes them once and keeps them. Lazy, so nothing folds them and a kernel
+/// that is itself a lazy weight is only read then.
+#[derive(Debug)]
+pub struct WinogradWeights {
+    kernel: Arc<Tensor>,
+    dt: DatumType,
+    co: usize,
+    ci: usize,
+    host: std::sync::OnceLock<Arc<Tensor>>,
+}
+
+impl WinogradWeights {
+    fn new(kernel: Arc<Tensor>, dt: DatumType, co: usize, ci: usize) -> WinogradWeights {
+        WinogradWeights { kernel, dt, co, ci, host: Default::default() }
+    }
+
+    fn into_tensor(self) -> Tensor {
+        let (dt, co, ci) = (self.dt, self.co, self.ci);
+        Tensor::from_storage(dt, &[36, 1, co, ci], self)
+    }
+
+    /// The transformed weights, computed afresh and not kept.
+    pub fn compute(&self) -> TractResult<Tensor> {
+        if let Some(host) = self.host.get() {
+            return Ok((**host).clone());
+        }
+        transformed_weights(&read_kernel(&self.kernel)?, self.dt, self.co, self.ci)
+    }
+
+    fn materialize(&self) -> TractResult<&Arc<Tensor>> {
+        if let Some(host) = self.host.get() {
+            return Ok(host);
+        }
+        let u = self.compute()?.into_arc_tensor();
+        Ok(self.host.get_or_init(|| u))
+    }
+}
+
+impl PartialEq for WinogradWeights {
+    fn eq(&self, other: &Self) -> bool {
+        self.kernel == other.kernel && self.dt == other.dt
+    }
+}
+
+impl Eq for WinogradWeights {}
+
+impl std::fmt::Display for WinogradWeights {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Winograd({:?} {}x{})", self.dt, self.co, self.ci)
+    }
+}
+
+impl TensorStorage for WinogradWeights {
+    fn byte_len(&self) -> usize {
+        36 * self.co * self.ci * self.dt.size_of()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.byte_len() == 0
+    }
+
+    fn deep_clone(&self) -> Box<dyn TensorStorage> {
+        let copy = WinogradWeights::new(self.kernel.clone(), self.dt, self.co, self.ci);
+        if let Some(h) = self.host.get() {
+            let _ = copy.host.set(Arc::clone(h));
+        }
+        Box::new(copy)
+    }
+
+    fn as_plain_ram(&self) -> Option<&PlainStorage> {
+        self.host.get().and_then(|h| h.as_plain_ram_storage())
+    }
+
+    fn as_plain_ram_mut(&mut self) -> Option<&mut PlainStorage> {
+        self.materialize().ok()?;
+        Arc::make_mut(self.host.get_mut()?).as_plain_ram_storage_mut()
+    }
+
+    fn into_plain_ram(self: Box<Self>) -> Option<PlainStorage> {
+        let me = *self;
+        me.materialize().ok()?;
+        let host = me.host.into_inner()?;
+        let host = Arc::try_unwrap(host).unwrap_or_else(|shared| (*shared).clone());
+        host.into_blob().ok().map(PlainStorage::from)
+    }
+
+    fn dyn_hash(&self, mut state: &mut dyn std::hash::Hasher) {
+        self.kernel.hash(&mut state);
+        self.dt.hash(&mut state);
+    }
+
+    fn exotic_fact(&self, _shape: &[usize]) -> TractResult<Option<Box<dyn ExoticFact>>> {
+        Ok(None)
+    }
+
+    fn is_exotic(&self) -> bool {
+        false
+    }
+
+    fn in_ram(&self) -> bool {
+        self.host.get().is_some()
+    }
+
+    fn stays_lazy(&self) -> bool {
+        true
+    }
+
+    fn materialize_plain_ram(&self) -> TractResult<&PlainStorage> {
+        self.materialize()?.as_plain_ram_storage().context("Winograd weights are not plain")
+    }
 }
 
 /// `G v`, written out to share the sums `G`'s rows have in common: it runs nine times per
@@ -165,6 +300,61 @@ fn output_transform() -> TractResult<Tensor> {
     Tensor::from_shape(&[16, 36], &t)
 }
 
+/// The geometry of a convolution Winograd F(4,3) takes, whatever its data format.
+struct Geometry {
+    n: usize,
+    ih: usize,
+    iw: usize,
+    ph: usize,
+    pw: usize,
+    oh: usize,
+    ow: usize,
+}
+
+fn geometry(model: &TypedModel, node: &TypedNode, op: &Conv) -> TractResult<Option<Geometry>> {
+    let spec = &op.pool_spec;
+    rule_if!(
+        op.group == 1
+            && !op.quantized
+            && op.kernel_fmt == KernelFormat::OIHW
+            && spec.data_format.has_n()
+            && spec.kernel_shape == tvec![3, 3]
+            && spec.stride(0) == 1
+            && spec.stride(1) == 1
+            && spec.dilation(0) == 1
+            && spec.dilation(1) == 1
+    );
+    let facts = model.node_input_facts(node.id)?;
+    rule_if!(facts.len() == 3);
+    let dt = facts[0].datum_type;
+    rule_if!(matches!(dt, DatumType::F32 | DatumType::F16));
+    rule_if!(facts[1].konst.as_ref().is_some_and(|k| {
+        k.datum_type() == dt && k.shape() == [op.output_channels(), op.input_channels(), 3, 3]
+    }));
+    let in_shape = spec.data_format.shape(&facts[0].shape)?;
+    rule_if_some!(n = in_shape.n().and_then(|d| d.as_usize()));
+    rule_if_some!(ih = in_shape.hw_dims()[0].as_usize());
+    rule_if_some!(iw = in_shape.hw_dims()[1].as_usize());
+    let padding = spec.computed_padding(in_shape.hw_dims());
+    rule_if_some!(ph = padding[0].pad_before.as_usize());
+    rule_if_some!(pw = padding[1].pad_before.as_usize());
+    rule_if_some!(oh = padding[0].convoluted.as_usize());
+    rule_if_some!(ow = padding[1].convoluted.as_usize());
+    let nt = oh.div_ceil(4) * ow.div_ceil(4);
+    rule_if!(
+        op.input_channels() * op.output_channels() >= WINOGRAD_MIN_CHANNEL_PRODUCT
+            && nt >= WINOGRAD_MIN_TILES
+    );
+    Ok(Some(Geometry { n, ih, iw, ph, pw, oh, ow }))
+}
+
+/// Whether [`conv_to_winograd_f43`] takes a convolution once it runs NCHW. The wgpu transform pins these
+/// convolutions to NCHW in the layout planner's costs, since the rewrite only takes NCHW.
+pub fn winograd_conv(model: &TypedModel, node: &TypedNode) -> TractResult<bool> {
+    let Some(op) = node.op_as::<Conv>() else { return Ok(false) };
+    Ok(geometry(model, node, op)?.is_some())
+}
+
 /// Rewrites a `Conv(stride 1, dilation 1, 3x3, group 1, f32 or f16, NCHW)` as
 /// Winograd F(4,3). Emits only core ops the wgpu backend already runs: the
 /// padding folds into the extraction convolution's own padding, the
@@ -177,41 +367,15 @@ pub fn conv_to_winograd_f43(
     name: &str,
     op: &Conv,
 ) -> TractResult<Option<TypedModelPatch>> {
-    let spec = &op.pool_spec;
-    rule_if!(
-        op.group == 1
-            && op.q_params.is_none()
-            && op.kernel_fmt == KernelFormat::OIHW
-            && spec.data_format == DataFormat::NCHW
-            && spec.kernel_shape == tvec![3, 3]
-            && spec.stride(0) == 1
-            && spec.stride(1) == 1
-            && spec.dilation(0) == 1
-            && spec.dilation(1) == 1
-    );
+    rule_if!(op.pool_spec.data_format == DataFormat::NCHW);
+    rule_if_some!(Geometry { n, ih, iw, ph, pw, oh, ow } = geometry(model, node, op)?);
     let facts = model.node_input_facts(node.id)?;
-    rule_if!(facts.len() == 3);
     let dt = facts[0].datum_type;
-    rule_if!(matches!(dt, DatumType::F32 | DatumType::F16));
-    rule_if_some!(
-        kernel = facts[1].konst.as_ref().filter(|k| {
-            k.datum_type() == dt && k.shape() == [op.output_channels(), op.input_channels(), 3, 3]
-        })
-    );
-    let in_shape = spec.data_format.shape(&facts[0].shape)?;
-    rule_if_some!(n = in_shape.n().and_then(|d| d.as_usize()));
-    rule_if_some!(ih = in_shape.hw_dims()[0].as_usize());
-    rule_if_some!(iw = in_shape.hw_dims()[1].as_usize());
-    let padding = spec.computed_padding(in_shape.hw_dims());
-    rule_if_some!(ph = padding[0].pad_before.as_usize());
-    rule_if_some!(pw = padding[1].pad_before.as_usize());
-    rule_if_some!(oh = padding[0].convoluted.as_usize());
-    rule_if_some!(ow = padding[1].convoluted.as_usize());
+    rule_if_some!(kernel = facts[1].konst.as_ref());
     let (ci, co) = (op.input_channels(), op.output_channels());
     let nth = oh.div_ceil(4);
     let ntw = ow.div_ceil(4);
     let nt = nth * ntw;
-    rule_if!(ci * co >= WINOGRAD_MIN_CHANNEL_PRODUCT && nt >= WINOGRAD_MIN_TILES);
     // The extraction conv's padding must cover the conv's own plus enough extra
     // to feed whole 6x6 windows: (ih + pad_h + extra_h - 6) / 4 + 1 == nth.
     let extra_h = 4 * nth + 2 - ih - ph;
@@ -225,8 +389,10 @@ pub fn conv_to_winograd_f43(
         input_transform_weights(ci)?.cast_to_dt(dt)?.into_owned(),
     )?;
     let zero = patch.add_const(format!("{name}.wino.zero"), Tensor::zero_dt(dt, &[ci * 36])?)?;
-    let w_u =
-        patch.add_const(format!("{name}.wino.g"), transformed_weights(kernel, dt, co, ci)?)?;
+    let w_u = patch.add_const(
+        format!("{name}.wino.g"),
+        WinogradWeights::new(kernel.clone(), dt, co, ci).into_tensor(),
+    )?;
     let w_at = patch
         .add_const(format!("{name}.wino.at"), output_transform()?.cast_to_dt(dt)?.into_owned())?;
 
@@ -242,7 +408,9 @@ pub fn conv_to_winograd_f43(
         },
         kernel_fmt: KernelFormat::OIHW,
         group: ci,
-        q_params: None,
+        compute_dt: None,
+        out_dt: dt,
+        quantized: false,
     };
     let mut wire = patch.wire_node(format!("{name}.wino.d"), extract, &[data, w_in, zero])?[0];
     wire = patch.wire_node(
@@ -260,8 +428,7 @@ pub fn conv_to_winograd_f43(
         transpose_a: false,
         transpose_b: false,
         transpose_c: false,
-        quantize_output: None,
-        operating_dt: None,
+        compute_dt: None,
     };
     wire = patch.wire_node(format!("{name}.wino.m"), no_transpose, &[w_u, wire])?[0];
     wire = patch.wire_node(
@@ -275,13 +442,8 @@ pub fn conv_to_winograd_f43(
     // the permuted 6-D view instead: the elementwise kernel reads its operand
     // through strides and writes contiguous, folding the decode into a dispatch
     // that already ran. Without a bias the two Moves stand alone.
-    let all_transposed = PrefixMatMul {
-        transpose_a: true,
-        transpose_b: true,
-        transpose_c: true,
-        quantize_output: None,
-        operating_dt: None,
-    };
+    let all_transposed =
+        PrefixMatMul { transpose_a: true, transpose_b: true, transpose_c: true, compute_dt: None };
     wire = patch.wire_node(format!("{name}.wino.y"), all_transposed, &[wire, w_at])?[0];
     wire = patch.wire_node(
         format!("{name}.wino.tiles"),

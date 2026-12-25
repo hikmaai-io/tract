@@ -22,8 +22,15 @@ pub use act_f16::arm64simd_sigmoid_f16_4n;
 pub use act_f16::arm64simd_silu_f16_4n;
 pub use act_f16::arm64simd_silu_f16_lut_8n;
 pub use act_f16::arm64simd_tanh_f16_4n;
+#[cfg(target_arch = "aarch64")]
+pub(crate) use act_f16::cvt_f16_to_f32;
+#[cfg(target_arch = "aarch64")]
+pub(crate) use act_f16::cvt_f32_to_f16;
+#[cfg(target_arch = "aarch64")]
+pub(crate) use act_f16::f16_sum_f32;
 pub use by_scalar::*;
 pub use depthwise::depthwise_c_f32 as arm64simd_depthwise_c_f32;
+pub use depthwise::depthwise_rows_f32 as arm64simd_depthwise_rows_f32;
 pub use depthwise::depthwise_w_f32 as arm64simd_depthwise_w_f32;
 pub use exp::arm64simd_exp_f32_16n;
 pub use gelu::arm64simd_gelu_f32_4n;
@@ -39,7 +46,7 @@ pub use silu_fused::arm64simd_silu_f32_4n_fused;
 pub use sum::arm64simd_sum_f32_16n;
 pub use unicast::*;
 
-use crate::block_quant::{PackedBlockQuantFormat, Q2_0_T, Q4_0};
+use crate::block_quant::{PackedBlockQuantFormat, Q2_0_T, Q4_0, Q4_K, Q5_K, Q6_K, Q8_0};
 use crate::pack::PackedFormat;
 
 use super::Kind;
@@ -74,6 +81,22 @@ fn q40p32z16se() -> PackedBlockQuantFormat {
     PackedBlockQuantFormat::new(&Q4_0, 32, 16, true)
 }
 
+fn q4kp32z16() -> PackedBlockQuantFormat {
+    PackedBlockQuantFormat::new(&Q4_K, 32, 16, false)
+}
+
+fn q5kp32z16() -> PackedBlockQuantFormat {
+    PackedBlockQuantFormat::new(&Q5_K, 32, 16, false)
+}
+
+fn q6kp32z16() -> PackedBlockQuantFormat {
+    PackedBlockQuantFormat::new(&Q6_K, 32, 16, false)
+}
+
+fn q80p32() -> PackedBlockQuantFormat {
+    PackedBlockQuantFormat::new(&Q8_0, 32, 1, false)
+}
+
 fn q20tp32() -> PackedBlockQuantFormat {
     PackedBlockQuantFormat::new(&Q2_0_T, 32, 0, false)
 }
@@ -84,6 +107,16 @@ MMMExternKernel!(aarch64; arm64simd_mmm_f32_32x1_gen<f32>(32, 1)@(16, 16)
     packing[3] = f16f16 => |k| k.with_packing(f16::packing(32), f16::packing(1));
     packing[4] = f32f16 => |k| k.with_packing(f32::packing(32), f16::packing(1));
     packing[5] = f16f32 => |k| k.with_packing(f16::packing(32), f32::packing(1));
+    packing[6] = q4kf16 => |k| k.with_packing(q4kp32z16(), f16::packing(1));
+    packing[7] = q4kf32 => |k| k.with_packing(q4kp32z16(), f32::packing(1));
+    packing[8] = q6kf16 => |k| k.with_packing(q6kp32z16(), f16::packing(1));
+    packing[9] = q6kf32 => |k| k.with_packing(q6kp32z16(), f32::packing(1));
+    packing[10] = q80f16 => |k| k.with_packing(q80p32(), f16::packing(1));
+    packing[11] = q80f32 => |k| k.with_packing(q80p32(), f32::packing(1));
+    packing[12] = q5kf16 => |k| k.with_packing(q5kp32z16(), f16::packing(1));
+    packing[13] = q5kf32 => |k| k.with_packing(q5kp32z16(), f32::packing(1));
+    packing[14] = q20tf16 => |k| k.with_packing(q20tp32(), f16::packing(1));
+    packing[15] = q20tf32 => |k| k.with_packing(q20tp32(), f32::packing(1));
 
     store(f16)
 );
@@ -109,6 +142,23 @@ MMMExternKernel!(aarch64; arm64simd_mmm_i32_8x8<i32>(8, 8)@(16, 16)
 // Gated on `tract_arm64_dotprod` (set by build.rs when the assembler can encode
 // `sdot`; binutils < 2.30 cannot). On old toolchains the kernel is omitted and
 // dispatch falls back to the SMLAL 8x8 i32 kernel.
+// bf16 x bf16 into f32 accumulators with BFDOT, both operands packed by K pairs. BFDOT treats
+// bf16 subnormals as zero and rounds its products to odd before the accumulation: that is the
+// platform's native bf16 behaviour. Packing 0 is the plain f32 loop of the generic kernel of the
+// same shape, never preferred over it: these kernels only win the bf16 queries.
+#[cfg(tract_arm64_bf16)]
+MMMExternKernel! { aarch64; arm64bf16_mmm_f32_8x8<f32>(8, 8)@(16, 16) isa(Aarch64Bf16)
+    packing[1] = bf16bf16 => |k| k.with_packing(crate::pack::PackedHalfPairs::bf16(8), crate::pack::PackedHalfPairs::bf16(8));
+    boost(|| crate::isa::NEVER_PREFERRED)
+    store(bf16)
+}
+#[cfg(tract_arm64_bf16)]
+MMMExternKernel! { aarch64; arm64bf16_mmm_f32_64x1<f32>(64, 1)@(16, 16) isa(Aarch64Bf16)
+    packing[1] = bf16bf16 => |k| k.with_packing(crate::pack::PackedHalfPairs::bf16(64), crate::pack::PackedHalfPairs::bf16(1));
+    boost(|| crate::isa::NEVER_PREFERRED)
+    store(bf16)
+}
+
 #[cfg(tract_arm64_dotprod)]
 MMMExternKernel!(aarch64; arm64simd_mmm_i32_8x8_dot<i32>(8, 8)@(16, 16)
    isa(Aarch64DotProd)
@@ -125,3 +175,83 @@ MMMExternKernel!(aarch64; arm64simd_mmm_i32_64x1<i32>(64, 1)@(16, 1)
 
 routine_ew_extern!(aarch64; Tanh, f32, arm64simd_tanh_f32_4n, 4, 4);
 routine_ew_extern!(aarch64; Sigmoid, f32, arm64simd_sigmoid_f32_4n, 4, 4);
+
+#[cfg(all(test, tract_arm64_bf16))]
+mod tests {
+    use super::*;
+    use crate::frame::mmm::{AsInputValue, FusedSpec};
+    use crate::isa::Isa;
+    use crate::mmm::Query;
+    use tract_data::internal::*;
+
+    /// bf16 weights and activations run on the BFDOT kernels where the arm64bf16 tier applies
+    /// (only the GEMV on SME and AMX hosts), with an odd K, and f32 matmuls never pick them.
+    #[test]
+    fn bf16_activations_run_on_bfdot() -> TractResult<()> {
+        let isa = crate::isa::native();
+        let matrix_unit = isa.has(Isa::Aarch64Sme) || isa.has(Isa::Aarch64AppleAmx);
+        let sve_bf16 = cfg!(tract_sve_bf16) && isa.has(Isa::Aarch64Sve2);
+        if !isa.has(Isa::Aarch64Bf16) || sve_bf16 {
+            return Ok(());
+        }
+        let dispatch = crate::MmmDispatch::native();
+        let (m, k) = (150usize, 45usize);
+        for (n, expected) in [
+            (1usize, arm64bf16_mmm_f32_64x1.name.as_str()),
+            (8, arm64bf16_mmm_f32_8x8.name.as_str()),
+            (13, arm64bf16_mmm_f32_8x8.name.as_str()),
+        ] {
+            if matrix_unit && n > 1 {
+                continue;
+            }
+            let query = |weight: DatumType, activation| Query {
+                weight: weight.into(),
+                activation,
+                accumulators: tvec!(DatumType::F32),
+                store: Some(DatumType::F32),
+                allow_extractor: true,
+                m: Some(m),
+                k: Some(k),
+                n: Some(n),
+            };
+            let f32_pick = dispatch.pick(&query(DatumType::F32, DatumType::F32)).unwrap();
+            assert!(!f32_pick.0.name().starts_with("arm64bf16"), "f32 got {}", f32_pick.0.name());
+            let (mmm, packing, pe) = dispatch
+                .pick(&query(DatumType::BF16, DatumType::BF16))
+                .context("no kernel for bf16 x bf16")?;
+            assert_eq!(mmm.name(), expected);
+            assert!(pe.is_none());
+            let a: Vec<f32> = (0..m * k).map(|i| ((i * 7 % 23) as f32 - 11.0) / 8.0).collect();
+            let b: Vec<f32> = (0..k * n).map(|i| ((i * 5 % 13) as f32 - 6.0) / 4.0).collect();
+            let a = tract_ndarray::Array2::from_shape_vec((m, k), a)?.into_tensor();
+            let b = tract_ndarray::Array2::from_shape_vec((k, n), b)?.into_tensor();
+            let (pack_a, pack_b) = &mmm.packings()[packing];
+            let pa = pack_a.prepare_one(&*a.cast_to_dt(DatumType::BF16)?, 1, 0)?;
+            let pb = pack_b.prepare_one(&*b.cast_to_dt(DatumType::BF16)?, 0, 1)?;
+            let mut c = Tensor::zero::<f32>(&[m, n])?;
+            unsafe {
+                let store = mmm.c_view(Some(0), Some(1)).wrap(&mut c.view_mut());
+                mmm.run(
+                    m,
+                    n,
+                    &[
+                        FusedSpec::AddMatMul {
+                            a: AsInputValue::Borrowed(&*pa),
+                            b: AsInputValue::Borrowed(&*pb),
+                            packing,
+                        },
+                        FusedSpec::Store(store),
+                    ],
+                )?;
+            }
+            let expected = a
+                .to_plain_array_view::<f32>()?
+                .into_dimensionality::<tract_ndarray::Ix2>()?
+                .dot(&b.to_plain_array_view::<f32>()?.into_dimensionality::<tract_ndarray::Ix2>()?)
+                .into_tensor();
+            c.close_enough(&expected, Approximation::Close)
+                .with_context(|| format!("n={n} {}", mmm.name()))?;
+        }
+        Ok(())
+    }
+}

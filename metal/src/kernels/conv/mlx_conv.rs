@@ -5,6 +5,7 @@
 //! the direct kernel by `mlx_conv_supported`.
 
 use crate::encoder::EncoderExt;
+use crate::transform::is_metal_float;
 use crate::{ConstantValues, LibraryName, MetalStream, Value};
 use anyhow::ensure;
 use metal::MTLSize;
@@ -82,10 +83,10 @@ fn lcm(a: i32, b: i32) -> i32 {
 /// Whether the ported kernel can take this convolution: NHWC f16/f32, one
 /// group, rank-2 spatial, `OHWI` weights, no output padding tricks.
 pub fn mlx_conv_eligible(op: &Conv, in_facts: &[&TypedFact]) -> bool {
-    if op.group != 1 || op.q_params.is_some() {
+    if op.group != 1 || op.quantized {
         return false;
     }
-    if !matches!(in_facts[0].datum_type, DatumType::F16 | DatumType::F32) {
+    if !is_metal_float(in_facts[0].datum_type) {
         return false;
     }
     if in_facts[0].datum_type != in_facts[1].datum_type {
@@ -136,7 +137,8 @@ fn mlx_tname(dt: DatumType) -> TractResult<&'static str> {
     match dt {
         DatumType::F32 => Ok("float32"),
         DatumType::F16 => Ok("float16"),
-        _ => bail!("MLX conv: F32/F16 only, got {dt:?}"),
+        DatumType::BF16 => Ok("bfloat16"),
+        _ => bail!("MLX conv: F32/F16/BF16 only, got {dt:?}"),
     }
 }
 
@@ -348,12 +350,10 @@ fn dispatch_general_conv_2d(
 /// Runtime counterpart of `mlx_conv_supported`, checked against the device
 /// tensors actually being dispatched.
 pub fn mlx_conv_dispatchable(op: &Conv, input: &DeviceTensor, weights: &DeviceTensor) -> bool {
-    if op.group != 1 || op.q_params.is_some() || op.kernel_fmt != KernelFormat::OHWI {
+    if op.group != 1 || op.quantized || op.kernel_fmt != KernelFormat::OHWI {
         return false;
     }
-    if !matches!(input.datum_type(), DatumType::F16 | DatumType::F32)
-        || input.datum_type() != weights.datum_type()
-    {
+    if !is_metal_float(input.datum_type()) || input.datum_type() != weights.datum_type() {
         return false;
     }
     if !op.pool_spec.data_format.c_is_last() || input.rank() != 4 || weights.rank() != 4 {
@@ -374,16 +374,14 @@ pub fn mlx_conv_dispatchable(op: &Conv, input: &DeviceTensor, weights: &DeviceTe
 /// per group in and out, kernel up to 7×7, stride up to 2, channels a multiple
 /// of 16 — mlx's own gate, plus NHWC and a contiguous `OHWI` kernel.
 pub fn mlx_depthwise_eligible(op: &Conv, in_facts: &[&TypedFact]) -> bool {
-    if op.q_params.is_some() || op.group < 2 {
+    if op.quantized || op.group < 2 {
         return false;
     }
     let (c, o) = (op.pool_spec.input_channels, op.pool_spec.output_channels);
     if c != o || op.group != c || !c.is_multiple_of(16) {
         return false;
     }
-    if !matches!(in_facts[0].datum_type, DatumType::F16 | DatumType::F32)
-        || in_facts[0].datum_type != in_facts[1].datum_type
-    {
+    if !is_metal_float(in_facts[0].datum_type) || in_facts[0].datum_type != in_facts[1].datum_type {
         return false;
     }
     if !op.pool_spec.data_format.c_is_last() || in_facts[0].rank() != 4 {
@@ -405,12 +403,12 @@ pub fn mlx_depthwise_eligible(op: &Conv, in_facts: &[&TypedFact]) -> bool {
 /// Runtime counterpart of `mlx_depthwise_eligible`.
 pub fn mlx_depthwise_dispatchable(op: &Conv, input: &DeviceTensor, weights: &DeviceTensor) -> bool {
     let c = op.pool_spec.input_channels;
-    op.q_params.is_none()
+    !op.quantized
         && op.group == c
         && op.pool_spec.output_channels == c
         && c.is_multiple_of(16)
         && op.kernel_fmt == KernelFormat::OIHW
-        && matches!(input.datum_type(), DatumType::F16 | DatumType::F32)
+        && is_metal_float(input.datum_type())
         && input.datum_type() == weights.datum_type()
         && op.pool_spec.data_format.c_is_last()
         && input.rank() == 4
@@ -433,7 +431,8 @@ pub fn dispatch_mlx_depthwise_conv_2d(
     let tname = match dt {
         DatumType::F32 => "float32",
         DatumType::F16 => "float16",
-        _ => bail!("MLX depthwise conv: F32/F16 only, got {dt:?}"),
+        DatumType::BF16 => "bfloat16",
+        _ => bail!("MLX depthwise conv: F32/F16/BF16 only, got {dt:?}"),
     };
     let in_shape = op.pool_spec.data_format.shape(input.shape())?;
     let out_shape = op.pool_spec.data_format.shape(output.shape())?;

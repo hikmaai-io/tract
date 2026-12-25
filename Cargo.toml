@@ -4,6 +4,7 @@ exclude = [
     "tools/asset-mirror",
 ]
 members = [
+    "examples/bezier-piano/web",
     "examples/bonsai-image/web",
     "data",
     "linalg",
@@ -46,7 +47,11 @@ members = [
     "examples/kyutai-moshi",
     "examples/voxtral-realtime",
     "examples/nemotron-voicechat",
+    "examples/tyger-voicechat",
+    "examples/nemotron-omni",
     "examples/qwen3-asr",
+    "examples/cohere-transcribe",
+    "examples/cohere-transcribe/web",
     "examples/nnef-dump-mobilenet-v2",
     "examples/nnef-mobilenet-v2",
     "examples/onnx-mobilenet-v2",
@@ -74,8 +79,11 @@ members = [
     "test-rt/suite-onnx",
     "test-rt/suite-pulse",
     "test-rt/test-f16",
+    "test-rt/test-bf16",
     "test-rt/test-metal",
+    "test-rt/test-metal-bf16",
     "test-rt/test-cuda",
+    "test-rt/test-cuda-bf16",
     "test-rt/test-wgpu",
     "test-rt/test-unit-core",
     "test-rt/test-pulse-core",
@@ -129,6 +137,7 @@ default-members = [
     "test-rt/suite-onnx",
     "test-rt/suite-pulse",
     "test-rt/test-f16",
+    "test-rt/test-bf16",
     "test-rt/test-unit-core",
     "test-rt/test-pulse-core",
     "test-rt/test-onnx-core",
@@ -146,7 +155,7 @@ anstyle-parse = "1.0.0"
 anstyle-query = "1.0.0"
 anyhow = "1.0.43"
 anymap3 = "1.0"
-approx = "0.5"
+approx = "0.7"
 # Templating that compiles to code rather than carrying a renderer: the parser is a
 # proc-macro dependency, so a rendered kernel costs no engine in the binary.
 askama = { version = "0.16", default-features = false, features = [ "derive", "std" ] }
@@ -170,7 +179,7 @@ dyn-hash = "1.0"
 env_logger = "0.11"
 erased-serde = "0.4"
 figment2 = { version = "0.11.5", default-features = false, features = ["toml"] }
-flatbuffers = "25.12.19"
+flatbuffers = "26.12.11"
 flate2 = "1.0.20"
 float-ord = "0.3.2"
 fs-err = "3"
@@ -184,7 +193,7 @@ icu_properties = "2.1"
 icu_properties_data = "2.1"
 idna_adapter = "1.2.0"
 image = "0.25"
-inventory = "0.3.21"
+inventory = "0.3.26"
 itertools = "0.15"
 lazy_static = "1.5.0"
 libc = "0.2.164"
@@ -195,8 +204,8 @@ log = "0.4.14"
 maplit = "1.0.2"
 memmap2 = "0.9"
 metal = { version = "0.33.0" }
-metrics = "0.24.6"
-metrics-util = { version = "0.20.4", default-features = false, features = ["debugging"] }
+metrics = "0.25.1"
+metrics-util = { version = "0.21.0", default-features = false, features = ["debugging"] }
 minijinja = { version = "3.0.0", features = ["serde"] }
 ndarray = "0.17"
 nom = "8.0.0"
@@ -224,7 +233,6 @@ reqwest = { version = "0.13", features = [ "blocking", "rustls-no-provider" ], d
 ron = "0.12"
 rustfft = { version = "6.1", features = [ "neon", "wasm_simd" ] }
 rustls = { version = "0.23", default-features = false, features = [ "ring", "std", "tls12" ] }
-safetensors = "0.8"
 scan_fmt = { version = "0.2.6", default-features = false, features = [ "std" ] }
 serde = { version = "1.0.127", features = [ "derive" ] }
 serde_json = "1.0"
@@ -238,46 +246,46 @@ time = "0.3.23"
 tokenizers = "0.23"
 toml = "1.1"
 unicode-normalization = "0.1.19"
-walkdir = "2.3.2"
+walkdir = "3"
 webpki-roots = "1"
-wgpu = { version = "30.0.2", features = ["fragile-send-sync-non-atomic-wasm"] }
+wgpu = { version = "31.0.1", features = ["fragile-send-sync-non-atomic-wasm"] }
 zerofrom = "0.1.5"
 zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2"] }
 # default-features off so the GPU backends stay opt-in per crate: an example
 # building on an ubuntu runner must not pull tract-cuda in. The rest of the
 # facade's default set has to be named back, or every in-tree consumer loses
 # gzip, the ONNX parser, profiling, pulsification and the transformers extension.
-tract = { version = "0.23.11-pre", path = 'api/rs', default-features = false, features = [
+tract = { version = "0.23.13-pre", path = 'api/rs', default-features = false, features = [
   "flate2",
   "onnx",
   "profile",
   "pulse",
   "transformers",
 ] }
-tract-api = { version = "0.23.11-pre", path = 'api' }
-tract-cli = { version = "0.23.11-pre", path = 'cli' }
-tract-core = { version = "0.23.11-pre", path = 'core' }
-tract-cuda = { version = "0.23.11-pre", path = 'cuda', default-features = false }
-tract-data = { version = "0.23.11-pre", path = 'data' }
-tract-extra = { version = "0.23.11-pre", path = 'extra', default-features = false }
-tract-ffi = { version = "0.23.11-pre" }
-tract-gpu = { version = "0.23.11-pre", path = 'gpu' }
-tract-hir = { version = "0.23.11-pre", path = 'hir' }
-tract-libcli = { version = "0.23.11-pre", path = 'libcli', default-features = false }
-tract-linalg = { version = "0.23.11-pre", path = 'linalg' }
-tract-metal = { version = "0.23.11-pre", path = 'metal' }
-tract-nnef = { version = "0.23.11-pre", path = 'nnef', default-features = false }
-tract-nnef-resources = { version = "0.23.11-pre", path = 'nnef/nnef-resources' }
-tract-onnx = { version = "0.23.11-pre", path = 'onnx', default-features = false }
-tract-onnx-opl = { version = "0.23.11-pre", path = 'onnx-opl' }
-tract-proxy = { version = "0.23.11-pre" }
-tract-proxy-sys = { version = "0.23.11-pre", path = 'api/proxy/sys' }
-tract-pulse = { version = "0.23.11-pre", path = 'pulse' }
-tract-pulse-opl = { version = "0.23.11-pre", path = 'pulse-opl' }
-tract-tensorflow = { version = "0.23.11-pre", path = 'tensorflow' }
-tract-tflite = { version = "0.23.11-pre", path = 'tflite' }
-tract-transformers = { version = "0.23.11-pre", path = 'transformers' }
-tract-wgpu = { version = "0.23.11-pre", path = 'wgpu' }
+tract-api = { version = "0.23.13-pre", path = 'api' }
+tract-cli = { version = "0.23.13-pre", path = 'cli' }
+tract-core = { version = "0.23.13-pre", path = 'core' }
+tract-cuda = { version = "0.23.13-pre", path = 'cuda', default-features = false }
+tract-data = { version = "0.23.13-pre", path = 'data' }
+tract-extra = { version = "0.23.13-pre", path = 'extra', default-features = false }
+tract-ffi = { version = "0.23.13-pre" }
+tract-gpu = { version = "0.23.13-pre", path = 'gpu' }
+tract-hir = { version = "0.23.13-pre", path = 'hir' }
+tract-libcli = { version = "0.23.13-pre", path = 'libcli', default-features = false }
+tract-linalg = { version = "0.23.13-pre", path = 'linalg' }
+tract-metal = { version = "0.23.13-pre", path = 'metal' }
+tract-nnef = { version = "0.23.13-pre", path = 'nnef', default-features = false }
+tract-nnef-resources = { version = "0.23.13-pre", path = 'nnef/nnef-resources' }
+tract-onnx = { version = "0.23.13-pre", path = 'onnx', default-features = false }
+tract-onnx-opl = { version = "0.23.13-pre", path = 'onnx-opl' }
+tract-proxy = { version = "0.23.13-pre" }
+tract-proxy-sys = { version = "0.23.13-pre", path = 'api/proxy/sys' }
+tract-pulse = { version = "0.23.13-pre", path = 'pulse' }
+tract-pulse-opl = { version = "0.23.13-pre", path = 'pulse-opl' }
+tract-tensorflow = { version = "0.23.13-pre", path = 'tensorflow' }
+tract-tflite = { version = "0.23.13-pre", path = 'tflite' }
+tract-transformers = { version = "0.23.13-pre", path = 'transformers' }
+tract-wgpu = { version = "0.23.13-pre", path = 'wgpu' }
 
 
 [profile.opt-no-lto]

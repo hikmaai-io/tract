@@ -4,7 +4,7 @@
 //! row-major input followed by zeroed padding rows. Extraction dequantizes a panel
 //! into the `[k, r]` layout the f32 and f16 matmul kernels consume.
 use super::*;
-use crate::mmm::PackedExoticFact;
+use crate::mmm::{MatMatMul, PackedExoticFact, PanelExtractKernel, PanelExtractor};
 
 pub(super) fn store_f16(dst: &mut [u8], v: f32) {
     dst[..2].copy_from_slice(&f16::from_f32(v).to_bits().to_le_bytes());
@@ -18,6 +18,51 @@ fn row_bytes(bq: &dyn BlockQuant, k: usize) -> usize {
     k / bq.block_len() * bq.block_bytes()
 }
 
+/// The block-quant formats packed in ggml block order by this module.
+pub fn ggml_formats() -> [&'static dyn BlockQuant; 5] {
+    [&Q8_0, &Q4_K, &Q5_K, &Q6_K, &IQ2_S]
+}
+
+/// One portable extractor per ggml format onto every packing a native f32 or f16 kernel in
+/// `kernels` takes in its own compute type, so any arch tile can run ggml weights. Generic
+/// kernels are skipped: they consume the ggml panels directly. A pair already served by one of
+/// the `declared` extractors is skipped too, so a dedicated routine for a format and a tile
+/// always takes precedence over the portable one.
+pub fn ggml_extractors(
+    kernels: &[Box<dyn MatMatMul>],
+    declared: &[PanelExtractor],
+) -> Vec<PanelExtractor> {
+    let targets = kernels
+        .iter()
+        .filter(|k| k.arch().is_some())
+        .filter(|k| {
+            k.internal_type() == f32::datum_type() || k.internal_type() == f16::datum_type()
+        })
+        .flat_map(|k| {
+            k.packings()
+                .iter()
+                .filter_map(|(a, _)| a.downcast_ref::<PackedFormat>())
+                .filter(move |a| a.dt == k.internal_type())
+        })
+        .unique();
+    targets
+        .cartesian_product(ggml_formats())
+        .filter(|(to, bq)| {
+            !declared.iter().any(|pe| {
+                pe.to == **to && pe.from.precursor() == WeightType::BlockQuant(clone_box(*bq))
+            })
+        })
+        .map(|(to, bq)| PanelExtractor {
+            name: format!("{bq}_to_{to:?}"),
+            from: Box::new(PackedBlockQuantFormat::new(bq, to.r, 0, false)),
+            to: to.clone(),
+            kernel: PanelExtractKernel::BlockQuant,
+            built: true,
+            isa: crate::isa::IsaReq::ANY,
+        })
+        .collect()
+}
+
 /// Packs `input`, rows of `k` values in `bq` blocks, into panels of `r` rows.
 pub(super) fn pack(
     bq: &dyn BlockQuant,
@@ -28,10 +73,15 @@ pub(super) fn pack(
     scales_at_end: bool,
 ) -> TractResult<EagerPackedInput> {
     ensure!(zip == 0, "{bq} packing does not interleave rows");
-    ensure!(k > 0 && k % bq.block_len() == 0, "K {k} is not a multiple of {bq} blocks");
+    ensure!(k % bq.block_len() == 0, "K {k} is not a multiple of {bq} blocks");
     let row_bytes = row_bytes(bq, k);
-    ensure!(input.len() % row_bytes == 0);
-    let m = input.len() / row_bytes;
+    let m = if row_bytes == 0 {
+        ensure!(input.is_empty());
+        0
+    } else {
+        ensure!(input.len() % row_bytes == 0);
+        input.len() / row_bytes
+    };
     let panel_bytes = row_bytes * r;
     let mut blob =
         unsafe { Blob::for_layout(Layout::from_size_align(panel_bytes * m.div_ceil(r), 128)?) };
@@ -89,14 +139,20 @@ fn dequant_panel<T: Copy + Zero>(
     out: &mut [T],
     dequant_block: impl Fn(&[u8], &mut [T]),
 ) {
-    let bl = bq.block_len();
+    const ROWS: usize = 16;
+    let (bl, bb) = (bq.block_len(), bq.block_bytes());
     let row_bytes = panel.len() / r;
-    let mut block = vec![T::zero(); bl];
-    for (row, src) in panel.chunks_exact(row_bytes).enumerate() {
-        for (b, q) in src.chunks_exact(bq.block_bytes()).enumerate() {
-            dequant_block(q, &mut block);
-            for (i, v) in block.iter().enumerate() {
-                out[(b * bl + i) * r + row] = *v;
+    let mut tile = vec![T::zero(); ROWS * bl];
+    for (b, out) in out.chunks_exact_mut(bl * r).enumerate() {
+        for row0 in (0..r).step_by(ROWS) {
+            let rows = ROWS.min(r - row0);
+            for (row, block) in tile.chunks_exact_mut(bl).take(rows).enumerate() {
+                dequant_block(&panel[(row0 + row) * row_bytes + b * bb..][..bb], block);
+            }
+            for (i, out) in out.chunks_exact_mut(r).enumerate() {
+                for (row, v) in out[row0..][..rows].iter_mut().enumerate() {
+                    *v = tile[row * bl + i];
+                }
             }
         }
     }
@@ -149,9 +205,12 @@ pub(super) fn extract_at_mn_f16(
 /// Implements [`BlockQuant`] for a ggml block of `$len` values in `$bytes` bytes.
 ///
 /// `$quant` and `$dequant` are the f32 reference routines, `fn(&[f32], &mut [u8])` and
-/// `fn(&[u8], &mut [f32])`. f16 goes through f32, and packing keeps the ggml bytes.
+/// `fn(&[u8], &mut [f32])`. f16 goes through f32, and packing keeps the ggml bytes. With
+/// `zipped = module`, packings with a nonzero `zip` use that module's interleaved layout
+/// instead: its `pack`, `extract_packed_panel`, `extract_at_mn_f16` / `_f32`, `is_zipped`
+/// and `ROW_BLOCK_BYTES`.
 macro_rules! impl_opaque_block_quant {
-    ($ty:ty, $name:literal, $len:expr, $bytes:expr, $quant:path, $dequant:path) => {
+    ($ty:ty, $name:literal, $len:expr, $bytes:expr, $quant:path, $dequant:path $(, zipped = $zipped:path)?) => {
         impl std::fmt::Display for $ty {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str($name)
@@ -166,6 +225,13 @@ macro_rules! impl_opaque_block_quant {
             fn block_bytes(&self) -> usize {
                 $bytes
             }
+
+            $(
+                fn packed_block_bytes(&self, zip: usize) -> usize {
+                    use $zipped as zipped;
+                    if zip != 0 { zipped::ROW_BLOCK_BYTES } else { $bytes }
+                }
+            )?
 
             fn quant_block_f32(&self, block: &[f32], quant: &mut [u8]) {
                 assert_eq!(block.len(), $len);
@@ -203,6 +269,12 @@ macro_rules! impl_opaque_block_quant {
                 zip: usize,
                 scales_at_end: bool,
             ) -> TractResult<EagerPackedInput> {
+                $(
+                    use $zipped as zipped;
+                    if zip != 0 {
+                        return zipped::pack(input, k, r, zip, scales_at_end);
+                    }
+                )?
                 super::opaque::pack(self, input, k, r, zip, scales_at_end)
             }
 
@@ -213,6 +285,12 @@ macro_rules! impl_opaque_block_quant {
                 panel: usize,
                 scratch: *mut u8,
             ) -> TractResult<()> {
+                $(
+                    use $zipped as zipped;
+                    if zipped::is_zipped(value) {
+                        return unsafe { zipped::extract_packed_panel(value, target, panel, scratch) };
+                    }
+                )?
                 unsafe { super::opaque::extract_packed_panel(self, value, target, panel, scratch) }
             }
 
@@ -222,6 +300,12 @@ macro_rules! impl_opaque_block_quant {
                 mn: usize,
                 target: &mut [f16],
             ) -> TractResult<()> {
+                $(
+                    use $zipped as zipped;
+                    if zipped::is_zipped(value) {
+                        return zipped::extract_at_mn_f16(value, mn, target);
+                    }
+                )?
                 super::opaque::extract_at_mn_f16(self, value, mn, target)
             }
 
@@ -231,6 +315,12 @@ macro_rules! impl_opaque_block_quant {
                 mn: usize,
                 target: &mut [f32],
             ) -> TractResult<()> {
+                $(
+                    use $zipped as zipped;
+                    if zipped::is_zipped(value) {
+                        return zipped::extract_at_mn_f32(value, mn, target);
+                    }
+                )?
                 super::opaque::extract_at_mn_f32(self, value, mn, target)
             }
         }
@@ -243,12 +333,21 @@ mod tests {
     use super::*;
 
     fn pack_then_extract(bq: &dyn BlockQuant) -> TractResult<()> {
-        let (m, r) = (5, 4);
+        pack_then_extract_with(bq, 5, 4, 0)
+    }
+
+    fn pack_then_extract_with(
+        bq: &dyn BlockQuant,
+        m: usize,
+        r: usize,
+        zip: usize,
+    ) -> TractResult<()> {
         let k = 2 * bq.block_len();
         let input: Vec<f32> = (0..m * k).map(|i| ((i * 31 % 41) as f32 - 20.0) / 8.0).collect();
         let quant = bq.quant_f32(&input)?;
         let reference = bq.dequant_f32(&quant)?.into_shape(&[m, k])?;
-        let packed = bq.pack(&quant, k, r, 0, false)?;
+        let packed = bq.pack(&quant, k, r, zip, false)?;
+        assert_eq!(packed.panel_bytes, k / bq.block_len() * r * bq.packed_block_bytes(zip));
         let f32_packer = PackedFormat::new(f32::datum_type(), r, 128);
         let f32_packed = f32_packer.pack_tensor(&reference, 1, 0)?;
         for panel in 0..f32_packed.panels_count() {
@@ -279,8 +378,28 @@ mod tests {
     }
 
     #[test]
+    fn q4_k_zipped_pack_then_extract() -> TractResult<()> {
+        pack_then_extract_with(&Q4_K, 37, 32, 16)
+    }
+
+    #[test]
+    fn q6_k_zipped_pack_then_extract() -> TractResult<()> {
+        pack_then_extract_with(&Q6_K, 37, 32, 16)
+    }
+
+    #[test]
+    fn q5_k_zipped_pack_then_extract() -> TractResult<()> {
+        pack_then_extract_with(&Q5_K, 37, 32, 16)
+    }
+
+    #[test]
     fn q8_0_pack_then_extract() -> TractResult<()> {
         pack_then_extract(&Q8_0)
+    }
+
+    #[test]
+    fn q8_0_zipped_pack_then_extract() -> TractResult<()> {
+        pack_then_extract_with(&Q8_0, 37, 32, 1)
     }
 
     #[test]
@@ -296,5 +415,36 @@ mod tests {
     #[test]
     fn q6_k_pack_then_extract() -> TractResult<()> {
         pack_then_extract(&Q6_K)
+    }
+
+    #[test]
+    fn native_ggml_extractors() -> TractResult<()> {
+        use crate::frame::mmm::panel_extract::test::test_packing;
+        let extractors = ggml_extractors(crate::mmm::MmmDispatch::native().runnable(), &[]);
+        for pe in &extractors {
+            for (blocks, panels) in [(0, 1), (1, 0), (1, 1), (2, 1), (1, 2), (2, 2)] {
+                test_packing(pe, blocks, panels).with_context(|| format!("{pe}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn declared_extractor_shadows_portable_one() {
+        unsafe fn dedicated(_: *const u8, _: *mut u8, _: usize) {}
+        let kernels = crate::mmm::MmmDispatch::native().runnable();
+        let portable = ggml_extractors(kernels, &[]);
+        let Some(shadowed) = portable.first() else { return };
+        let declared = PanelExtractor {
+            name: "dedicated".into(),
+            from: Box::new(PackedBlockQuantFormat::new(&Q8_0, shadowed.to.r, 16, true)),
+            to: shadowed.to.clone(),
+            kernel: PanelExtractKernel::Native(dedicated),
+            built: true,
+            isa: crate::isa::IsaReq::ANY,
+        };
+        let kept = ggml_extractors(kernels, &[declared]);
+        assert_eq!(kept.len(), portable.len() - 1);
+        assert!(!kept.iter().any(|pe| pe == shadowed));
     }
 }

@@ -5,6 +5,7 @@ use std::str::FromStr;
 use std::sync::OnceLock;
 
 use crate::context::metal_context;
+use crate::context::with_metal_stream;
 use crate::kernels::matmul::{
     GemmKernel, GgmlGemm, MetalGemmImplKind, MfaGemm, MlxGemm, MppGemm, ggml_quant_of_fact,
 };
@@ -16,7 +17,9 @@ use tract_core::ops::cnn::KernelFormat;
 use tract_core::ops::cnn::conv::rewrite_kernel_conv_in_oihw;
 use tract_core::ops::cnn::conv::rewrite_kernel_deconv_in_oihw;
 use tract_core::ops::cnn::{Conv, Deconv, rewrite_conv_with_n_axis};
-use tract_core::ops::einsum::prefix_matmul::{PrefixMatMul, rewrite_einsum_to_prefix_matmul};
+use tract_core::ops::einsum::prefix_matmul::{
+    PrefixMatMul, PrefixMatMulTarget, rewrite_einsum_to_prefix_matmul,
+};
 use tract_core::ops::konst::Const;
 use tract_core::ops::nn::{GroupNorm, Reduce, rewrite_nearest_upsample_to_broadcast};
 use tract_core::transform::ModelTransform;
@@ -206,7 +209,10 @@ impl ModelTransform for MetalTransform {
         // inventory registrations.
         crate::kernels::nn::pool::link_translators();
 
-        self.transform_up_to_phase(model, usize::MAX)
+        self.transform_up_to_phase(model, usize::MAX)?;
+        // Folding constants evaluates device ops on this thread's stream. A model served from
+        // other threads, each on a stream of its own, must find those constants written.
+        with_metal_stream(|stream| stream.wait_until_completed())
     }
 }
 
@@ -225,6 +231,17 @@ impl FromStr for MetalTransform {
     }
 }
 
+/// Layout costs on Metal: dense convolutions and depthwise convolutions of 16 channels or more run several times
+/// faster NHWC, depthwise convolutions of fewer channels NCHW.
+const METAL_LAYOUT_COSTS: tract_core::optim::cnn_layout::mincut::LayoutCosts =
+    tract_core::optim::cnn_layout::mincut::LayoutCosts {
+        depthwise: tract_core::optim::cnn_layout::mincut::DepthwisePreference::NhwcFrom(16),
+        nhwc_pin: Some(rewrite_rules::nhwc_conv),
+        depthwise_other: 4.0,
+        dense_nhwc: 0.25,
+        ..tract_core::optim::cnn_layout::mincut::LayoutCosts::CPU
+    };
+
 impl MetalTransform {
     pub fn transform_up_to_phase(
         &self,
@@ -233,6 +250,14 @@ impl MetalTransform {
     ) -> TractResult<()> {
         // Init Metal Context if not done previously
         metal_context();
+        Rewriter::default()
+            .with_rule_for("rewrite_conv_1d_for_nhwc", rewrite_rules::rewrite_conv_1d_for_nhwc)
+            .rewrite(&(), model)?;
+        tract_core::optim::cnn_layout::plan_with(
+            model,
+            tract_core::optim::cnn_layout::CnnLayout::Mincut,
+            &METAL_LAYOUT_COSTS,
+        )?;
 
         rewire_sdpa_metal(model)?;
         Rewriter::default()
@@ -242,7 +267,7 @@ impl MetalTransform {
             )
             .with_rule_for("lower_moe_ffn", crate::kernels::routing::lower_moe_ffn)
             .rewrite(&(), model)?;
-        rewrite_einsum_to_prefix_matmul(model, false)?;
+        rewrite_einsum_to_prefix_matmul(model, PrefixMatMulTarget::Device)?;
         if stop_at_phase == 0 {
             return Ok(());
         }
@@ -254,8 +279,6 @@ impl MetalTransform {
 
         Rewriter::default()
             .with_rule_for("rewrite_conv_kernel_metal", rewrite_conv_kernel_metal)
-            .with_rule_for("rewrite_conv_1d_for_nhwc", rewrite_rules::rewrite_conv_1d_for_nhwc)
-            .with_rule_for("rewrite_conv_to_nhwc", rewrite_rules::rewrite_conv_to_nhwc)
             .with_rule_for("rewrite_conv_with_n_axis", rewrite_conv_with_n_axis)
             .with_rule_for("rewrite_kernel_deconv_in_oihw", rewrite_kernel_deconv_in_oihw)
             .with_rule_for(
@@ -269,11 +292,13 @@ impl MetalTransform {
             .with_rule_for("fuse_scaled_rms_norm_in_cast", fuse_scaled_rms_norm_in_cast)
             .with_rule_for("fuse_scaled_rms_norm_out_cast", fuse_scaled_rms_norm_out_cast)
             .with_rule_for("split_multi_axis_reduce", split_multi_axis_reduce)
-            .with_rule_for("fold_gdn_beta_sigmoid", rewrite_rules::fold_gdn_beta_sigmoid)
+            .with_rule_for(
+                "fold_gdn_beta_sigmoid",
+                tract_gpu::rewrite_rules::fold_gdn_beta_sigmoid::fold_gdn_beta_sigmoid,
+            )
             .with_rule_for("nearest_upsample_to_broadcast", rewrite_nearest_upsample_to_broadcast)
             .with_rule_for("float_gather_nd_indices", float_gather_nd_indices)
             .rewrite(&(), model)?;
-        tract_gpu::rewrite_rules::conv_nhwc::propagate_nhwc(model)?;
 
         if stop_at_phase == 1 {
             return Ok(());
@@ -292,6 +317,9 @@ impl MetalTransform {
             .rewrite(&(), model)?;
         Rewriter::default()
             .with_rule_for("fuse_move_axis", rewrite_rules::fuse_move_axis)
+            .rewrite(&(), model)?;
+        Rewriter::default()
+            .with_rule_for("fuse_window_into_gemm", rewrite_rules::fuse_window_into_gemm)
             .rewrite(&(), model)?;
         Rewriter::default()
             .with_rule_for("fuse_axis_op", rewrite_rules::fuse_axis_op)
@@ -327,7 +355,7 @@ fn try_make_metal_op(
     });
 
     let input_facts = source.node_input_facts(node.id)?;
-    rule_if!(input_facts.iter().all(|f| DeviceTensor::is_supported_dt(f.datum_type)));
+    rule_if!(input_facts.iter().all(|f| is_metal_dt(f.datum_type)));
 
     // Copy-based ops are fully generic (no backend-specific dispatch needed).
     if let Some(op) = tract_gpu::ops::copy_based::try_make_copy_based_op(source, node)? {
@@ -356,7 +384,7 @@ impl Translate<TypedFact, Box<dyn TypedOp>, TypedFact, Box<dyn TypedOp>> for Met
         let input_facts = source.node_input_facts(node.id)?;
         if let Some(op) = node.op_as::<PrefixMatMul>() {
             let facts: Vec<TypedFact> = input_facts.iter().map(|f| (*f).clone()).collect();
-            if !op.transpose_c && op.quantize_output.is_none() && check_matmul_in_dts(&facts) {
+            if !op.transpose_c && check_matmul_in_dts(&facts) {
                 let mut device_inputs =
                     sync_inputs_if_required(target, node, mapping, DeviceSyncKind::ToDevice)?;
                 let outlet_ids = convert_matmul_to_metal(
@@ -371,8 +399,8 @@ impl Translate<TypedFact, Box<dyn TypedOp>, TypedFact, Box<dyn TypedOp>> for Met
             }
         }
         if let Some(conv) = node.op_as::<Conv>()
-            && input_facts.iter().all(|f| DeviceTensor::is_supported_dt(f.datum_type))
-            && matches!(input_facts[0].datum_type, DatumType::F16 | DatumType::F32)
+            && input_facts.iter().all(|f| is_metal_dt(f.datum_type))
+            && is_metal_float(input_facts[0].datum_type)
         {
             let device_inputs =
                 sync_inputs_if_required(target, node, mapping, DeviceSyncKind::ToDevice)?;
@@ -402,7 +430,8 @@ impl Translate<TypedFact, Box<dyn TypedOp>, TypedFact, Box<dyn TypedOp>> for Met
             return sync_model_outputs_if_required(source, node, target, outlet_ids);
         }
         if let Some(op) = node.op_as::<Deconv>()
-            && GpuDeconv::is_supported(op, &input_facts)
+            && GpuDeconv::is_supported_layout(op, &input_facts)
+            && is_metal_float(input_facts[0].datum_type)
         {
             let device_inputs =
                 sync_inputs_if_required(target, node, mapping, DeviceSyncKind::ToDevice)?;
@@ -434,7 +463,7 @@ impl Translate<TypedFact, Box<dyn TypedOp>, TypedFact, Box<dyn TypedOp>> for Met
         }
         // Const: inline conversion, not a GPU op
         if let Some(op) = node.op_as::<Const>()
-            && DeviceTensor::is_supported_dt(op.val().datum_type())
+            && is_metal_dt(op.val().datum_type())
         {
             let device_inputs =
                 sync_inputs_if_required(target, node, mapping, DeviceSyncKind::ToDevice)?;
@@ -496,10 +525,25 @@ pub(crate) fn metal_cast_new(to: DatumType) -> Option<tract_gpu::ops::cast::GpuC
 }
 
 fn check_matmul_in_dts(in_facts: &[TypedFact]) -> bool {
-    MlxGemm.is_supported_dts(in_facts)
-        || MfaGemm.is_supported_dts(in_facts)
-        || GgmlGemm.is_supported_dts(in_facts)
+    let mut in_facts = in_facts.to_vec();
+    if let Some(ix) = mixed_bf16_operand(&in_facts) {
+        in_facts[ix] = TypedFact { datum_type: DatumType::F32, ..in_facts[ix].without_value() };
+    }
+    MlxGemm.is_supported_dts(&in_facts)
+        || MfaGemm.is_supported_dts(&in_facts)
+        || GgmlGemm.is_supported_dts(&in_facts)
         || GgmlGemm.is_supported_dts(&[in_facts[1].clone(), in_facts[0].clone()])
+}
+
+/// The bf16 operand of a product whose other operand is not plain bf16 (f32, f16, or
+/// block-quantized weights). No Metal GEMM mixes bf16 with another type, so that operand
+/// goes up to f32.
+fn mixed_bf16_operand(facts: &[TypedFact]) -> Option<usize> {
+    (0..2).find(|&ix| {
+        facts[ix].is_plain()
+            && kernels::is_metal_bf16(facts[ix].datum_type)
+            && (facts[1 - ix].datum_type != DatumType::BF16 || !facts[1 - ix].is_plain())
+    })
 }
 
 fn is_input_broadcast(facts: TVec<&TypedFact>) -> bool {
@@ -543,10 +587,10 @@ fn convert_matmul_to_metal(
         model.node_input_facts(node.id)?.iter().map(|f| (*f).clone()).collect();
 
     // The metal GEMMs accumulate in their input dtype, so a matmul asking for a wider
-    // `operating_dt` than its inputs must have them cast up: an SDPA scores matmul is
+    // `compute_dt` than its inputs must have them cast up: an SDPA scores matmul is
     // wired f32 precisely because its f16 products can leave f16 range, and a f16 GEMM
     // would saturate them to inf.
-    if let Some(acc) = op.operating_dt {
+    if let Some(acc) = op.compute_dt {
         for i in 0..2 {
             let dt = owned_facts[i].datum_type;
             if dt.is_float() && acc.is_float() && dt.size_of() < acc.size_of() {
@@ -555,13 +599,40 @@ fn convert_matmul_to_metal(
                     metal_cast_new(acc).with_context(|| format!("No metal cast to {acc:?}"))?,
                     &[inputs[i]],
                 )?[0];
-                owned_facts[i].datum_type = acc;
+                owned_facts[i] = owned_facts[i].without_value();
+                owned_facts[i] = TypedFact { datum_type: acc, ..owned_facts[i].without_value() };
+            }
+        }
+    }
+    if let Some(ix) = mixed_bf16_operand(&owned_facts) {
+        inputs[ix] = target.wire_node(
+            format!("{}.cast_bf16_{ix}", node.name),
+            metal_cast_new(DatumType::F32).context("No metal cast to F32")?,
+            &[inputs[ix]],
+        )?[0];
+        owned_facts[ix] = owned_facts[ix].without_value();
+        owned_facts[ix] =
+            TypedFact { datum_type: DatumType::F32, ..owned_facts[ix].without_value() };
+    }
+
+    let resolved_gemm_impl = resolve_gemm_impl(gemm_impl, owned_facts.iter().collect())?;
+    // The ggml kernels, which take broadcast batches, have no bf16 variant.
+    if matches!(resolved_gemm_impl, MetalGemmImplKind::Ggml) {
+        for ix in 0..2 {
+            if owned_facts[ix].is_plain() && owned_facts[ix].datum_type == DatumType::BF16 {
+                inputs[ix] = target.wire_node(
+                    format!("{}.cast_bf16_{ix}", node.name),
+                    metal_cast_new(DatumType::F32).context("No metal cast to F32")?,
+                    &[inputs[ix]],
+                )?[0];
+                owned_facts[ix] = owned_facts[ix].without_value();
+                owned_facts[ix] =
+                    TypedFact { datum_type: DatumType::F32, ..owned_facts[ix].without_value() };
             }
         }
     }
     let mut input_facts: TVec<&TypedFact> = owned_facts.iter().collect();
 
-    let resolved_gemm_impl = resolve_gemm_impl(gemm_impl, input_facts.clone())?;
     if matches!(
         resolved_gemm_impl,
         MetalGemmImplKind::Mlx | MetalGemmImplKind::Mfa | MetalGemmImplKind::Mpp
@@ -708,7 +779,7 @@ fn split_multi_axis_reduce(
     let mut axes = op.axes.clone();
     axes.sort();
     for (i, &axis) in axes.iter().rev().enumerate() {
-        let single = Reduce { axes: tvec![axis], reducer: op.reducer };
+        let single = Reduce::new(tvec![axis], op.reducer);
         wire = patch.wire_node(format!("{node_name}.axis_{i}"), single, &[wire])?[0];
     }
     patch.shunt_outside(model, node.id.into(), wire)?;
@@ -781,4 +852,15 @@ fn bypass_host_axis_roundtrip(
     }
     patch.shunt_outside(model, node.id.into(), output)?;
     Ok(Some(patch))
+}
+
+/// Types Metal kernels compute on: the shared device types, and bf16 where the device compiles
+/// `bfloat`. Each op's own gate still decides whether it has a kernel for the type.
+/// F32, F16, or BF16 where the device compiles `bfloat`.
+pub(crate) fn is_metal_float(dt: DatumType) -> bool {
+    matches!(dt, DatumType::F16 | DatumType::F32) || kernels::is_metal_bf16(dt)
+}
+
+pub(crate) fn is_metal_dt(dt: DatumType) -> bool {
+    DeviceTensor::is_supported_dt(dt) || crate::kernels::is_metal_bf16(dt)
 }

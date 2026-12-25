@@ -26,10 +26,17 @@ impl CudaFlashAttn {
         match (d, masked_or_causal) {
             (64, _) => Some(64),
             (80 | 128, _) => Some(128),
+            (256, _) => Some(256),
             (40, false) => Some(64),
             (160, false) => Some(256),
             _ => None,
         }
+    }
+
+    /// Element types the kernels take: f16, and bf16 on sm_80 and later (bf16 tensor cores).
+    /// Q, K, V, the mask and the output share it; scores and accumulators are f32.
+    pub fn is_supported_dt(dt: DatumType) -> bool {
+        dt == DatumType::F16 || (dt == DatumType::BF16 && cuda_context().properties().major >= 8)
     }
 
     pub fn name(&self) -> Cow<'_, str> {
@@ -101,12 +108,12 @@ impl CudaFlashAttn {
         out: &DeviceTensor,
         is_causal: bool,
     ) -> TractResult<()> {
-        ensure!(q.datum_type() == DatumType::F16 && q.datum_type() == out.datum_type());
-        ensure!(k.datum_type() == DatumType::F16 && k.datum_type() == v.datum_type());
-
+        let dt = q.datum_type();
+        ensure!(Self::is_supported_dt(dt));
+        ensure!([k, v, out].iter().all(|t| t.datum_type() == dt));
         ensure!(out.shape() == self.output_shape(q.shape(), k.shape(), v.shape())?.as_slice());
         ensure!(!is_causal || mask.is_none());
-        ensure!(mask.is_none_or(|m| m.datum_type() == DatumType::F16));
+        ensure!(mask.is_none_or(|m| m.datum_type() == dt));
 
         let ctxt = cuda_context();
         let q_shape = q.shape();
@@ -130,7 +137,7 @@ impl CudaFlashAttn {
         let tb_size = n_warps * WARP_SIZE;
         let padded_d = Self::padded_head_dim(d, is_causal || mask.is_some())
             .with_context(|| format!("No CUDA flash attention kernel for head dim {d}"))?;
-        let smem_size = block_q.max(block_kv * 3) * padded_d * size_of::<f16>();
+        let smem_size = block_q.max(block_kv * 3) * padded_d * dt.size_of();
 
         let mask_mode = if is_causal {
             "causal"
@@ -148,26 +155,19 @@ impl CudaFlashAttn {
         let m_view = mask.map(get_cuda_view).unwrap_or_else(|| null_ptr.as_view());
         let o_view = get_cuda_view(out);
 
-        // K and V may be a [B, H, L, D] window of a [B, H, C, D] buffer with spare
-        // capacity on the sequence axis, which is what a KV cache growing in
-        // place hands out. The kernel walks a head plane by its capacity and
-        // bounds every read on len_kv, so only the shape of the striding is
-        // constrained.
-        let capacity = |t: &DeviceTensor, what: &str| -> TractResult<i32> {
-            let (shape, strides) = (t.shape(), t.strides());
-            let head_stride = strides[1];
+        let qkv_strides = |t: &DeviceTensor, what: &str| -> TractResult<[i64; 3]> {
+            let strides = t.strides();
+            let segment = 16 / dt.size_of() as isize;
             ensure!(
                 strides[3] == 1
-                    && strides[2] == d as isize
-                    && head_stride >= (shape[2] * d) as isize
-                    && head_stride % d as isize == 0
-                    && strides[0] == shape[1] as isize * head_stride,
-                "CUDA flash attention expects {what} packed, or a sequence window of a buffer that is, got shape {shape:?} strides {strides:?}"
+                    && strides[..3].iter().all(|s| *s >= 0 && s % segment == 0)
+                    && t.buffer_offset::<usize>().is_multiple_of(16),
+                "CUDA flash attention expects {what} with a contiguous, 16-byte aligned head dim, got shape {:?} strides {strides:?}",
+                t.shape()
             );
-            Ok((head_stride / d as isize) as i32)
+            Ok([strides[0] as i64, strides[1] as i64, strides[2] as i64])
         };
-        let k_cap = capacity(k, "K")?;
-        let v_cap = capacity(v, "V")?;
+        let strides = [qkv_strides(q, "Q")?, qkv_strides(k, "K")?, qkv_strides(v, "V")?];
 
         let mask_strides = if let Some(m) = mask {
             let strides = compute_broadcast_strides(m.shape(), m.strides())?;
@@ -179,7 +179,10 @@ impl CudaFlashAttn {
         let kernel_launcher = |suffix: &str, num_q_blocks: usize| -> TractResult<()> {
             let func = ctxt.load_pipeline(
                 LibraryName::FlashAttn,
-                format!("attention_{suffix}{block_q}_{block_kv}_{d}_{mask_mode}"),
+                format!(
+                    "attention_{}_{suffix}{block_q}_{block_kv}_{d}_{mask_mode}",
+                    DeviceTensor::tname(dt)?
+                ),
             )?;
 
             let mut launch_args = TractLaunchArgs::new(stream, &func);
@@ -193,8 +196,9 @@ impl CudaFlashAttn {
             launch_args.push_i32(head_ratio);
             launch_args.push_i32(len_q);
             launch_args.push_i32(k.shape()[2]);
-            launch_args.push_i32(k_cap);
-            launch_args.push_i32(v_cap);
+            for stride in strides.iter().flatten() {
+                launch_args.push::<i64>(*stride);
+            }
             launch_args.push_i32(mask_strides.0);
             launch_args.push_i32(mask_strides.1);
             launch_args.push_i32(mask_strides.2);
@@ -242,35 +246,55 @@ mod tests {
         create_mask: bool,
     ) -> TractResult<()> {
         ensure!(!(create_mask && is_causal));
+        for dt in [DatumType::F16, DatumType::BF16] {
+            run_test_case_dt(
+                dt,
+                batch,
+                q_heads,
+                kv_heads,
+                past_seq_len,
+                seq_len,
+                out_dim,
+                scale,
+                is_causal,
+                create_mask,
+            )
+            .with_context(|| format!("{dt:?}"))?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_test_case_dt(
+        dt: DatumType,
+        batch: usize,
+        q_heads: usize,
+        kv_heads: usize,
+        past_seq_len: usize,
+        seq_len: usize,
+        out_dim: usize,
+        scale: f32,
+        is_causal: bool,
+        create_mask: bool,
+    ) -> TractResult<()> {
         crate::with_cuda_stream(|stream| {
+            let ramp = |shape: &[usize]| -> TractResult<Tensor> {
+                let n = shape.iter().product::<usize>();
+                let values = (0..n).map(|f| f as f32 / n as f32).collect::<Vec<_>>();
+                Tensor::from_shape(shape, &values)?.cast_to_dt(dt).map(|t| t.into_owned())
+            };
             let q_shape = [batch, q_heads, seq_len, out_dim];
             let kv_shape = [batch, kv_heads, past_seq_len + seq_len, out_dim];
             let m_shape = [1, 1, seq_len, past_seq_len + seq_len];
 
-            let q_len = q_shape.iter().product::<usize>();
-            let kv_len = kv_shape.iter().product::<usize>();
-            let m_len = m_shape.iter().product::<usize>();
-
-            let q = Tensor::from_shape(
-                &q_shape,
-                &(0..q_len).map(|f| f16::from_f32(f as f32 / q_len as f32)).collect::<Vec<_>>(),
-            )?;
-
-            let k = Tensor::from_shape(
-                &kv_shape,
-                &(0..kv_len).map(|f| f16::from_f32(f as f32 / kv_len as f32)).collect::<Vec<_>>(),
-            )?;
-
-            let v = Tensor::from_shape(
-                &kv_shape,
-                &(0..kv_len).map(|f| f16::from_f32(f as f32 / kv_len as f32)).collect::<Vec<_>>(),
-            )?;
+            let q = ramp(&q_shape)?;
+            let k = ramp(&kv_shape)?;
+            let v = ramp(&kv_shape)?;
 
             let m = if create_mask {
-                Tensor::from_shape(
-                    &m_shape,
-                    &(0..m_len).map(|f| f16::from_f32(1f32)).collect::<Vec<_>>(),
-                )?
+                Tensor::from_shape(&m_shape, &vec![1f32; m_shape.iter().product()])?
+                    .cast_to_dt(dt)?
+                    .into_owned()
             } else {
                 tensor0(0.0f32) // Unused 
             };
@@ -293,8 +317,8 @@ mod tests {
             };
             let ref_output = Sdpa {
                 scale: Some(scale.into()),
-                datum_type: DatumType::F16,
-                acc_datum_type: DatumType::F32,
+                out_dt: dt,
+                compute_dt: Some(DatumType::F32),
                 is_causal,
             }
             .eval(&EvalContext::out_of_plan(), ref_inputs)?;
@@ -307,6 +331,48 @@ mod tests {
     /// K and V as the live prefix of a buffer with spare capacity: what a KV
     /// cache growing in place offers. The answer must not change, and the
     /// garbage filling the tail must not reach it.
+    /// Q, K and V handed over as [B, H, L, D] views of [B, L, H, D] buffers, as a head
+    /// split fused into the attention leaves them, give the same result as packed inputs.
+    #[test]
+    fn attention_over_sequence_major_heads() -> TractResult<()> {
+        crate::with_cuda_stream(|stream| {
+            for (d, is_causal) in [(128, false), (128, true), (80, false)] {
+                let (b, qh, kvh, ql, kl) = (2, 4, 2, 70, 100);
+                let f16s = |n: usize, off: usize| {
+                    (0..n)
+                        .map(|i| f16::from_f32((((i * 7 + off) % 23) as f32 - 11.0) / 8.0))
+                        .collect::<Vec<_>>()
+                };
+                let q = Tensor::from_shape(&[b, qh, ql, d], &f16s(b * qh * ql * d, 0))?;
+                let k = Tensor::from_shape(&[b, kvh, kl, d], &f16s(b * kvh * kl * d, 1))?;
+                let v = Tensor::from_shape(&[b, kvh, kl, d], &f16s(b * kvh * kl * d, 2))?;
+
+                let sequence_major = |t: &Tensor| -> TractResult<DeviceTensor> {
+                    let bshd = t.clone().move_axis(1, 2)?.into_device()?;
+                    let mut strides: TVec<isize> = bshd.strides().into();
+                    strides.swap(1, 2);
+                    bshd.reshaped(t.shape().into())?.restrided(strides)
+                };
+                let views = [sequence_major(&q)?, sequence_major(&k)?, sequence_major(&v)?];
+                assert_ne!(views[0].strides(), q.strides());
+
+                let packed = CudaFlashAttn.eval(
+                    stream,
+                    &q.into_device()?,
+                    &k.into_device()?,
+                    &v.into_device()?,
+                    None,
+                    0.125,
+                    is_causal,
+                )?;
+                let strided = CudaFlashAttn
+                    .eval(stream, &views[0], &views[1], &views[2], None, 0.125, is_causal)?;
+                strided.to_host()?.close_enough(&*packed.to_host()?, Approximation::Exact)?;
+            }
+            Ok(())
+        })
+    }
+
     #[test]
     fn attention_over_a_kv_cache_with_spare_capacity() -> TractResult<()> {
         crate::with_cuda_stream(|stream| {
@@ -368,12 +434,14 @@ mod tests {
 
     #[test]
     fn padded_head_dims() -> TractResult<()> {
-        for d in [40, 80, 160] {
+        for d in [40, 80, 160, 256] {
             run_test_case(2, 4, 4, 0, 100, d, 0.125, false, false)?;
             run_test_case(1, 2, 1, 37, 64, d, 0.125, false, false)?;
         }
         run_test_case(1, 2, 2, 0, 100, 80, 0.125, true, false)?;
         run_test_case(1, 2, 2, 5, 70, 80, 0.125, false, true)?;
+        run_test_case(1, 2, 2, 0, 100, 256, 0.0625, true, false)?;
+        run_test_case(1, 2, 2, 5, 70, 256, 0.0625, false, true)?;
         Ok(())
     }
 }

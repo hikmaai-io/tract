@@ -21,7 +21,7 @@ pub mod prelude {
     pub use crate::datum::{Datum, DatumType, QParams, round_ties_to_even};
     pub use crate::dim::{Assertion, Symbol, SymbolScope, SymbolValues, TDim, ToDim};
     pub use crate::tensor::litteral::*;
-    pub use crate::tensor::named::{NamedStorage, WeightSource};
+    pub use crate::tensor::named::{NamedStorage, WeightSink, WeightSource};
     pub use crate::tensor::plain_view::{PlainView, PlainViewMut};
     pub use crate::tensor::storage::{PlainStorage, TensorStorage};
     pub use crate::tensor::{IntoArcTensor, IntoTensor, Tensor, natural_strides};
@@ -33,6 +33,7 @@ pub mod prelude {
         dispatch_copy, dispatch_copy_by_size, dispatch_datum, dispatch_datum_by_size,
         dispatch_floatlike, dispatch_hash, dispatch_numbers, dispatch_signed,
     };
+    pub use half::bf16;
     pub use half::f16;
     pub use itertools as tract_itertools;
     #[cfg(feature = "complex")]
@@ -49,6 +50,7 @@ pub mod internal {
     pub use crate::prelude::*;
     pub use crate::tensor::Approximation;
     pub use crate::tensor::view::TensorView;
+    pub use crate::tensor::view::TensorViewMut;
     pub use crate::tensor::{clip_range_bounds, vector_size};
     pub use crate::ulp::{UlpFloat, ulp_distance};
     pub use anyhow::{Context as TractErrorContext, anyhow, bail, ensure, format_err};
@@ -65,6 +67,7 @@ pub use half;
 pub mod knobs;
 
 mod blob;
+pub mod buffer_cache;
 mod datum;
 mod dim;
 pub mod dyn_eq;
@@ -72,6 +75,7 @@ mod exotic;
 pub mod npy;
 #[cfg(feature = "npz")]
 pub mod npz;
+pub mod precision;
 mod scatter;
 mod tensor;
 pub mod ulp;

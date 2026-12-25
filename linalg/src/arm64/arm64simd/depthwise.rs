@@ -36,10 +36,189 @@ pub unsafe fn depthwise_w_f32(
     }
 }
 
+/// Output columns [`depthwise_rows_f32`] computes per pass.
+#[cfg(target_arch = "aarch64")]
+pub const ROWS_PASS_WIDTH: usize = 16;
+
+/// 3x3 or 5x5 stride-1 depthwise convolution of a zero-padded plane: `rows` output rows of
+/// `width` points. Output row `r` is the bias plus `taps[dy * kw + dx]` times
+/// `input[(r + dy) * in_stride + x + dx]` for the point `x`. Several output rows share each input
+/// load, so the taps' broadcasts and the loads cost less than one per multiply-add.
+///
+/// Returns `false`, having written nothing, for any other kernel size or a `width` under
+/// [`ROWS_PASS_WIDTH`]; the caller then walks the rows with [`depthwise_w_f32`].
+///
+/// # Safety
+/// `input` must be readable for `rows + kh - 1` rows of `width + kw - 1` points at `in_stride`,
+/// `rows` rows of `width` points writable from `output` at `out_stride`, and `taps` hold
+/// `kh * kw` values.
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn depthwise_rows_f32(
+    input: *const f32,
+    output: *mut f32,
+    taps: &[f32],
+    kh: usize,
+    kw: usize,
+    bias: f32,
+    width: usize,
+    rows: usize,
+    in_stride: isize,
+    out_stride: isize,
+) -> bool {
+    if width < ROWS_PASS_WIDTH || taps.len() != kh * kw {
+        return false;
+    }
+    unsafe {
+        match (kh, kw) {
+            (3, 3) => {
+                rows_groups::<3, 3>(input, output, taps, bias, width, rows, in_stride, out_stride)
+            }
+            (5, 5) => {
+                rows_groups::<5, 5>(input, output, taps, bias, width, rows, in_stride, out_stride)
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn rows_groups<const KH: usize, const KW: usize>(
+    input: *const f32,
+    output: *mut f32,
+    taps: &[f32],
+    bias: f32,
+    width: usize,
+    rows: usize,
+    in_stride: isize,
+    out_stride: isize,
+) {
+    unsafe {
+        let mut y = 0isize;
+        let rows = rows as isize;
+        while y + 4 <= rows {
+            rows_columns::<4, KH, KW>(
+                input.offset(y * in_stride),
+                output.offset(y * out_stride),
+                taps,
+                bias,
+                width,
+                in_stride,
+                out_stride,
+            );
+            y += 4;
+        }
+        if y + 2 <= rows {
+            rows_columns::<2, KH, KW>(
+                input.offset(y * in_stride),
+                output.offset(y * out_stride),
+                taps,
+                bias,
+                width,
+                in_stride,
+                out_stride,
+            );
+            y += 2;
+        }
+        if y < rows {
+            rows_columns::<1, KH, KW>(
+                input.offset(y * in_stride),
+                output.offset(y * out_stride),
+                taps,
+                bias,
+                width,
+                in_stride,
+                out_stride,
+            );
+        }
+    }
+}
+
+/// `R` output rows over the whole width, passes of [`ROWS_PASS_WIDTH`] points and a last pass
+/// ending on the final point, recomputing what it shares with the one before.
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn rows_columns<const R: usize, const KH: usize, const KW: usize>(
+    input: *const f32,
+    output: *mut f32,
+    taps: &[f32],
+    bias: f32,
+    width: usize,
+    in_stride: isize,
+    out_stride: isize,
+) {
+    unsafe {
+        let mut x = 0usize;
+        while x + ROWS_PASS_WIDTH <= width {
+            rows_pass::<R, KH, KW>(input, output, taps, bias, x, in_stride, out_stride);
+            x += ROWS_PASS_WIDTH;
+        }
+        if x < width {
+            rows_pass::<R, KH, KW>(
+                input,
+                output,
+                taps,
+                bias,
+                width - ROWS_PASS_WIDTH,
+                in_stride,
+                out_stride,
+            );
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::needless_range_loop)]
+#[inline(always)]
+unsafe fn rows_pass<const R: usize, const KH: usize, const KW: usize>(
+    input: *const f32,
+    output: *mut f32,
+    taps: &[f32],
+    bias: f32,
+    x: usize,
+    in_stride: isize,
+    out_stride: isize,
+) {
+    unsafe {
+        use std::arch::aarch64::*;
+        let mut acc = [[vdupq_n_f32(bias); 4]; R];
+        for i in 0..R + KH - 1 {
+            let row = input.offset(i as isize * in_stride).add(x);
+            for dx in 0..KW {
+                let mut v = [vdupq_n_f32(0.0); 4];
+                for j in 0..4 {
+                    v[j] = vld1q_f32(row.add(dx + 4 * j));
+                }
+                for r in 0..R {
+                    if i >= r && i - r < KH {
+                        let k = vld1q_dup_f32(taps.as_ptr().add((i - r) * KW + dx));
+                        for j in 0..4 {
+                            acc[r][j] = vfmaq_f32(acc[r][j], v[j], k);
+                        }
+                    }
+                }
+            }
+        }
+        for r in 0..R {
+            for j in 0..4 {
+                vst1q_f32(output.offset(r as isize * out_stride).add(x + 4 * j), acc[r][j]);
+            }
+        }
+    }
+}
+
+bail_stub!(aarch64; pub unsafe fn depthwise_rows_f32(
+    *const f32, *mut f32, &[f32], usize, usize, f32, usize, usize, isize, isize
+) -> bool);
+
 /// Any tap count at input stride `S`, with the count taken at runtime. Taps are the outer loop
 /// and up to 64 output points the inner one, so a long run gives the FMA unit sixteen
 /// independent chains, and each tap's broadcast is paid once per pass rather than once per
-/// vector. The rest of a run takes passes of 32, 16 and 4 points.
+/// vector. The rest of a run takes passes of 32 and 16 points, then one 16-point pass ending on the
+/// run's last reachable point and recomputing the points it shares with the pass before, then
+/// passes of 4.
 #[cfg(target_arch = "aarch64")]
 unsafe fn wide<const S: usize>(
     input: *const f32,
@@ -65,6 +244,10 @@ unsafe fn wide<const S: usize>(
         if i + 16 + spare <= len {
             pass::<S, 4>(input, output, taps, offsets, bias, i);
             i += 16;
+        }
+        if i + 4 + spare <= len && len >= 16 + spare {
+            pass::<S, 4>(input, output, taps, offsets, bias, len - 16 - spare);
+            i = len - spare;
         }
         while i + 4 + spare <= len {
             pass::<S, 1>(input, output, taps, offsets, bias, i);
@@ -137,6 +320,25 @@ unsafe fn vectorised<const N: usize>(
         let biasv = vdupq_n_f32(bias);
         let mut i = 0usize;
         if in_stride == 1 {
+            while i + 16 <= len {
+                let mut acc0 = biasv;
+                let mut acc1 = biasv;
+                let mut acc2 = biasv;
+                let mut acc3 = biasv;
+                for n in 0..N {
+                    let kn = vdupq_n_f32(k[n]);
+                    let p = input.offset(off[n]).add(i);
+                    acc0 = vfmaq_f32(acc0, vld1q_f32(p), kn);
+                    acc1 = vfmaq_f32(acc1, vld1q_f32(p.add(4)), kn);
+                    acc2 = vfmaq_f32(acc2, vld1q_f32(p.add(8)), kn);
+                    acc3 = vfmaq_f32(acc3, vld1q_f32(p.add(12)), kn);
+                }
+                vst1q_f32(output.add(i), acc0);
+                vst1q_f32(output.add(i + 4), acc1);
+                vst1q_f32(output.add(i + 8), acc2);
+                vst1q_f32(output.add(i + 12), acc3);
+                i += 16;
+            }
             while i + 8 <= len {
                 let mut acc0 = biasv;
                 let mut acc1 = biasv;
@@ -160,6 +362,25 @@ unsafe fn vectorised<const N: usize>(
                 i += 4;
             }
         } else if in_stride == 2 {
+            while i + 17 <= len {
+                let mut acc0 = biasv;
+                let mut acc1 = biasv;
+                let mut acc2 = biasv;
+                let mut acc3 = biasv;
+                for n in 0..N {
+                    let kn = vdupq_n_f32(k[n]);
+                    let p = input.offset(off[n]).offset(i as isize * 2);
+                    acc0 = vfmaq_f32(acc0, vld2q_f32(p).0, kn);
+                    acc1 = vfmaq_f32(acc1, vld2q_f32(p.add(8)).0, kn);
+                    acc2 = vfmaq_f32(acc2, vld2q_f32(p.add(16)).0, kn);
+                    acc3 = vfmaq_f32(acc3, vld2q_f32(p.add(24)).0, kn);
+                }
+                vst1q_f32(output.add(i), acc0);
+                vst1q_f32(output.add(i + 4), acc1);
+                vst1q_f32(output.add(i + 8), acc2);
+                vst1q_f32(output.add(i + 12), acc3);
+                i += 16;
+            }
             while i + 9 <= len {
                 let mut acc0 = biasv;
                 let mut acc1 = biasv;
@@ -187,6 +408,25 @@ unsafe fn vectorised<const N: usize>(
                 i += 4;
             }
         } else if in_stride == 3 {
+            while i + 17 <= len {
+                let mut acc0 = biasv;
+                let mut acc1 = biasv;
+                let mut acc2 = biasv;
+                let mut acc3 = biasv;
+                for n in 0..N {
+                    let kn = vdupq_n_f32(k[n]);
+                    let p = input.offset(off[n]).offset(i as isize * 3);
+                    acc0 = vfmaq_f32(acc0, vld3q_f32(p).0, kn);
+                    acc1 = vfmaq_f32(acc1, vld3q_f32(p.add(12)).0, kn);
+                    acc2 = vfmaq_f32(acc2, vld3q_f32(p.add(24)).0, kn);
+                    acc3 = vfmaq_f32(acc3, vld3q_f32(p.add(36)).0, kn);
+                }
+                vst1q_f32(output.add(i), acc0);
+                vst1q_f32(output.add(i + 4), acc1);
+                vst1q_f32(output.add(i + 8), acc2);
+                vst1q_f32(output.add(i + 12), acc3);
+                i += 16;
+            }
             while i + 9 <= len {
                 let mut acc0 = biasv;
                 let mut acc1 = biasv;
@@ -277,49 +517,135 @@ pub unsafe fn depthwise_c_f32(
 ) {
     unsafe {
         use std::arch::aarch64::*;
-        for i in 0..len {
+        let mut i = 0usize;
+        while i + POSITIONS <= len {
             let iptr = input.offset(i as isize * in_stride);
             let optr = output.offset(i as isize * out_stride);
             let mut c = 0usize;
             while c + 16 <= channels {
-                let mut acc0 = vld1q_f32(bias.add(c));
-                let mut acc1 = vld1q_f32(bias.add(c + 4));
-                let mut acc2 = vld1q_f32(bias.add(c + 8));
-                let mut acc3 = vld1q_f32(bias.add(c + 12));
+                let b0 = vld1q_f32(bias.add(c));
+                let b1 = vld1q_f32(bias.add(c + 4));
+                let b2 = vld1q_f32(bias.add(c + 8));
+                let b3 = vld1q_f32(bias.add(c + 12));
+                let mut acc = [[b0, b1, b2, b3]; POSITIONS];
                 for (&kix, &off) in tap_indices.iter().zip(offsets) {
                     let kt = kernel.add(kix * k_stride + c);
+                    let k0 = vld1q_f32(kt);
+                    let k1 = vld1q_f32(kt.add(4));
+                    let k2 = vld1q_f32(kt.add(8));
+                    let k3 = vld1q_f32(kt.add(12));
                     let xt = iptr.offset(off).add(c);
-                    acc0 = vfmaq_f32(acc0, vld1q_f32(xt), vld1q_f32(kt));
-                    acc1 = vfmaq_f32(acc1, vld1q_f32(xt.add(4)), vld1q_f32(kt.add(4)));
-                    acc2 = vfmaq_f32(acc2, vld1q_f32(xt.add(8)), vld1q_f32(kt.add(8)));
-                    acc3 = vfmaq_f32(acc3, vld1q_f32(xt.add(12)), vld1q_f32(kt.add(12)));
+                    for (p, a) in acc.iter_mut().enumerate() {
+                        let x = xt.offset(p as isize * in_stride);
+                        a[0] = vfmaq_f32(a[0], vld1q_f32(x), k0);
+                        a[1] = vfmaq_f32(a[1], vld1q_f32(x.add(4)), k1);
+                        a[2] = vfmaq_f32(a[2], vld1q_f32(x.add(8)), k2);
+                        a[3] = vfmaq_f32(a[3], vld1q_f32(x.add(12)), k3);
+                    }
                 }
-                vst1q_f32(optr.add(c), acc0);
-                vst1q_f32(optr.add(c + 4), acc1);
-                vst1q_f32(optr.add(c + 8), acc2);
-                vst1q_f32(optr.add(c + 12), acc3);
+                for (p, a) in acc.iter().enumerate() {
+                    let o = optr.offset(p as isize * out_stride).add(c);
+                    vst1q_f32(o, a[0]);
+                    vst1q_f32(o.add(4), a[1]);
+                    vst1q_f32(o.add(8), a[2]);
+                    vst1q_f32(o.add(12), a[3]);
+                }
                 c += 16;
             }
-            while c + 4 <= channels {
-                let mut acc = vld1q_f32(bias.add(c));
+            while c + 8 <= channels {
+                let (b0, b1) = (vld1q_f32(bias.add(c)), vld1q_f32(bias.add(c + 4)));
+                let mut acc = [[b0, b1]; POSITIONS];
                 for (&kix, &off) in tap_indices.iter().zip(offsets) {
-                    acc = vfmaq_f32(
-                        acc,
-                        vld1q_f32(iptr.offset(off).add(c)),
-                        vld1q_f32(kernel.add(kix * k_stride + c)),
-                    );
+                    let kt = kernel.add(kix * k_stride + c);
+                    let (k0, k1) = (vld1q_f32(kt), vld1q_f32(kt.add(4)));
+                    let xt = iptr.offset(off).add(c);
+                    for (p, a) in acc.iter_mut().enumerate() {
+                        let x = xt.offset(p as isize * in_stride);
+                        a[0] = vfmaq_f32(a[0], vld1q_f32(x), k0);
+                        a[1] = vfmaq_f32(a[1], vld1q_f32(x.add(4)), k1);
+                    }
                 }
-                vst1q_f32(optr.add(c), acc);
-                c += 4;
-            }
-            while c < channels {
-                let mut sum = *bias.add(c);
-                for (&kix, &off) in tap_indices.iter().zip(offsets) {
-                    sum += *kernel.add(kix * k_stride + c) * *iptr.offset(off).add(c);
+                for (p, a) in acc.iter().enumerate() {
+                    let o = optr.offset(p as isize * out_stride).add(c);
+                    vst1q_f32(o, a[0]);
+                    vst1q_f32(o.add(4), a[1]);
                 }
-                *optr.add(c) = sum;
-                c += 1;
+                c += 8;
             }
+            for p in 0..POSITIONS as isize {
+                let (iptr, optr) = (iptr.offset(p * in_stride), optr.offset(p * out_stride));
+                position(iptr, optr, kernel, tap_indices, offsets, bias, channels, k_stride, c);
+            }
+            i += POSITIONS;
+        }
+        for i in i..len {
+            let iptr = input.offset(i as isize * in_stride);
+            let optr = output.offset(i as isize * out_stride);
+            position(iptr, optr, kernel, tap_indices, offsets, bias, channels, k_stride, 0);
+        }
+    }
+}
+
+/// Output positions [`depthwise_c_f32`] computes together, so one tap's kernel vectors serve all
+/// of them.
+#[cfg(target_arch = "aarch64")]
+const POSITIONS: usize = 4;
+
+/// One output position of [`depthwise_c_f32`], channels `from..channels`.
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn position(
+    iptr: *const f32,
+    optr: *mut f32,
+    kernel: *const f32,
+    tap_indices: &[usize],
+    offsets: &[isize],
+    bias: *const f32,
+    channels: usize,
+    k_stride: usize,
+    from: usize,
+) {
+    unsafe {
+        use std::arch::aarch64::*;
+        let mut c = from;
+        while c + 16 <= channels {
+            let mut acc0 = vld1q_f32(bias.add(c));
+            let mut acc1 = vld1q_f32(bias.add(c + 4));
+            let mut acc2 = vld1q_f32(bias.add(c + 8));
+            let mut acc3 = vld1q_f32(bias.add(c + 12));
+            for (&kix, &off) in tap_indices.iter().zip(offsets) {
+                let kt = kernel.add(kix * k_stride + c);
+                let xt = iptr.offset(off).add(c);
+                acc0 = vfmaq_f32(acc0, vld1q_f32(xt), vld1q_f32(kt));
+                acc1 = vfmaq_f32(acc1, vld1q_f32(xt.add(4)), vld1q_f32(kt.add(4)));
+                acc2 = vfmaq_f32(acc2, vld1q_f32(xt.add(8)), vld1q_f32(kt.add(8)));
+                acc3 = vfmaq_f32(acc3, vld1q_f32(xt.add(12)), vld1q_f32(kt.add(12)));
+            }
+            vst1q_f32(optr.add(c), acc0);
+            vst1q_f32(optr.add(c + 4), acc1);
+            vst1q_f32(optr.add(c + 8), acc2);
+            vst1q_f32(optr.add(c + 12), acc3);
+            c += 16;
+        }
+        while c + 4 <= channels {
+            let mut acc = vld1q_f32(bias.add(c));
+            for (&kix, &off) in tap_indices.iter().zip(offsets) {
+                acc = vfmaq_f32(
+                    acc,
+                    vld1q_f32(iptr.offset(off).add(c)),
+                    vld1q_f32(kernel.add(kix * k_stride + c)),
+                );
+            }
+            vst1q_f32(optr.add(c), acc);
+            c += 4;
+        }
+        while c < channels {
+            let mut sum = *bias.add(c);
+            for (&kix, &off) in tap_indices.iter().zip(offsets) {
+                sum += *kernel.add(kix * k_stride + c) * *iptr.offset(off).add(c);
+            }
+            *optr.add(c) = sum;
+            c += 1;
         }
     }
 }
@@ -330,6 +656,7 @@ bail_stub!(aarch64; pub unsafe fn depthwise_c_f32(
 ));
 
 submit_routine!(aarch64; DepthwiseWF32, DepthwiseW, "arm64simd_depthwise_w_f32", depthwise_w_f32);
+submit_routine!(aarch64; DepthwiseRowsF32, DepthwiseRows, "arm64simd_depthwise_rows_f32", depthwise_rows_f32);
 submit_routine!(aarch64; DepthwiseCF32, DepthwiseC, "arm64simd_depthwise_c_f32", depthwise_c_f32);
 
 #[cfg(all(test, target_arch = "aarch64"))]
@@ -386,8 +713,60 @@ mod tests {
     fn matches_reference() {
         for taps in [1usize, 2, 3, 4, 5, 6, 7, 9, 15, 16, 25, 49] {
             for in_stride in [1isize, 2, 3, 4] {
-                for len in [1usize, 3, 4, 7, 8, 9, 15, 16, 33, 65, 80, 113, 481] {
+                for len in [1usize, 3, 4, 7, 8, 9, 15, 16, 17, 19, 20, 33, 35, 65, 80, 113, 481] {
                     compare(taps, len, in_stride);
+                }
+            }
+        }
+    }
+
+    fn compare_rows(kh: usize, kw: usize, width: usize, rows: usize) {
+        let in_stride = width + kw - 1;
+        let input: Vec<f32> =
+            (0..(rows + kh - 1) * in_stride).map(|i| (i as f32 * 0.11).cos()).collect();
+        let k: Vec<f32> = (0..kh * kw).map(|t| (t as f32 * 0.7).sin()).collect();
+        let mut got = vec![f32::NAN; rows * width];
+        let done = unsafe {
+            depthwise_rows_f32(
+                input.as_ptr(),
+                got.as_mut_ptr(),
+                &k,
+                kh,
+                kw,
+                0.25,
+                width,
+                rows,
+                in_stride as isize,
+                width as isize,
+            )
+        };
+        if width < ROWS_PASS_WIDTH || !matches!((kh, kw), (3, 3) | (5, 5)) {
+            assert!(!done && got.iter().all(|v| v.is_nan()), "kh={kh} w={width} rows={rows}");
+            return;
+        }
+        assert!(done, "kh={kh} w={width} rows={rows}");
+        for r in 0..rows {
+            for x in 0..width {
+                let want = (0..kh).fold(0.25f32, |sum, dy| {
+                    (0..kw).fold(sum, |sum, dx| {
+                        sum + k[dy * kw + dx] * input[(r + dy) * in_stride + x + dx]
+                    })
+                });
+                assert!(
+                    (got[r * width + x] - want).abs() < 1e-5,
+                    "kh={kh} kw={kw} w={width} rows={rows} at {r},{x}: got {}, want {want}",
+                    got[r * width + x]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn depthwise_rows_matches_reference() {
+        for (kh, kw) in [(3, 3), (5, 5), (1, 3), (7, 7)] {
+            for width in [15usize, 16, 17, 31, 32, 33, 47, 64, 65, 100] {
+                for rows in [1usize, 2, 3, 4, 5, 7, 9] {
+                    compare_rows(kh, kw, width, rows);
                 }
             }
         }
@@ -456,7 +835,7 @@ mod tests {
     fn depthwise_c_matches_reference() {
         for taps in [1usize, 2, 3, 4, 5, 9] {
             for channels in [1usize, 3, 4, 7, 8, 15, 16, 17, 64] {
-                for len in [1usize, 5, 8] {
+                for len in [1usize, 4, 5, 8, 11] {
                     for s in [1isize, 2, 3] {
                         compare_c(taps, channels, 0..channels, len, s);
                     }

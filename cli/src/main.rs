@@ -44,6 +44,7 @@ mod cost;
 mod cost_model;
 mod dump;
 mod hwbench;
+mod layout_report;
 #[cfg(feature = "transformers")]
 mod llm;
 #[cfg(all(
@@ -136,6 +137,7 @@ pub const STAGES: &[&str] = &[
     "analyse",
     "incorporate",
     "type",
+    "link-weights",
     "declutter",
     "pulse",
     "pulse-to-type",
@@ -230,6 +232,7 @@ fn main() -> TractResult<()> {
         .arg(arg!(--"nnef-tract-transformers" "Allow usage of tract-transformers extension in NNEF dump and load"))
         .arg(arg!(--"nnef-extended-identifier" "Allow usage of the i\"...\" syntax to escape identifier names"))
         .arg(arg!(--"nnef-extern-all-constants" "Do not inline small tensors"))
+        .arg(arg!(--"nnef-lazy-weights" "Read the large .dat weights of an NNEF directory or uncompressed tar only when needed"))
         .arg(arg!(--opl "Activates all NNEF tract extensions (like --nnef-tract-*)"))
 
 
@@ -382,6 +385,7 @@ fn main() -> TractResult<()> {
     }
 
     app = app.subcommand(dump_subcommand());
+    app = app.subcommand(layout_report::command());
 
     let run = clap::Command::new("run")
         .long_about("Run the graph")
@@ -503,6 +507,7 @@ fn main() -> TractResult<()> {
     info_usage("init", probe.as_ref());
 
     #[cfg(not(target_family = "wasm"))]
+    #[allow(deprecated)]
     rustls::crypto::ring::default_provider()
         .install_default()
         .expect("failed to install ring provider");
@@ -778,7 +783,7 @@ fn run_options(command: clap::Command) -> clap::Command {
             Arg::new("allow-float-casts")
             .long("allow-float-casts")
             .action(clap::ArgAction::SetTrue)
-            .help("Allow casting between f16, f32 and f64 around model"),
+            .help("Allow casting between f16, bf16, f32 and f64 around model"),
             )
         .arg(
             Arg::new("metal-gpu-trace")
@@ -919,11 +924,19 @@ fn handle(matches: clap::ArgMatches, probe: Option<&Probe>) -> TractResult<()> {
             for k in tract_core::knobs::all() {
                 let current = shown((k.current)());
                 let default = shown((k.default)());
+                let from = match (k.source)() {
+                    tract_core::knobs::KnobSource::Default => String::new(),
+                    source => format!(", from {source}"),
+                };
                 let suffix =
-                    if current != default { format!(", default {default}") } else { String::new() };
-                let scopable = if k.scopable { ", scopable" } else { "" };
+                    if current != default { format!(", default {default}{from}") } else { from };
+                let reach = match k.reach {
+                    tract_core::knobs::KnobReach::Global => "",
+                    tract_core::knobs::KnobReach::Load => ", load",
+                    tract_core::knobs::KnobReach::Prepare => ", prepare",
+                };
                 println!(
-                    "{} = {current}  [{}{scopable}{suffix}]",
+                    "{} = {current}  [{}{reach}{suffix}]",
                     name_style.paint(k.name),
                     k.type_name
                 );
@@ -1123,6 +1136,8 @@ fn handle(matches: clap::ArgMatches, probe: Option<&Probe>) -> TractResult<()> {
 
         Some(("run", m)) => run::handle(&params, &matches, m),
 
+        Some(("layout-report", m)) => layout_report::handle(&params, m),
+
         None => dump::handle(
             &params,
             &DisplayParams::default(),
@@ -1235,5 +1250,22 @@ fn nnef(matches: &clap::ArgMatches) -> tract_nnef::internal::Nnef {
     if matches.get_flag("nnef-extern-all-constants") {
         fw.extern_all_constants(true);
     }
+    if matches.get_flag("nnef-lazy-weights") {
+        fw = fw.with_lazy_weights(true);
+    }
     fw
+}
+
+#[cfg(test)]
+mod precision_policy {
+    /// The CLI links every crate that can declare a deviation, so its test binary sees them all.
+    #[test]
+    fn declared_deviations_match_the_policy() {
+        let policy = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../doc/precision-policy.md"
+        ))
+        .unwrap();
+        tract_core::tract_data::precision::check_against_policy(&policy).unwrap();
+    }
 }

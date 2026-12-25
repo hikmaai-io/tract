@@ -47,6 +47,16 @@ template <typename In, typename Out>
 
 typedef decltype(cast<float, float>) cast_t;
 
+// `bfloat` converts to and from the other types through f32.
+template <typename In, typename Out>
+[[kernel]] void cast_via_f32(device const void *input_b [[buffer(0)]],
+                             device void *output_b [[buffer(1)]],
+                             uint tpig [[thread_position_in_grid]]) {
+    device const In *input = (device const In *)input_b;
+    device Out *output = (device Out *)output_b;
+    output[tpig] = static_cast<Out>(static_cast<float>(input[tpig]));
+}
+
 template <typename T>
 [[kernel]] void copy_unicast(device const void *input_b [[buffer(0)]],
                              device void *output_b [[buffer(1)]],
@@ -268,7 +278,7 @@ typedef decltype(diag_gather<float>) diag_gather_t;
 //   out[i_pre, i_n, i_post] = data[i_pre, indices[i_n], i_post]
 // where the host flattens to (pre × a_size × post) for data and
 // (pre × n_indices × post) for output.  Negative indices wrap with `a_size`,
-// matching the CPU contract.
+// matching the CPU contract; an index still outside [0, a_size) yields 0.
 //
 // params layout: [pre, a_size, post, n_indices]
 template <typename T>
@@ -297,8 +307,12 @@ template <typename T>
     if (k < 0)
         k += a_size;
 
-    const long in_off = ((long)i_pre * a_size + k) * post + i_post;
     const long out_off = ((long)i_pre * n_indices + i_n) * post + i_post;
+    if (k < 0 || k >= a_size) {
+        output[out_off] = T(0);
+        return;
+    }
+    const long in_off = ((long)i_pre * a_size + k) * post + i_post;
     output[out_off] = data[in_off];
 }
 
@@ -310,7 +324,8 @@ typedef decltype(gather<float>) gather_t;
 
 // GatherNd with f32 coordinate rows: output element i copies the element of
 // slice `row = i / inner` at `i % inner`, the slice being picked in batch
-// `row / rows` by the n coordinates of that row. Negative coordinates wrap.
+// `row / rows` by the n coordinates of that row. Negative coordinates wrap; a
+// coordinate still outside its axis, NaN included, yields 0.
 //
 // params layout: [len, inner, rows, n, batch_stride, dims[4], strides[4]]
 template <typename T>
@@ -330,10 +345,14 @@ template <typename T>
     const long row = i / inner;
     long src = (row / rows) * params[4] + i % inner;
     for (long k = 0; k < n; k++) {
-        long c = (long)indices[row * n + k];
-        if (c < 0)
-            c += params[5 + k];
-        src += c * params[9 + k];
+        float c = trunc(indices[row * n + k]);
+        if (c < 0.0f)
+            c += (float)params[5 + k];
+        if (!(c >= 0.0f && c < (float)params[5 + k])) {
+            output[i] = T(0);
+            return;
+        }
+        src += (long)c * params[9 + k];
     }
     output[i] = data[src];
 }
@@ -422,6 +441,34 @@ INSTANTIATE_CAST_FROM(u16, uint16_t)
 INSTANTIATE_CAST_FROM(u32, uint32_t)
 INSTANTIATE_CAST_FROM(u64, uint64_t)
 
+#if __METAL_VERSION__ >= 310
+#define INSTANTIATE_CAST_VIA_F32(tname, itype, otype)                          \
+    template [[host_name("array_ops::cast_" #tname)]] [[kernel]] cast_t        \
+        cast_via_f32<itype, otype>;
+
+#define INSTANTIATE_CAST_BF16(tname, type)                                     \
+    INSTANTIATE_CAST_VIA_F32(tname##_bf16, type, bfloat)                       \
+    INSTANTIATE_CAST_VIA_F32(bf16_##tname, bfloat, type)
+
+INSTANTIATE_CAST_BF16(bool, bool)
+INSTANTIATE_CAST_BF16(f32, float)
+INSTANTIATE_CAST_BF16(f16, half)
+INSTANTIATE_CAST_BF16(i8, int8_t)
+INSTANTIATE_CAST_BF16(i16, int16_t)
+INSTANTIATE_CAST_BF16(i32, int32_t)
+INSTANTIATE_CAST_BF16(i64, int64_t)
+INSTANTIATE_CAST_BF16(u8, uint8_t)
+INSTANTIATE_CAST_BF16(u16, uint16_t)
+INSTANTIATE_CAST_BF16(u32, uint32_t)
+INSTANTIATE_CAST_BF16(u64, uint64_t)
+INSTANTIATE_CAST_VIA_F32(bf16_bf16, bfloat, bfloat)
+
+INSTANTIATE_ROTATE_HALF_OP(bf16, bfloat)
+INSTANTIATE_DIAG_GATHER(bf16, bfloat)
+INSTANTIATE_GATHER(bf16, bfloat)
+INSTANTIATE_GATHER_ND(bf16, bfloat)
+#endif
+
 // Rotate half: only float types
 INSTANTIATE_ROTATE_HALF_OP(f32, float)
 INSTANTIATE_ROTATE_HALF_OP(f16, half)
@@ -443,6 +490,9 @@ INSTANTIATE_GATHER_ND(i64, int64_t)
 // Axis resample: f32 and f16 only (plan indices are int32, weights f32).
 INSTANTIATE_RESIZE_AXIS(f32, float)
 INSTANTIATE_RESIZE_AXIS(f16, half)
+#if __METAL_VERSION__ >= 310
+INSTANTIATE_RESIZE_AXIS(bf16, bfloat)
+#endif
 
 // Cumulative sum along one axis of a contiguous tensor viewed as (outer, len, inner):
 // one thread per (outer, inner) lane walks the axis, accumulating in Acc. `exclusive`

@@ -15,6 +15,18 @@ use tract_smallvec::ToSmallVec;
 
 use super::ModePicker;
 
+/// Track an output axis index across the removal of a unit axis. The removed
+/// axis can be the m or n axis itself, which is only ever unit-sized here: the
+/// store then reads a zero stride for that side, the extent the kernel is given
+/// falls back to 1, and both are what a squeezed unit axis means.
+fn squeeze_c_axis(current: Option<usize>, removed: usize) -> Option<usize> {
+    match current {
+        Some(ax) if ax == removed => None,
+        Some(ax) => Some(ax - (ax > removed) as usize),
+        None => None,
+    }
+}
+
 /// If `new` is `old` with only size-1 axes dropped (non-unit axes untouched, in
 /// order, nothing added or merged), return the removed axis indices; otherwise
 /// `None`. Such a reshape is a pure metadata squeeze the matmul store can absorb.
@@ -50,7 +62,7 @@ impl MatMulOperand {
             MatMulOperand::Input(i) => unsafe {
                 inputs
                     .get_unchecked(*i)
-                    .try_storage_as::<PackedMatrixStorage>()
+                    .storage_as::<PackedMatrixStorage>()
                     .unwrap_unchecked()
                     .value()
             },
@@ -83,7 +95,10 @@ impl ProtoFusedSpec {
         match self {
             AddMatMul { geo, packings: packing, .. } => {
                 let (a, b) = &mmm.packings()[packing[mode].0];
-                format!("matmul(k={}, {a:?}•{b:?})", geo.k)
+                match &packing[mode].1 {
+                    Some(pe) => format!("matmul(k={}, {}({a:?})•{b:?})", geo.k, pe.name),
+                    None => format!("matmul(k={}, {a:?}•{b:?})", geo.k),
+                }
             }
             BinScalar(_, op) => format!("scalar{op:?}"),
             LeakyRelu(alpha) => format!("leaky_relu({alpha:?})"),
@@ -100,7 +115,7 @@ impl ProtoFusedSpec {
         &'t self,
         inputs: &'t [TValue],
         output_coords: &[usize],
-        output: &Tensor,
+        output: &mut Tensor,
         mmm: &dyn MatMatMul,
         mode: usize,
     ) -> FusedSpec<'t> {
@@ -146,12 +161,12 @@ impl ProtoFusedSpec {
             ProtoFusedSpec::LeakyRelu(v) => FusedSpec::LeakyRelu(&inputs[*v]),
             ProtoFusedSpec::BinPerRow(v, op, map) => {
                 let mut v = inputs[*v].view();
-                unsafe { map.translate_view(output_coords, &mut v) }
+                unsafe { map.translate_view(output_coords, &mut v) };
                 FusedSpec::BinPerRow(v, *op)
             }
             ProtoFusedSpec::BinPerCol(v, op, map) => {
                 let mut v = inputs[*v].view();
-                unsafe { map.translate_view(output_coords, &mut v) }
+                unsafe { map.translate_view(output_coords, &mut v) };
                 FusedSpec::BinPerCol(v, *op)
             }
             ProtoFusedSpec::AddRowColProducts(row, col) => {
@@ -160,12 +175,12 @@ impl ProtoFusedSpec {
             ProtoFusedSpec::AddUnicast(store, v, map) => unsafe {
                 let mut view = inputs[*v].view();
                 map.translate_view(output_coords, &mut view);
-                FusedSpec::AddUnicast(store.wrap(&view))
+                FusedSpec::AddUnicast(store.wrap_read(&view))
             },
             ProtoFusedSpec::Scaler(scaler) => scaler.as_fused_spec(),
             ProtoFusedSpec::Store(oss) => unsafe {
-                let view = output.view_offsetting_unchecked(output_coords);
-                FusedSpec::Store(oss[mode].wrap(&view))
+                let mut view = output.view_offsetting_mut_unchecked(output_coords);
+                FusedSpec::Store(oss[mode].wrap(&mut view))
             },
         };
         fs
@@ -225,11 +240,11 @@ impl ProtoFusedSpec {
             }
             ProtoFusedSpec::AddUnicast(store, v, _) => unsafe {
                 let view = inputs[*v].view();
-                FusedSpec::AddUnicast(store.wrap(&view))
+                FusedSpec::AddUnicast(store.wrap_read(&view))
             },
             ProtoFusedSpec::Scaler(scaler) => scaler.as_fused_spec(),
             ProtoFusedSpec::Store(oss) => unsafe {
-                FusedSpec::Store(oss[mode].wrap(&output.view_mut()))
+                FusedSpec::Store(oss[mode].wrap(&mut output.view_mut()))
             },
         };
         fs
@@ -250,8 +265,8 @@ impl ProtoFusedSpec {
         match self {
             ProtoFusedSpec::Store(oss) => unsafe {
                 FusedSpec::Store(match store {
-                    Some(cached) => cached.with_tensor(&output.view()),
-                    None => oss[mode].wrap(&output.view_mut()),
+                    Some(cached) => cached.with_tensor(&mut output.view_mut()),
+                    None => oss[mode].wrap(&mut output.view_mut()),
                 })
             },
             _ => self.resolve_trivial(inputs, output, mmm, mode),
@@ -319,26 +334,25 @@ impl ProtoFusedSpec {
                 geo.c_to_b_axis_mapping.rm_c_axis(axis);
             }
             BinScalar(..) | Scaler(..) | AddRowColProducts(_, _) | LeakyRelu(_) => {}
-            BinPerRow(_, _, map) | BinPerCol(_, _, map) => map.rm_c_axis(axis),
-            AddUnicast(_, _, map) => {
-                map.rm_c_axis(axis);
+            BinPerRow(_, _, map) | BinPerCol(_, _, map) | AddUnicast(_, _, map) => {
+                map.rm_c_axis(axis)
             }
             Store(oss, ..) => {
                 for oss in oss {
-                    match oss {
-                        OutputStoreSpec::View { m_axis, n_axis, .. } => {
-                            if let Some(m) = m_axis {
-                                *m -= (*m > axis) as usize
-                            };
-                            if let Some(n) = n_axis {
-                                *n -= (*n > axis) as usize
-                            }
-                        }
-                        OutputStoreSpec::Strides { .. } => {}
-                    }
+                    rm_store_c_axis(oss, axis);
                 }
             }
         }
+    }
+}
+
+fn rm_store_c_axis(oss: &mut OutputStoreSpec, axis: usize) {
+    match oss {
+        OutputStoreSpec::View { m_axis, n_axis, .. } => {
+            *m_axis = squeeze_c_axis(*m_axis, axis);
+            *n_axis = squeeze_c_axis(*n_axis, axis);
+        }
+        OutputStoreSpec::Strides { .. } => {}
     }
 }
 
@@ -346,15 +360,20 @@ impl ProtoFusedSpec {
 pub struct MapOutputAxisToInput(pub TVec<(usize, usize)>);
 
 impl MapOutputAxisToInput {
+    /// Moves `v`'s origin to the input item `output_coords` maps to.
+    ///
+    /// # Safety
+    /// `output_coords` is inside the output, and the mapped coords inside `v`.
     #[inline]
     unsafe fn translate_view(&self, output_coords: &[usize], v: &mut TensorView) {
         for &(out_axis, in_axis) in &self.0 {
-            unsafe { v.offset_axis(in_axis, output_coords[out_axis] as isize) }
+            unsafe { v.offset_axis_unchecked(in_axis, *output_coords.get_unchecked(out_axis)) };
         }
     }
 
     #[inline]
     fn rm_c_axis(&mut self, axis: usize) {
+        self.0.retain(|(c, _)| *c != axis);
         for (c, _) in &mut self.0 {
             *c -= (*c > axis) as usize;
         }
@@ -426,16 +445,16 @@ impl Op for OptMatMul {
 /// Scratch the op manages itself, per session: `space` is one reusable kernel
 /// buffer -- only one op evaluates at a time, and it is reallocated whenever the
 /// picked kernel cannot use the one already there -- and `stores` memoizes the
-/// trivial path's output-store descriptors per node, since those depend on that
+/// trivial path's output-store descriptors per node id, since those depend on that
 /// node's micro-ops. Thread-local, so nothing here has to be `Send`; a session's
 /// entry goes when the plan calls [`EvalOp::drop_session`] on this thread, and its
-/// kernel buffer is kept to start the thread's next session, whose first op would
-/// otherwise allocate one. An entry of a session ended on another thread goes at
-/// this thread's next eval.
+/// kernel buffer and its emptied `stores` vector are kept to start the thread's
+/// next session, so a caller spawning a state per run does not reallocate them.
+/// An entry of a session ended on another thread goes at this thread's next eval.
 #[derive(Default)]
 struct MmmScratch {
     space: Option<Box<dyn tract_linalg::mmm::ScratchSpace>>,
-    stores: HashMap<usize, StoreMemo>,
+    stores: Vec<Option<Box<StoreMemo>>>,
 }
 
 /// The [`OutputStore`]s of one node, and the output shape and kernel they were
@@ -448,9 +467,9 @@ struct StoreMemo {
 }
 
 thread_local! {
-    static MMM_SCRATCH: std::cell::RefCell<HashMap<SessionId, MmmScratch>> =
-        std::cell::RefCell::new(HashMap::new());
-    static SPARE_SPACE: std::cell::RefCell<Option<Box<dyn tract_linalg::mmm::ScratchSpace>>> =
+    static MMM_SCRATCH: std::cell::RefCell<Vec<(SessionId, MmmScratch)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static SPARE_SCRATCH: std::cell::RefCell<Option<MmmScratch>> =
         const { std::cell::RefCell::new(None) };
     static SCRATCH_REAPER: std::cell::RefCell<SessionReaper> =
         const { std::cell::RefCell::new(SessionReaper::new()) };
@@ -462,19 +481,26 @@ impl EvalOp for OptMatMul {
     fn eval(&self, ctx: &EvalContext, inputs: TVec<TValue>) -> TractResult<TVec<TValue>> {
         MMM_SCRATCH.with_borrow_mut(|per_session| {
             SCRATCH_REAPER
-                .with_borrow_mut(|reaper| reaper.reap(|live| per_session.retain(|s, _| live(*s))));
-            let scratch = per_session.entry(ctx.session).or_insert_with(|| MmmScratch {
-                space: SPARE_SPACE.take(),
-                stores: HashMap::new(),
-            });
-            self.eval_with_scratch(ctx, inputs, scratch)
+                .with_borrow_mut(|reaper| reaper.reap(|live| per_session.retain(|s| live(s.0))));
+            let ix = match per_session.iter().position(|s| s.0 == ctx.session) {
+                Some(ix) => ix,
+                None => {
+                    per_session.push((ctx.session, SPARE_SCRATCH.take().unwrap_or_default()));
+                    per_session.len() - 1
+                }
+            };
+            self.eval_with_scratch(ctx, inputs, &mut per_session[ix].1)
         })
     }
 
     fn drop_session(&self, session: SessionId, _node_id: usize) {
-        let space = MMM_SCRATCH.with_borrow_mut(|per_session| per_session.remove(&session));
-        if let Some(space) = space.and_then(|scratch| scratch.space) {
-            SPARE_SPACE.set(Some(space));
+        let scratch = MMM_SCRATCH.with_borrow_mut(|per_session| {
+            let ix = per_session.iter().position(|s| s.0 == session)?;
+            Some(per_session.swap_remove(ix).1)
+        });
+        if let Some(mut scratch) = scratch {
+            scratch.stores.clear();
+            SPARE_SCRATCH.set(Some(scratch));
         }
     }
 }
@@ -506,15 +532,22 @@ impl OptMatMul {
                         .micro_ops
                         .iter()
                         .map(|o| match o {
-                            ProtoFusedSpec::Store(oss) => Some(oss[mode].wrap(&c.view())),
+                            ProtoFusedSpec::Store(oss) => Some(oss[mode].wrap_read(&c.view())),
                             _ => None,
                         })
                         .collect(),
                 };
-                let stores = stores.entry(ctx.node_id).or_insert_with(memo);
-                if stores.c_shape.as_slice() != c.shape() || stores.mode != mode {
-                    *stores = memo();
+                if stores.len() <= ctx.node_id {
+                    stores.resize_with(ctx.node_id + 1, || None);
                 }
+                let slot = &mut stores[ctx.node_id];
+                if !slot
+                    .as_ref()
+                    .is_some_and(|s| s.c_shape.as_slice() == c.shape() && s.mode == mode)
+                {
+                    *slot = Some(Box::new(memo()));
+                }
+                let stores = slot.as_ref().unwrap();
                 let uops: TVec<FusedSpec> = self
                     .micro_ops
                     .iter()
@@ -537,7 +570,7 @@ impl OptMatMul {
                         *uops.get_unchecked_mut(ix) = self.micro_ops.get_unchecked(ix).resolve(
                             &inputs,
                             c_coords.slice(),
-                            &c,
+                            &mut c,
                             mmm,
                             mode,
                         );
@@ -808,18 +841,16 @@ impl OptMatMul {
         self.trivial_path = self.can_use_trivial_path();
     }
 
-    /// If `into` is a pure unit-axis squeeze of this op's (concrete) output that
-    /// leaves the m/n axes intact, return a clone whose store produces the
-    /// squeezed shape directly. `None` when the reshape can't be absorbed.
+    /// If `into` is a pure unit-axis squeeze of this op's (concrete) output,
+    /// return a clone whose store produces the squeezed shape directly. A
+    /// squeezed m or n axis becomes `None` on the clone. `None` when the reshape
+    /// can't be absorbed.
     fn absorb_squeeze(&self, into: &IntoShape) -> Option<Self> {
         if into.strides != Tensor::natural_strides(&into.dims) {
             return None;
         }
         let old = self.c_fact.shape.as_concrete()?;
         let removed = pure_squeeze_removed(old, &into.dims)?;
-        if removed.iter().any(|ax| Some(*ax) == self.c_m_axis || Some(*ax) == self.c_n_axis) {
-            return None;
-        }
         // A non-unit matmul batch axis (e.g. grouped conv) makes the packed
         // inputs per-batch; folding any axis then desyncs that batch indexing.
         // Only fuse when every batch axis is trivial (size 1).
@@ -831,12 +862,8 @@ impl OptMatMul {
         let mut new_op = self.clone();
         for axis in removed.iter().rev() {
             new_op.c_fact.shape.remove_axis(*axis).ok()?;
-            if let Some(c_m_axis) = &mut new_op.c_m_axis {
-                *c_m_axis -= (*c_m_axis > *axis) as usize;
-            }
-            if let Some(c_n_axis) = &mut new_op.c_n_axis {
-                *c_n_axis -= (*c_n_axis > *axis) as usize;
-            }
+            new_op.c_m_axis = squeeze_c_axis(new_op.c_m_axis, *axis);
+            new_op.c_n_axis = squeeze_c_axis(new_op.c_n_axis, *axis);
             for uop in &mut new_op.micro_ops {
                 uop.rm_c_axis(*axis);
             }

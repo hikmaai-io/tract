@@ -1,4 +1,6 @@
 pub mod mmm;
+#[cfg(target_arch = "x86_64")]
+pub mod ocr_winograd_avx2;
 
 mod amd_avx512_linear;
 mod amd_fma_linear;
@@ -94,6 +96,8 @@ cpu_feature!(F16C = "f16c");
 
 #[cfg(tract_avx512vnni)]
 cpu_feature!(AVX512VNNI = "avx512vnni");
+#[cfg(tract_avx512bf16)]
+cpu_feature!(AVX512BF16 = "avx512bf16");
 
 routine_ew_extern!(x86_64; Tanh, f32, fma_tanh_f32, 8, 8, isa(X86_64Avx2, X86_64Fma));
 routine_ew_extern!(x86_64; Sigmoid, f32, fma_sigmoid_f32, 8, 8, isa(X86_64Avx2, X86_64Fma));
@@ -134,6 +138,10 @@ pub fn isa_set() -> crate::isa::IsaSet {
     if AVX512VNNI() {
         set = set.with(Isa::X86_64Avx512Vnni);
     }
+    #[cfg(tract_avx512bf16)]
+    if AVX512BF16() {
+        set = set.with(Isa::X86_64Avx512Bf16);
+    }
     #[cfg(tract_avxvnni)]
     if avxvnni::has_avxvnni() {
         set = set.with(Isa::X86_64AvxVnni);
@@ -147,4 +155,13 @@ pub fn isa_set() -> crate::isa::IsaSet {
         set = set.with(Isa::X86_64AmxBf16);
     }
     set
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    #[test]
+    fn isa_set_reports_avx512bf16_from_cpuid() {
+        let reported = super::isa_set().has(crate::isa::Isa::X86_64Avx512Bf16);
+        assert_eq!(reported, cfg!(tract_avx512bf16) && is_x86_feature_detected!("avx512bf16"));
+    }
 }

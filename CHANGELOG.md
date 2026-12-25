@@ -9,6 +9,177 @@
 
 For normal usage we recommend adopting the **`tract` facade crate** (the public API at `api/rs`) instead of wiring `tract-core`, `tract-nnef`, `tract-onnx`, `tract-pulse`, `tract-cuda`, `tract-metal`, etc. directly. The facade exposes one stable surface — `nnef()`, `onnx()`, `runtime_for_name("cpu" | "gpu" | "gpu-or-cpu" | "cuda" | "metal" | ...)`, plus `Model`, `Runnable`, `State`, `Tensor`, `TDim`, and a `SetSymbols` transform builder — with all the backends curated behind it. `impl_ndarray_interop!()` (0.23.0-dev.5) keeps `ndarray` interop opt-in without leaking an `ndarray` version into the public API. Downstream code that pinned `tract-core` + `tract-onnx` directly can usually drop those deps in favour of `tract = "0.23"` and `use tract::prelude::*;`. Examples are now organised around this facade — see `examples/onnx-mobilenet-v2`, `examples/nnef-mobilenet-v2`, and `examples/causal_llm`.
 
+# 0.23.12 - 2026-12-18
+
+**0.21.x reaches its end of life on 2027-03-31.** Until then it gets security fixes only, like 0.22.x; after that date it gets no more releases. Users of 0.21 should move to 0.23. See [SECURITY.md](SECURITY.md) for the supported lines.
+
+### Security
+
+- Fixes: Scan outputs are zero-initialized, so the slots of iterations skipped by `skip` no longer return uninitialized memory; a matmul whose operands do not fit its product, or that contracts over an empty axis, no longer reads past its packed operands; tree ensemble tables are validated when the ensemble is built; quantized element-wise ops and softmax refuse an output type of a different size; OneHot, and the LSTM and GRU epilogues, refuse operands of different datum types. (Contributed by Nandor Kracser.) 0.21.21 and 0.22.7 carry the same fixes, except the LSTM and GRU epilogue checks: those ops are new in 0.23.
+
+### CNN layouts
+
+- **One layout planner for every backend: the minimum cut.** CPU, CUDA, Metal and wgpu decide which convolutions run channels-last (NHWC) by a minimum cut over the cost of each layout and of the transposes between them, instead of a per-convolution vote that could not place a transpose where it is cheap. Declutter stays layout-neutral.
+- Depthwise convolutions prefer NHWC from 64 channels instead of 128: PP-OCR's recognizer matches the all-NHWC layout on Apple M1, Cortex-A76 gains 7 to 10% on PP-HumanSeg, LP-XS and RVM (multi-thread), at a 3 to 5% cost on MobileNetV2 on Cortex-A76.
+- `TRACT_CNN_LAYOUT=nhwc` (every depthwise convolution NHWC) and `nchw` (every convolution NCHW) force a layout whatever the transposes cost. **The `conv_nhwc` model transform is removed**: `TRACT_CNN_LAYOUT=nhwc` replaces it.
+
+### ggml block formats
+
+- **Q8_0, Q4_K, Q5_K and Q6_K weights run on every backend**: on the CPU through the arch matmul kernels (each native f32 and f16 packing gets an extractor from these formats, IQ2_S too) with fused matvecs in the x86 FMA and arm64 32x1 kernels, and a NEON Q4_K extractor into the Apple AMX packing; dedicated matmul and matvec kernels on CUDA and Metal; block-quant matmuls on wgpu. Q2_0_T gets fused matvecs on x86 and arm64.
+- The `block_quant` transform quantizes to any of these formats: `block_quant(format: "Q4_K")`, one of Q4_0, Q8_0, Q4_K, Q5_K, Q6_K or IQ2_S (Q4_0 when left out).
+- Fixes: a matmul with one of these weights failed codegen (contributed by Ckristian Zoli); CUDA gathers Q4_0 embeddings on the device, so a model with tied embedding and LM head holds the weight once.
+
+### Core
+
+- **f16 matmuls accumulate in f32 when evaluated.** `PrefixMatMul` and the generic EinSum evaluation summed f16 products in f16 (bf16 too, for the latter), losing about 1% relative precision at K = 512 and 8% at K = 4096; both now accumulate in f32 and round once. See [`doc/precision-policy.md`](doc/precision-policy.md), the numerical precision policy tract now follows.
+- **ONNX LSTM runs as one `LstmSeq` op** instead of a Scan dispatching seven body nodes per timestep: the input-side product is taken once over the sequence, the recurrent weights packed once at codegen and the state repacked in place, like GruSeq. (Contributed by Ckristian Zoli.)
+- **`Istft`**: inverse STFT with overlap-add, periodic Hann, sqrt-Hann and Vorbis windows, in NNEF (`tract_core_istft`) and pulsed along the frames axis. (Contributed by Ckristian Zoli.)
+- A session's op states move to another session of the same plan: `SimpleState::export_state`, `import_state` and `reset_state` in `tract-core`, for GruSeq, Scan and the pulse ops. (Contributed by Ckristian Zoli.)
+- **Host tensor buffers are reused within a run**: a plan run keeps the buffers its thread frees for its next allocations, by size class, below `TRACT_BUFFER_CACHE_MAX_BLOCK` (32 KiB; 0 disables it). `TRACT_BLOB_CACHE_BYTES` opts in to a process-wide cache of freed buffers of 256 KiB and more, which helps where the allocator returns large buffers to the system between runs at the cost of resident memory.
+- EinSum, PrefixMatMul and Sdpa name their accumulation type `compute_dt` (formerly `operating_dt`, and `acc_datum_type` on Sdpa) and their output type `out_dt`, which may be left unspecified and inferred at lowering.
+
+### bf16
+
+- **bf16 runs end to end on the CPU, CUDA and Metal.** Models trained in bf16 (LLMs, DiTs, the ones that overflow in f16) load and run as declared, at half the memory of f32 and without requantization: native bf16 matmul kernels on x86 and arm64 CPUs, and the ops of transformer, diffusion, MoE and recurrent models on the device on CUDA and Metal, all accumulating in f32.
+- **bf16 is a first-class float type.** `DatumType::BF16` loads from safetensors (`BF16`), ONNX (`BFLOAT16`) and NNEF (`.dat` item type 0x0100), and is exposed in the API, the C header and the Python bindings (0x62). Models declared in bf16 run in bf16 as declared; converting from or to f32 is an explicit `float_precision` transform. bf16 and f16 promote to f32, not to each other. See [`doc/bf16.md`](doc/bf16.md).
+- **CUDA runs bf16 models on the device**, with f32 accumulation in matmuls, attention, norms, softmax and reductions: cuBLAS GEMMs and a bf16 matvec for decode-sized products, flash attention on the bf16 tensor cores (head dims 64, 80, 128 and 256; 40 and 160 unmasked), cuDNN convolutions, pools and group norm, and the element-wise, norm, softmax, rope and gather kernels. On a 5090, Mistral-Nemo 12B, Gemma-3 12B and Z-Image-Turbo run resident in bf16 within 1.2x of torch bf16, decode at torch speed or faster.
+- **CPU bf16 matmul kernels**, accumulating in f32 and storing bf16 directly: AVX512_BF16 (`VDPBF16PS`) GEMM and GEMV on x86, BFDOT on arm64 cores with FEAT_BF16, BFMOPA on SME, SVE bf16, and the Apple AMX bf16 tile. Constant bf16 weights stay bf16, with no f32 copy; on x86 hosts without AVX512_BF16 they unpack to the f32 kernels one panel at a time. Element-wise, binary, reduce, softmax, convolution and deconvolution evaluate through their f32 implementation and round once to bf16.
+- **Metal runs bf16 models on the device** on macOS 14 and later: MLX and MPP GEMM and GEMV, MLX attention, convolution, pooling, group norm, the fused RmsNorm, the element-wise, norm, rope and gather kernels, all with f32 accumulation. On an M4, bf16 matches f16 speed and outruns f32 on large GEMMs; the M1 has no bf16 hardware: it runs bf16 models correctly, large GEMMs at f32 speed.
+- **MoE, Mamba-2, GDN and the causal conv update run bf16 on CUDA and Metal**, as do ClampedSwiGlu, resize, and CUDA's fused GEMM bias. wgpu does not take bf16 yet: a bf16 model falls back to the CPU there.
+- **Transformer fusions accept bf16**: exporter-style decomposed attention is detected as Sdpa, split-half RoPE as ApplyRope, x·sigmoid(x) as SiLU, and the GPU RmsNorm rules fold the f32 upcast, the bf16 rounding, the scale and the residual add. CUDA folds the casts around an f32-table ApplyRope and replaces the NaN guard after the attention softmax on the device.
+- `--save-outputs-npz` writes bf16 outputs widened to f32, and `--allow-float-casts` feeds bf16 inputs from f32 bundles.
+- Fixes: CUDA's rotate_half ran one thread per block and failed past 65535 rows; a GEMM over an empty contraction left its output unwritten, and cuBLAS errors were dropped.
+
+### GPU
+
+- **CUDA's GDN recurrence runs a whole sequence in one launch**, its state in registers, and takes batch, grouped heads (GQA), widths up to 1024 and f32 inputs: on a 5090, a 512-token Qwen3.5-sized prefill takes 1.5 ms instead of 6 ms, and grouped models no longer fall back to the CPU. CUDA folds the beta sigmoid into the op, like Metal (`TRACT_GPU_DISABLE_GDN_BETA_SIGMOID`, formerly `TRACT_METAL_DISABLE_GDN_BETA_SIGMOID`).
+- ClampedSwiGlu runs on the device on CUDA, and in f16 on Metal; the GDN recurrence and causal conv update take f32 on Metal, and the causal conv update on CUDA.
+- CUDA: a direct kernel for channels-last depthwise convolutions instead of cuDNN's grouped call (about 30 us whatever the size); SiLU fused into the multiply it gates; flash attention for head dim 256 and on strided Q, K and V; unit spatial axes dropped from convolutions.
+- Fix: CUDA accepted GDN widths other than 128 and failed at run time.
+
+### WebGPU (wgpu)
+
+- **Shaders compile in the background**: on native, each on a worker thread (`TRACT_DISABLE_WGPU_PARALLEL_COMPILE` turns it off), and only when a kernel first needs it instead of all at device open; `compile_pipelines` compiles a run's pipelines without running it, concurrently in a browser, so a page can do it while loading. (Contributed by Ckristian Zoli.)
+- `TRACT_WGPU_LAUNCH_TAPE` records the launches of a stateless model's second run and replays them from the third on, for models run over and over on one input shape. (Contributed by Ckristian Zoli.)
+- `Tensor::from_video_frame` imports a browser `VideoFrame` with `importExternalTexture` and samples a crop of it into a normalized NCHW tensor in one dispatch. (Contributed by Ckristian Zoli.)
+- A lost device can be replaced: `clear_wgpu_context` and `wgpu_context_rebind`. (Contributed by Ckristian Zoli.)
+- Flash attention runs grouped-query, boolean-mask, additive-mask and causal attention, and f16 for head dims 64 and 128; cooperative reductions, softmax and max pool, vec4 loads across element-wise, copy, layer norm and RoPE kernels, and a fused one-split group norm. (Largely contributed by Ckristian Zoli.)
+- wgpu 31.0.1.
+- On Linux, the NVIDIA Vulkan driver's shader disk cache can put a wgpu process in a slow mode (a third slower on Stable Diffusion's UNet, from one process to the next): `__GL_SHADER_DISK_CACHE=0` avoids it.
+
+### CPU / linalg
+
+- **Fix: int8 matmuls ran more than ten times slower than they should on AMD Zen 2 and Zen 3**: the AVX2 i8 kernel loaded A with a legacy SSE `movq`, which stalls next to live AVX registers (a quantized CLIP ViT-B/32 on a Zen 2: 5.1 s to 0.4 s). Reported by TerrorSquad.
+- Fix: Apple AMX was reported on every Mac, and its kernels died with SIGILL on the M6; it is now used on the M1 to M4 only.
+- An SME2 f32 GEMV for matrix-vector products on SME hosts without Apple AMX, and f16 matmuls of 32 columns and more go to the SME tile rather than the AMX one on hosts with both (M4, 4096x4096x128: 2.9 instead of 5.6 ms).
+- AMD cache sizes missing from Linux are read through CPUID (contributed by Ckristian Zoli); f16 GELU and HardSwish run vectorized on arm64 (contributed by Nikolai V.); a packed AVX2 Winograd F(6,3) for the convolution geometry validated on EPYC (contributed by Ckristian Zoli).
+
+### Named weights and lazy loading
+
+- **GPU runtimes stream named weights to the device.** CUDA reads a weight known by its name straight into pinned staging buffers sized to the weights uploaded (up to 64 MB each, two in flight), and wgpu writes it to the queue in pieces under the frame budget: the host never holds the whole weight, nor the whole model. The Nemotron 3.5 ASR encoder peaks at 0.75 GB of host memory on CUDA instead of 4.1 GB; Stable Diffusion 1.5 in the browser needs 580 MB of wasm memory instead of 3.45 GB.
+- **Every weight source reads lazily.** ONNX external tensors loaded with `lazy_external_data` are read from their file when needed, and NNEF reads the `.dat` weights of a directory or an uncompressed tar from their file on request (`Nnef::with_lazy_weights`, `--nnef-lazy-weights`). Small weights, and payloads that need decoding (block-quantized, bit-packed, strings), load as before.
+- **Lazy weights no longer cost speed.** A weight of at most `TRACT_EAGER_WEIGHT_MAX_BYTES` (64 KiB by default; 0 keeps every weight named, as when dumping a graph whose weights live elsewhere) is read when linked or loaded, so declutter folds biases and norm parameters as usual; the larger ones fold at codegen, once a GPU runtime has them on the device, so the prepared model is the one an eager load gives.
+- wgpu's Winograd convolutions compute their transformed weights while uploading them, one convolution at a time, instead of holding all of them, four times their kernels' size, on the host.
+- Constant folding also folds a consumer that shrinks a large constant shared with other consumers, such as a device slice of a weight, instead of computing it at every run.
+- Fixes: `cast_to_dt` returns an error on a weight it cannot read instead of panicking; a lazy scalar weight keeps its stored shape through axis changes; the CLI links named weights before decluttering.
+
+### API
+
+- **Knobs in the public API.** `RunOptions::knob` sets a knob for one model, while it is prepared and when it is autobatched; `set_global_knob` sets one for the process. Both work in Rust, C (`tract_set_global_knob`) and Python, so hosts without an environment, such as the browser, can tune tract. A model's knobs beat the environment, which beats a deployment config (`TRACT_CONFIG`), which beats `set_global_knob`; knob scopes nest. Knob names are not covered by semver.
+- Every knob declares when it is read (`global`, `load` or `prepare`), and `RunOptions` refuses the knobs it cannot reach. `list-knobs` shows each knob's reach and where its current value comes from.
+- Fix: `TRACT_DISABLE_WGPU_CONV_VEC4` and `TRACT_WGPU_FRAME_BUDGET_MB` now hold per model; `TRACT_DISABLE_WGPU_SUBGROUPS` and `TRACT_DISABLE_WGPU_PARALLEL_COMPILE` are process-wide.
+- **Plan runs are reported through `metrics`**: a model run through `State::run`, on any runtime, records its duration in the `tract_plan_run_seconds` histogram (whose count is the run count), labelled `runnable` with the model's `tract.name`, next to the pool's and autobatch's metrics. Runtimes register it when preparing. Not on `wasm32-unknown-unknown`, which has no clock.
+
+### NNEF / ONNX / TFLite
+
+- ONNX fixes: the Attention causal mask now offsets by the past key length, and unannotated Attention outputs are inferred from the query and value shapes; Swish honours a non-default alpha; binary tree ensembles select class labels from the raw score; GlobalLpPool computes over absolute powers without averaging; pre-opset-7 arithmetic honours the explicit broadcast axis; batch-first bidirectional recurrent outputs join along the direction axis (contributed by JarvisDing-sdu). Single-direction reverse recurrences run in reverse (contributed by Nakamura). LogSoftmax uses the stable log-sum-exp kernel, OneHot leaves rows with an out-of-range index off, and Resize inverts its coordinate transform with the exact size ratio (contributed by sohailshk). A Range with a negative delta infers its length; ConvTranspose infers its output shape from a symbolic input; MatMulNBits accepts a weight that is a constant expression (contributed by Ckristian Zoli).
+- TFLite fixes: quantized Softmax, Logistic, Tanh and ReLU6 honour their output quantization, and quantized fully-connected layers their int32 bias (contributed by Nakamura and JarvisDing-sdu); quantized arithmetic loads with a scale per tensor (contributed by Ckristian Zoli).
+- Quantization fixes: lookup-table folding is limited to pointwise operators, so softmax keeps its axis (contributed by Ravi); quantizing casts round before adding the zero point (contributed by Julien Balian).
+- `TempBuffer`'s fields are private, so a safe caller can no longer hand it a mismatched pointer and layout (contributed by Bhargav Kumar Nath).
+
+### Examples and web demos
+
+- The README points to [demo.tract.rs](https://demo.tract.rs), the browser demos built from the examples.
+- New examples: Nemotron 3 Nano Omni; Cohere Transcribe 2 speech recognition, with its web demo (450M and 2B); tyger-voicechat, a full-duplex voice agent. `causal_llm` prefills a fixed prompt prefix ahead of generation (`CausalLlmState::prefill`). Pixel Lab reads camera frames in place on the GPU and gains MediaPipe's multiclass selfie model (contributed by Ckristian Zoli).
+
+### Dependencies
+
+- serde_json bumped for RUSTSEC-2026-0650, pin-project-lite off a yanked version, walkdir 3 (contributed by Paul Mabileau).
+
+
+# 0.23.11 - 2026-11-27
+
+### Mixture of experts
+
+- **Routed MoE ops in any weight format.** `RouteSelect`, `RoutedLinear` and `RoutedCombine` replace the Q4_0-only routed matmul: route selection with softmax, softmax-over-top-k, sigmoid and `sigmoid_norm` gates, per-expert projections over plain, f16, Q4_0 and Q2_0_T weights, and the weighted combine, with SwiGLU, clamped SwiGLU and `relu2` expert activations. On the CPU, block-quantized experts run through per-expert plans. `MoeFfn` lowers through them on every backend.
+- **CUDA, Metal and wgpu run the whole MoE block on the device**: top-k route selection, GEMVs for decode-sized route lists, sorted tiled matmuls for prefill, a fused gate/up pair kernel for single-token decode, expert bias applied in the routed outputs, and one weight-format enum (`GpuWeightFormat`) shared by the dense and routed GGML kernels of all three backends. (Metal routing, expert kernels and fusions largely contributed by Julien Balian.)
+
+### Attention and recurrent ops
+
+- **Sdpa carries per-head attention sinks**, in the core op, in NNEF and on Metal, vector and prefill paths. Opt-in transforms recognize split-half rotary graphs as ApplyRope, and grouped-query, multi-head and split-QK (sink) attention graphs as Sdpa. (Contributed by Julien Balian.)
+- **Mamba-2:** `Mamba2Recurrent`, the Mamba-2 state-space recurrence, on the CPU, CUDA, Metal and wgpu; `CausalConv1dUpdate` takes an optional bias, on every backend.
+- Fixes: Metal's MLX attention indexed batched additive masks wrongly, and now accepts masks with symbolic dimensions (contributed by Julien Balian); CUDA flash attention honours a mask broadcast along the query axis; Metal softmax stays finite on rows masked with `-inf`.
+
+### GPU
+
+- **More ops on the device:** TopK over the last axis (CUDA, Metal, wgpu), ArgMax and ArgMin (CUDA, Metal), LogSoftmax (CUDA, Metal, wgpu), Tile and edge-mode Pad as shared tract-gpu copy ops, pools in every data format on Metal and wgpu, 1D transposed convolutions as a matmul on Metal, broadcast matmul batches the Metal GEMMs cannot take. Softmax rows run across several simdgroups on Metal, in one pass (split over several blocks for long rows) on CUDA, one workgroup per row on wgpu; a multi-axis softmax stays on the CPU.
+- **Metal submission is bounded:** at most `TRACT_METAL_MAX_IN_FLIGHT` (8) command buffers are outstanding, `TRACT_METAL_COMMIT_EVERY_N_DISPATCHES` submits by kernel launches, and an asynchronous command failure is reported instead of lost. Shape-only host branches no longer round-trip through the device. (Contributed by Julien Balian.)
+- Fix: the Metal and CUDA gather and gather_nd kernels read out of bounds on an out-of-range index, and the wgpu ones clamped or aliased it. Every device kernel now writes 0 for an index or coordinate outside its axis, NaN included (the CPU ops still reject it).
+- Fix: cloning a GPU state shared the device buffers of its delay, pulse pad, deconv delay, KV cache and ring states, so the clone wrote into the original's buffers.
+- KV caches carrying fused input axis ops are windowed on the device; Metal holds a pulsed attention window as a ring its GEMM turns.
+
+### WebGPU (wgpu)
+
+- **Cooperative-matrix GEMM and 3x3 convolution**, natively and in the browser, with subgroup GEMVs; `TRACT_DISABLE_WGPU_SUBGROUPS` turns them off. (Largely contributed by Ckristian Zoli.)
+- **`TRACT_WGPU_ALLOW_F16_ACCUMULATION`** lets f16 convolutions and matmuls accumulate in f16 in the blocked, split-K and direct kernels; f32 accumulation stays the default. (Contributed by Ckristian Zoli.)
+- **Faster kernels:** vec4 lanes in the tiled GEMM core and the per-pixel convolution, vec4 staging of contiguous operands, register-blocked depthwise and a channel-walking channels-last depthwise (3x3 and 5x5), direct 3x3 tiled over two output rows with packed weights, split-K for long reductions on small maps, lane-parallel GEMVs (with vec4 loads for strided activations, and taking weight-first skinny products), coalesced skinny matmuls, Q4 row walking for few-row activations, the block-quant GEMV for a single transposed row, and a tiled block-quant matmul for f16 activations, past rank 3. Bilinear resize writes straight into the concat that follows, trailing f16 means fuse, and `Iff` of a float comparison is one device op. (Largely contributed by Ckristian Zoli.)
+- f16 matmuls computed in f32 run on the device; the tanh of the f16 and fast GELU paths is clamped.
+
+### CPU / linalg
+
+- **Lazy packing:** large activation operands are packed one panel at a time inside the matmul (`LazyPackedInput`, from `TRACT_LAZY_PACK_MIN_BYTES`), and lazy im2col reads padded convolutions' input unpadded, gathering runs of points with vector loads.
+- **f16 on aarch64:** f16 depthwise kernels with a vectorised tail, f16 softmax through the f32 kernels, f16 nearest upsample on the plane-walking path, f16 max pooling as ordered integers, 16x8 tiles stored to column-contiguous outputs, short-K f16 products kept off AMX, and a packed f16 SiLU table lookup.
+- x86: an f16-weights path for the AVX-512 128x1 mat-vec kernel and the 16x1 kernel kept up to m = 64 off Intel (contributed by nemec.jiri); panel extractors targeting the FMA kernels' f32 packing. aarch64: a NEON panel extractor from Q2_0_T to f32.
+- By-scalar and unicast Div kernels; heavy products below the MMM panel gate are threaded; max pooling splits row spans across threads and folds kernel rows then columns; a matrix kernel behind an extractor beats a GEMV for n > 1.
+- Fixes: AMX kernels overwrote instead of accumulating into an existing tile; the SME `sme_qmmm_i32_32x32` add_unicast read its operand at the wrong item size, the AVX-512 16x1 kernel did not zero its partial sums, and `pick_by_shape` could pick a mat-vec tile that padded m to twice its size (contributed by nemec.jiri). Assembly kernels are marked as not needing an executable stack.
+
+### Core
+
+- **Layout propagation:** MaxPool, SumPool, Deconv, NearestUpsample, Resize, Downsample and Iff carry channel moves and batch-axis changes, and an op can hand new values for its constant inputs on an axis change. `TRACT_DISABLE_DEPTHWISE_CHANNEL_LAST` stops depthwise convolutions from asking for a channel-last layout.
+- **Symbolic shapes:** Pow evaluates on symbolic dimensions, Max and Min are bounded, ONNX Pad accepts symbolic constant-mode amounts, StridedSlice takes ONNX open-ended sentinels in symbolic ends, depthwise convolutions handle symbolic shapes, and ONNX reshape checks compare expanded polynomials.
+- The tanh GELU is detected from its Tanh, and an expanded hard-swish folds into one op (contributed by Ckristian Zoli). The float precision transforms gain `keep_io`, and keep Resize scales at their declared type (contributed by Ckristian Zoli). A constant quantized matmul operand is summed at codegen instead of at run time (contributed by Øystein Krog). TopK orders totally, NaN after every number. Weights whose k is not whole Q4 blocks stay unquantized. Concat einsums with narrow slices stay whole (`TRACT_CONCAT_EINSUM_MIN_SLICE`).
+- tract-data: `TensorView` is split into a byte-slice `TensorView` and `TensorViewMut`, its slice and element accesses are bounded to the tensor's storage, and unsafe code current Rust no longer needs is gone.
+- Fixes: EinSum dropped a broadcast its output depends on; Conv's data-input rules moved the bias axis (contributed by Amlandeep Bhadra); a product assertion could prove facts about its symbols.
+
+### Streaming / pulse
+
+- Edge padding is absorbed into the convolution it feeds. `tract compare --stream` streams whole Blockify chunks.
+
+### NNEF / ONNX / TFLite
+
+- ONNX fixes: CELU omitted its outer alpha factor (contributed by Nakamura); negative ScatterND and GatherND coordinates were not normalized, Softplus overflowed for large finite inputs, negative Pad entries were not cropped, Resize coordinate transforms ignored output lengths and singleton rules, a division before round-to-even could cross an integer boundary, and Selu ignored opset-specific defaults (contributed by JarvisDing-sdu). EinSum handles an ellipsis missing from an input or appearing only in the output (contributed by sohailshk).
+- NNEF counts negative slice bounds from the axis end, and loads `tract_core_topk`'s k as i64.
+- TFLite reads and writes TopK as TOPK_V2, ArgMin as ARG_MIN (and reads ARG_MAX/ARG_MIN back), NEG, TILE, edge-mode Pad and RSQRT; reads SQUARED_DIFFERENCE (contributed by Simon Elsbrock).
+
+### API
+
+- **`prepare_with_options`** takes `RunOptions` (a serde struct or its JSON), currently memory sizing hints for GPU arenas, in Rust, C (`tract_runtime_prepare_with_options`) and Python. (Contributed by Julien Balian.)
+- `Nnef::load_read` loads a model from any reader, under `unstable-load-read`.
+- Python: `State.clone`; `State.freeze` and `FrozenState` are removed.
+
+### CLI
+
+- `layout-report` shows where a model could switch convolution layout.
+
+### Examples and web demos
+
+- New examples: Kyutai's Moshi (full duplex over WAVs or live, with the mic on another machine, `--q4`), Kyutai's Mimi codec streamed a frame at a time, Voxtral Mini 4B Realtime streaming transcription, NVIDIA NemotronLabs VoiceChat, Supertonic text to speech in the browser, Bonsai Image in the browser and natively (contributed by Ckristian Zoli), and Bezier Piano, a webcam instrument whose hand tracking runs MediaPipe's palm detector and hand landmark model on WebGPU or the wasm CPU (contributed by Ckristian Zoli).
+- Pixel Lab: masks follow the current camera frame, f16 RVM, MediaPipe and MODNet, new models, tract's GPU device shared with the compositor, and cooperative matrices where the browser has them. (Contributed by Ckristian Zoli.)
+
+### Build and dependencies
+
+- wgpu 30.0.2 (a mapped-buffer use-after-free on device loss in 30.0.1), wasm-bindgen 0.2.130, url bump, routine dependency bumps. proxy-sys builds bindgen without prettyplease. ARM64 Windows builds no longer hard-code `clang` when `clang-cl` is in use (contributed by Paul Mabileau). Release SBOMs are built from the tract binary rather than the checkout (contributed by Matthew Charles Busel).
+
 # 0.23.10 - 2026-11-05
 
 ### Web demos

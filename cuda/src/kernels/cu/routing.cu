@@ -148,6 +148,13 @@ extern "C" __global__ void routed_combine_f16(const float *values,
   routed_combine<half>(values, weights, out, tokens, d, k);
 }
 
+extern "C" __global__ void routed_combine_bf16(const float *values,
+                                               const float *weights,
+                                               __nv_bfloat16 *out, int tokens,
+                                               int d, int k) {
+  routed_combine<__nv_bfloat16>(values, weights, out, tokens, d, k);
+}
+
 #define ROUTED_WARPS 4
 
 #define ROUTED_ROWS 4
@@ -181,7 +188,22 @@ struct w_f16 {
   }
 };
 
-struct w_q40 {
+struct w_bf16 {
+  static __device__ __forceinline__ float scale(const void *, long long, int,
+                                                int) {
+    return 1.0f;
+  }
+  static __device__ __forceinline__ float4 codes4(const void *w, long long row,
+                                                  int row_len, int k) {
+    const __nv_bfloat162 *p =
+        (const __nv_bfloat162 *)((const __nv_bfloat16 *)w + row * row_len + k);
+    const float2 lo = __bfloat1622float2(p[0]);
+    const float2 hi = __bfloat1622float2(p[1]);
+    return make_float4(lo.x, lo.y, hi.x, hi.y);
+  }
+};
+
+struct w_q4_0 {
   static __device__ __forceinline__ const block_q4_0 *
   block(const void *w, long long row, int row_len, int k) {
     return (const block_q4_0 *)w + row * (row_len / 32) + k / 32;
@@ -202,7 +224,7 @@ struct w_q40 {
   }
 };
 
-struct w_q20t {
+struct w_q2_0_t {
   static __device__ __forceinline__ const block_q2_0_t *
   block(const void *w, long long row, int row_len, int k) {
     return (const block_q2_0_t *)w + row * (row_len / 32) + k / 32;
@@ -304,6 +326,7 @@ static __device__ void routed_mul_vec_plain(const T *w, const float *x,
 
 INSTANTIATE_ROUTED_MUL_VEC_PLAIN(f32, float)
 INSTANTIATE_ROUTED_MUL_VEC_PLAIN(f16, half)
+INSTANTIATE_ROUTED_MUL_VEC_PLAIN(bf16, __nv_bfloat16)
 
 // activation: 0 none, 1 silu, 2 tanh gelu, 3 relu, 4 clamped swiglu (pairs),
 // 5 squared relu.
@@ -332,6 +355,26 @@ static __device__ __forceinline__ float routed_pair(float g, float u,
   }
   return routed_activate(g, activation) * u;
 }
+
+template <typename T>
+static __device__ void clamped_swiglu(const T *gate, const T *up, float *out,
+                                      float alpha, float limit, long long len) {
+  const long long ix = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (ix < len) {
+    out[ix] = routed_pair((float)gate[ix], (float)up[ix], 4, alpha, limit);
+  }
+}
+
+#define INSTANTIATE_CLAMPED_SWIGLU(name, T)                                    \
+  extern "C" __global__ void clamped_swiglu_##name(                            \
+      const T *gate, const T *up, float *out, float alpha, float limit,        \
+      long long len) {                                                         \
+    clamped_swiglu<T>(gate, up, out, alpha, limit, len);                       \
+  }
+
+INSTANTIATE_CLAMPED_SWIGLU(f32, float)
+INSTANTIATE_CLAMPED_SWIGLU(f16, half)
+INSTANTIATE_CLAMPED_SWIGLU(bf16, __nv_bfloat16)
 
 extern "C" __global__ void routed_postamble(
     const float *gate, const float *up, const float *bias,
@@ -446,8 +489,10 @@ static __device__ void routed_mul_vec_plain_pair(
 
 INSTANTIATE_ROUTED_PAIR(f32, routed_mul_vec_plain_pair<float>, float)
 INSTANTIATE_ROUTED_PAIR(f16, routed_mul_vec_plain_pair<half>, half)
-INSTANTIATE_ROUTED_PAIR(q4_0, routed_mul_vec_q_pair<w_q40>, void)
-INSTANTIATE_ROUTED_PAIR(q2_0_t, routed_mul_vec_q_pair<w_q20t>, void)
+INSTANTIATE_ROUTED_PAIR(bf16, routed_mul_vec_plain_pair<__nv_bfloat16>,
+                        __nv_bfloat16)
+INSTANTIATE_ROUTED_PAIR(q4_0, routed_mul_vec_q_pair<w_q4_0>, void)
+INSTANTIATE_ROUTED_PAIR(q2_0_t, routed_mul_vec_q_pair<w_q2_0_t>, void)
 
 #define RMM_M 64
 #define RMM_N 64
@@ -670,31 +715,32 @@ static __device__ void routed_mv_grouped(const void *w, const float *x,
   }
 }
 
-#define INSTANTIATE_ROUTED_TILED(name, W)                                      \
+#define INSTANTIATE_ROUTED_TILED(name)                                         \
   extern "C" __launch_bounds__(256) __global__ void routed_mm_##name(          \
       const void *w, const float *x, float *dst, const long long *row_ids,     \
       const int *sorted, const int *chunks, int k, int n) {                    \
-    routed_mm<W>(w, x, dst, row_ids, sorted, chunks, k, n);                    \
+    routed_mm<w_##name>(w, x, dst, row_ids, sorted, chunks, k, n);             \
   }                                                                            \
   extern "C" __launch_bounds__(ROUTED_WARPS *WARP_SIZE) __global__ void        \
       routed_mv_grouped_##name(const void *w, const float *x, float *dst,      \
                                const long long *row_ids, const int *sorted,    \
                                const int *chunks, int k, int n) {              \
-    routed_mv_grouped<W>(w, x, dst, row_ids, sorted, chunks, k, n);            \
+    routed_mv_grouped<w_##name>(w, x, dst, row_ids, sorted, chunks, k, n);     \
   }
 
 // Block-quantized formats also get the per-route GEMV over codes4; plain ones
 // keep routed_mul_vec_plain, one warp per output row.
-#define INSTANTIATE_ROUTED_BLOCK_QUANT(name, W)                                \
-  INSTANTIATE_ROUTED_TILED(name, W)                                            \
+#define INSTANTIATE_ROUTED_BLOCK_QUANT(name)                                   \
+  INSTANTIATE_ROUTED_TILED(name)                                               \
   extern "C" __launch_bounds__(ROUTED_WARPS *WARP_SIZE, 1) __global__ void     \
       routed_mul_vec_##name(const void *w, const float *x, float *dst,         \
                             const long long *row_ids,                          \
                             const long long *expert_ids, int k, int n) {       \
-    routed_mul_vec_q<W>(w, x, dst, row_ids, expert_ids, k, n);                 \
+    routed_mul_vec_q<w_##name>(w, x, dst, row_ids, expert_ids, k, n);          \
   }
 
-INSTANTIATE_ROUTED_TILED(f32, w_f32)
-INSTANTIATE_ROUTED_TILED(f16, w_f16)
-INSTANTIATE_ROUTED_BLOCK_QUANT(q4_0, w_q40)
-INSTANTIATE_ROUTED_BLOCK_QUANT(q2_0_t, w_q20t)
+INSTANTIATE_ROUTED_TILED(f32)
+INSTANTIATE_ROUTED_TILED(f16)
+INSTANTIATE_ROUTED_TILED(bf16)
+INSTANTIATE_ROUTED_BLOCK_QUANT(q4_0)
+INSTANTIATE_ROUTED_BLOCK_QUANT(q2_0_t)

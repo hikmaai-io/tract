@@ -4,10 +4,19 @@ use std::cell::{Cell, RefCell};
 
 use tract::prelude::*;
 use tract_core::knobs::KnobScope;
+use tract_core::knobs::set_config_global;
 use wasm_bindgen::prelude::*;
 
 fn js_error(error: anyhow::Error) -> JsValue {
     JsValue::from_str(&format!("{error:#}"))
+}
+
+/// Lets tract use the GPU's matrix units, where the browser has them. Call it before the first
+/// [`Segmenter`] is created: the GPU device is asked for them once.
+#[wasm_bindgen]
+pub fn use_cooperative_matrices() -> Result<(), JsValue> {
+    set_config_global("TRACT_DISABLE_WGPU_SUBGROUPS", "false")
+        .map_err(|error| JsValue::from_str(&format!("{error:#}")))
 }
 
 /// A person segmenter whose mask stays on the GPU for the page's compositor.
@@ -26,6 +35,9 @@ pub struct Segmenter {
     std: [f32; 3],
     /// Official RVM bytes, kept so a new factor can be built without the page sending them again.
     rvm_model: Option<Vec<u8>>,
+    /// Still-segmenter ONNX bytes (for [`Self::rebind`]).
+    still_model: Option<Vec<u8>>,
+    f16_body: bool,
     ratio: Cell<Option<f32>>,
     /// Networks already built for a factor. Switching back does not build again.
     prepared: RefCell<Vec<RvmReady>>,
@@ -172,6 +184,44 @@ fn build_rvm(model: &[u8], width: u32, height: u32, ratio: f32) -> Result<RvmRea
     Ok(RvmReady { ratio, runnable, shapes, recurrent_f16: recurrent_dt == "f16", graph })
 }
 
+fn build_still(
+    model: &[u8],
+    width: u32,
+    height: u32,
+    f16_body: bool,
+) -> Result<(tract::Runnable, String), JsValue> {
+    let options = OnnxOptions::new().ignore_value_info(true);
+    let mut inference = tract::onnx()
+        .map_err(js_error)?
+        .load_buffer_with_options(model, options)
+        .map_err(js_error)?;
+    inference.set_input_fact(0, format!("1,3,{height},{width},f32").as_str()).map_err(js_error)?;
+    inference.set_output_fact(0, ()).map_err(js_error)?;
+    let mut model = inference.into_model().map_err(js_error)?;
+    if model.input_count().map_err(js_error)? != 1 || model.output_count().map_err(js_error)? != 1 {
+        return Err(JsValue::from_str("Expected a single RGB input and single alpha-mask output"));
+    }
+    let output = model.output_fact(0).map_err(js_error)?.to_string();
+    if output != format!("1,1,{height},{width},f32") {
+        return Err(JsValue::from_str(&format!("Unexpected mask shape {output}")));
+    }
+    // Longpipe keeps an f32 camera and an f32 mask. The body runs in f16,
+    // and f16 accumulation is on only while this model is prepared.
+    if f16_body {
+        model.transform(r#"{"name":"f32_to_f16","keep_io":true}"#).map_err(js_error)?;
+    }
+    let runtime = tract::runtime_for_name("wgpu").map_err(js_error)?;
+    let runnable = if f16_body {
+        let scope =
+            KnobScope::new([("TRACT_WGPU_ALLOW_F16_ACCUMULATION", "true")]).map_err(js_error)?;
+        scope.enter(|| runtime.prepare(model)).map_err(js_error)?
+    } else {
+        runtime.prepare(model).map_err(js_error)?
+    };
+    let graph = runnable.cost_json().map_err(js_error)?;
+    Ok((runnable, graph))
+}
+
 #[wasm_bindgen]
 impl Segmenter {
     /// Prepare a single-input RGB NCHW ONNX segmenter at `width` x `height`.
@@ -193,42 +243,8 @@ impl Segmenter {
         };
         console_error_panic_hook::set_once();
         tract::wgpu::init().await.map_err(js_error)?;
-        let options = OnnxOptions::new().ignore_value_info(true);
-        let mut inference = tract::onnx()
-            .map_err(js_error)?
-            .load_buffer_with_options(&model, options)
-            .map_err(js_error)?;
-        inference
-            .set_input_fact(0, format!("1,3,{height},{width},f32").as_str())
-            .map_err(js_error)?;
-        inference.set_output_fact(0, ()).map_err(js_error)?;
-        let mut model = inference.into_model().map_err(js_error)?;
-        if model.input_count().map_err(js_error)? != 1
-            || model.output_count().map_err(js_error)? != 1
-        {
-            return Err(JsValue::from_str(
-                "Expected a single RGB input and single alpha-mask output",
-            ));
-        }
-        let output = model.output_fact(0).map_err(js_error)?.to_string();
-        if output != format!("1,1,{height},{width},f32") {
-            return Err(JsValue::from_str(&format!("Unexpected mask shape {output}")));
-        }
-        // Longpipe keeps an f32 camera and an f32 mask. The body runs in f16,
-        // and f16 accumulation is on only while this model is prepared.
         let f16_body = f16_body.unwrap_or(false);
-        if f16_body {
-            model.transform(r#"{"name":"f32_to_f16","keep_io":true}"#).map_err(js_error)?;
-        }
-        let runtime = tract::runtime_for_name("wgpu").map_err(js_error)?;
-        let runnable = if f16_body {
-            let scope = KnobScope::new([("TRACT_WGPU_ALLOW_F16_ACCUMULATION", "true")])
-                .map_err(js_error)?;
-            scope.enter(|| runtime.prepare(model)).map_err(js_error)?
-        } else {
-            runtime.prepare(model).map_err(js_error)?
-        };
-        let graph = runnable.cost_json().map_err(js_error)?;
+        let (runnable, graph) = build_still(&model, width, height, f16_body)?;
         let state = runnable.spawn_state().map_err(js_error)?;
         let mask = tract::WgpuMask::new(width, height).map_err(js_error)?;
         Ok(Self {
@@ -242,6 +258,8 @@ impl Segmenter {
             mean,
             std,
             rvm_model: None,
+            still_model: Some(model),
+            f16_body,
             ratio: Cell::new(None),
             prepared: RefCell::new(Vec::new()),
         })
@@ -278,6 +296,8 @@ impl Segmenter {
             mean: [0.0; 3],
             std: [1.0; 3],
             rvm_model: Some(model),
+            still_model: None,
+            f16_body: false,
             ratio: Cell::new(Some(ratio)),
             prepared: RefCell::new(vec![ready]),
         })
@@ -330,19 +350,84 @@ impl Segmenter {
         self.graph.borrow().clone()
     }
 
+    /// Register `(reason: string, message: string) => void` for WebGPU device loss.
+    /// `reason` is `Unknown` for an unexpected loss and `Destroyed` when rebind
+    /// drops the previous device. Call [`Self::rebind`] after this returns.
+    pub fn on_device_lost(&self, cb: js_sys::Function) {
+        tract::on_wgpu_device_lost(cb);
+    }
+
+    /// Rebuild pipelines, buffers and the mask on a fresh GPU device after a loss.
+    /// Recurrent RVM state is cleared. The mask texture handle changes; call
+    /// [`Self::mask_texture`] and [`Self::device`] again.
+    pub async fn rebind(&mut self) -> Result<(), JsValue> {
+        tract::wgpu::rebind().await.map_err(js_error)?;
+        self.mask.reallocate().map_err(js_error)?;
+        if let Some(bytes) = self.rvm_model.as_deref() {
+            let ratio = self.ratio.get().unwrap_or(1.0);
+            let ready = build_rvm(bytes, self.width, self.height, ratio)?;
+            *self.state.borrow_mut() = ready.runnable.spawn_state().map_err(js_error)?;
+            *self.recurrent.borrow_mut() = rvm_memory(&ready.shapes, ready.recurrent_f16)?;
+            *self.graph.borrow_mut() = ready.graph.clone();
+            self.ratio.set(Some(ready.ratio));
+            *self.prepared.borrow_mut() = vec![ready];
+        } else if let Some(bytes) = self.still_model.as_deref() {
+            let (runnable, graph) = build_still(bytes, self.width, self.height, self.f16_body)?;
+            *self.state.borrow_mut() = runnable.spawn_state().map_err(js_error)?;
+            *self.recurrent.borrow_mut() = Vec::new();
+            *self.graph.borrow_mut() = graph;
+        } else {
+            return Err(JsValue::from_str("No model bytes retained for rebind"));
+        }
+        Ok(())
+    }
+
     /// Submit GPU canvas ingest, inference and mask export, with no tensor readback.
     pub fn run(&self, canvas: web_sys::OffscreenCanvas) -> Result<(), JsValue> {
         if canvas.width() != self.width || canvas.height() != self.height {
             return Err(JsValue::from_str("Canvas does not match the model resolution"));
         }
-        let mut inputs = vec![
+        self.infer(
             tract::Tensor::from_canvas_normalized(canvas, self.mean, self.std).map_err(js_error)?,
-        ];
+        )
+    }
+
+    /// [`Segmenter::run`] on `crop` (`[x, y, width, height]` in display pixels) of a camera
+    /// frame, resized to the model resolution on the GPU. The frame is read in place, so it
+    /// may be closed once this returns.
+    pub fn run_frame(&self, frame: &web_sys::VideoFrame, crop: Vec<f32>) -> Result<(), JsValue> {
+        let Ok(crop) = <[f32; 4]>::try_from(crop) else {
+            return Err(JsValue::from_str("Expected a crop of four values"));
+        };
+        self.infer(
+            tract::Tensor::from_video_frame(
+                frame,
+                crop,
+                self.width,
+                self.height,
+                self.mean,
+                self.std,
+            )
+            .map_err(js_error)?,
+        )
+    }
+
+    fn infer(&self, input: tract::Tensor) -> Result<(), JsValue> {
+        let mut inputs = vec![input];
         inputs.extend(self.recurrent.borrow().iter().cloned());
         let outputs = self.state.borrow_mut().run(inputs).map_err(js_error)?;
         if !self.recurrent.borrow().is_empty() {
             *self.recurrent.borrow_mut() = outputs[self.alpha_index + 1..].to_vec();
         }
         self.mask.write(&outputs[self.alpha_index]).map_err(js_error)
+    }
+
+    /// Runs the model once on `canvas`, leaving the recurrent memory as it was, so the browser
+    /// starts compiling its shaders before there is a camera frame. Returns before it is done.
+    pub fn warm_up(&self, canvas: web_sys::OffscreenCanvas) -> Result<(), JsValue> {
+        let recurrent = self.recurrent.borrow().clone();
+        let ran = self.run(canvas);
+        *self.recurrent.borrow_mut() = recurrent;
+        ran
     }
 }

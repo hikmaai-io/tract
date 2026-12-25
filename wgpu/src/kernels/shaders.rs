@@ -10,6 +10,7 @@
 //! TypeScript generators.
 
 use tract_core::internal::*;
+use tract_gpu::weight_format::GpuWeightFormat;
 
 use crate::kernels::bin_ops::{BINARY_OPS, binary_wgsl};
 use crate::kernels::cast::cast_wgsl;
@@ -42,6 +43,8 @@ pub enum LayoutKind {
     Binary,
     Resize,
     Ingest,
+    /// Reads a `texture_external` imported from a browser video source.
+    IngestExternal,
     /// Writes a tensor into a storage texture the caller owns.
     Export,
     /// A fused elementwise chain: `n` storage buffers, the last one the output.
@@ -60,6 +63,7 @@ impl LayoutKind {
             Self::Binary => "tract-wgpu-binary-layout",
             Self::Resize => "tract-wgpu-resize-layout",
             Self::Ingest => "tract-wgpu-ingest-layout",
+            Self::IngestExternal => "tract-wgpu-ingest-external-layout",
             Self::Export => "tract-wgpu-export-layout",
             Self::Chain(_) => "tract-wgpu-chain-layout",
             Self::TailWrites { .. } => "tract-wgpu-tail-writes-layout",
@@ -71,7 +75,7 @@ impl LayoutKind {
             Self::Unary => 2,
             Self::Binary => 3,
             Self::Resize => 4,
-            Self::Ingest => 1,
+            Self::Ingest | Self::IngestExternal => 1,
             Self::Export => 1,
             Self::Chain(n) => n as u32,
             Self::TailWrites { n, .. } => n as u32,
@@ -113,16 +117,21 @@ impl LayoutKind {
                 },
             ];
         }
-        if self == Self::Ingest {
+        if self == Self::Ingest || self == Self::IngestExternal {
+            let source = if self == Self::Ingest {
+                wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                }
+            } else {
+                wgpu::BindingType::ExternalTexture
+            };
             return vec![
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
+                    ty: source,
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
@@ -223,6 +232,7 @@ pub enum ModuleKind {
     Softmax,
     Ingest,
     IngestBuffer,
+    IngestExternal,
     Export,
     MatMul,
 }
@@ -255,6 +265,7 @@ impl ModuleKey {
             ModuleKind::Resize => LayoutKind::Resize,
             ModuleKind::Ingest => LayoutKind::Ingest,
             ModuleKind::IngestBuffer => LayoutKind::Unary,
+            ModuleKind::IngestExternal => LayoutKind::IngestExternal,
             ModuleKind::Export => LayoutKind::Export,
         }
     }
@@ -274,6 +285,7 @@ impl ModuleKey {
             ModuleKind::Softmax => softmax_wgsl(self.dtype),
             ModuleKind::Ingest => ingest_wgsl(self.dtype),
             ModuleKind::IngestBuffer => include_str!("ingest_buffer.wgsl").to_string(),
+            ModuleKind::IngestExternal => crate::kernels::ingest::ingest_external_wgsl(),
             ModuleKind::Export => export_wgsl(self.dtype),
             ModuleKind::MatMul => matmul_wgsl(self.dtype),
         }
@@ -292,6 +304,7 @@ pub enum Width {
     Scalar,
     Vec4,
     Vec4Splat,
+    Vec4Row,
 }
 
 impl Width {
@@ -300,6 +313,7 @@ impl Width {
             Self::Scalar => "",
             Self::Vec4 => "_v4",
             Self::Vec4Splat => "_v4s",
+            Self::Vec4Row => "_v4r",
         }
     }
 }
@@ -324,6 +338,11 @@ impl EntryPoint {
         Self { stem, infix: width.infix(), suffix: dtype.suffix() }
     }
 
+    /// One of a module's per-weight-format entry points, `<stem>_<format name>`.
+    pub fn of_format(stem: &'static str, format: GpuWeightFormat) -> Self {
+        Self { stem, infix: "", suffix: format.name() }
+    }
+
     /// An entry point that names the dtypes it works on itself.
     pub fn plain(name: &'static str) -> Self {
         Self { stem: name, infix: "", suffix: "" }
@@ -335,25 +354,6 @@ impl EntryPoint {
         let sep = if self.suffix.is_empty() { "" } else { "_" };
         format!("{}{}{sep}{}", self.stem, self.infix, self.suffix)
     }
-}
-
-/// The dtypes this device can run a kernel for.
-pub fn dtypes(shader_f16: bool) -> &'static [ShaderDtype] {
-    if shader_f16 { &[ShaderDtype::F32, ShaderDtype::F16] } else { &[ShaderDtype::F32] }
-}
-
-/// Every pipeline a module serves: each of `stems` at each dtype the device
-/// can run.
-pub fn keys_for(kind: ModuleKind, stems: &[&'static str], shader_f16: bool) -> Vec<PipelineKey> {
-    dtypes(shader_f16)
-        .iter()
-        .flat_map(|dt| {
-            stems.iter().map(|stem| PipelineKey {
-                module: ModuleKey { kind, dtype: *dt },
-                entry: EntryPoint::typed(stem, *dt),
-            })
-        })
-        .collect()
 }
 
 /// The set's own `&'static str` for `name`, matched the way an op reaches us

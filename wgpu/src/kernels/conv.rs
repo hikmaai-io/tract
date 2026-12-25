@@ -5,17 +5,14 @@ use tract_gpu::tensor::DeviceTensor;
 use crate::kernels::conv_splitk;
 use crate::kernels::shaders::{
     ChainStep, EntryPoint, GRID_LIMIT, LayoutKind, ModuleKey, ModuleKind, PipelineKey, ShaderDtype,
-    WORKGROUP, binary_ops_wgsl, epilogue_body, keys_for, pack_u32s, preamble, unary_ops_wgsl,
+    WORKGROUP, binary_ops_wgsl, epilogue_body, pack_u32s, preamble, unary_ops_wgsl,
 };
 use crate::kernels::tiled_gemm::{
-    MATMUL_TILE, MATMUL_TILE_K, TILED_THREADS, tile_rows, tiled_gemm_core, tiled_gemm_tiles,
+    MATMUL_TILE, MATMUL_TILE_K, TILED_THREADS, tile_rows, tiled_gemm_core, tiled_gemm_core_vec4,
+    tiled_gemm_tiles,
 };
 use crate::utils::{element_offset, get_wgpu_buffer};
 use crate::with_wgpu_queue;
-
-pub fn all_pipeline_keys(shader_f16: bool) -> Vec<PipelineKey> {
-    keys_for(ModuleKind::Conv, &["conv2d"], shader_f16)
-}
 
 /// Whether the implicit-GEMM kernel should serve this convolution: per group,
 /// enough output channels, pixels and reduction to fill a good part of its
@@ -35,6 +32,74 @@ fn tiled_applies(groups: usize, co_pg: usize, pixels: usize, k: usize) -> bool {
 
 fn as_u32_i32(v: i32) -> u32 {
     v as u32
+}
+
+/// An NCHW 1×1 convolution with no padding is `Y[n, co, hw] = W[co, ci] · X[n, ci, hw]`.
+/// The views share the conv buffers, so the matmul kernels run them with no copy.
+fn try_pointwise_nchw_gemm(
+    op: &Conv,
+    epilogue: &[ChainStep],
+    input: &DeviceTensor,
+    weights: &DeviceTensor,
+    extras: &[&DeviceTensor],
+    output: &DeviceTensor,
+    f16_accumulation: bool,
+) -> TractResult<bool> {
+    if crate::kernels::TRACT_DISABLE_WGPU_CONV_1X1_GEMM.get() || !epilogue.is_empty() {
+        return Ok(false);
+    }
+    use tract_core::ops::cnn::KernelFormat;
+    use tract_core::ops::nn::DataFormat;
+    let spec = &op.pool_spec;
+    if op.group != 1
+        || op.kernel_fmt != KernelFormat::OIHW
+        || spec.data_format != DataFormat::NCHW
+        || spec.kernel_shape[..] != [1, 1]
+        || spec.strides()[..] != [1, 1]
+        || spec.dilations()[..] != [1, 1]
+    {
+        return Ok(false);
+    }
+    let &[n, ci, ih, iw] = input.shape() else { return Ok(false) };
+    let &[on, co, oh, ow] = output.shape() else { return Ok(false) };
+    if n != on || ci != spec.input_channels || co != spec.output_channels || oh != ih || ow != iw {
+        return Ok(false);
+    }
+    let pad = spec.computed_padding(&[ih, iw]);
+    if pad.iter().any(|axis| axis.pad_before != 0 || axis.pad_after != 0) {
+        return Ok(false);
+    }
+    let hw = ih * iw;
+    if n == 0 || ci == 0 || co == 0 || hw == 0 {
+        return Ok(false);
+    }
+    let dt = ShaderDtype::from_datum(input.datum_type())?;
+    let pixels = n * hw;
+    if conv_splitk::slices(dt, 1, co, pixels, ci, tile_rows(co)).is_some() {
+        return Ok(false);
+    }
+    let packed = |tensor: &DeviceTensor, shape: &[usize]| {
+        tensor.shape() == shape && tensor.strides() == Tensor::natural_strides(shape).as_slice()
+    };
+    if !packed(input, &[n, ci, ih, iw])
+        || !packed(output, &[n, co, oh, ow])
+        || !packed(weights, &[co, ci, 1, 1])
+    {
+        return Ok(false);
+    }
+    let a = weights.reshaped(tvec![1, co, ci])?;
+    let b = input.reshaped(tvec![n, ci, hw])?;
+    let c = output.reshaped(tvec![n, co, hw])?;
+    crate::kernels::matmul::wgpu_matmul_dispatch(
+        crate::kernels::matmul::Transposes { a: false, b: false, c: false },
+        epilogue,
+        &a,
+        &b,
+        extras,
+        &c,
+        f16_accumulation,
+    )?;
+    Ok(true)
 }
 
 /// Channels-last, ungrouped 3x3, dilation 1, stride 1 or 2, `co <= 20`, and a
@@ -243,6 +308,70 @@ fn dispatch_depthwise(
     q.dispatch_grid("conv_depthwise", &pipeline, &bg, dyn_off, groups)
 }
 
+/// 1×1 implicit GEMM whose reduction is a contiguous `vec4` run in both the
+/// OIHW weights and the input, addressed by the same strides the scalar tiled
+/// kernel packs. A padded or strided gather, or a reduction that is not dense
+/// along pixels, stays on the scalar loads. At most three epilogue operands:
+/// the vec4 views take two extra storage bindings.
+#[allow(clippy::too_many_arguments)]
+fn conv_vec4_1x1(
+    kh: usize,
+    kw: usize,
+    pad_h: usize,
+    pad_w: usize,
+    n: usize,
+    ih: usize,
+    iw: usize,
+    oh: usize,
+    ow: usize,
+    ci_pg: usize,
+    co_pg: usize,
+    stride_h: usize,
+    stride_w: usize,
+    in_sn: usize,
+    in_sc: usize,
+    in_sh: usize,
+    in_sw: usize,
+    w_so: isize,
+    w_si: isize,
+    off_in: usize,
+    off_w: usize,
+    extras: usize,
+) -> bool {
+    if kh != 1
+        || kw != 1
+        || pad_h != 0
+        || pad_w != 0
+        || n == 0
+        || oh == 0
+        || ow == 0
+        || extras > 3
+        || !ci_pg.is_multiple_of(4)
+        || ci_pg < 16
+        || stride_h == 0
+        || stride_w == 0
+        || (oh - 1) * stride_h >= ih
+        || (ow - 1) * stride_w >= iw
+        || !off_in.is_multiple_of(4)
+        || !off_w.is_multiple_of(4)
+    {
+        return false;
+    }
+    let b_row_s = in_sc as isize;
+    let b_col_s = stride_w as isize * in_sw as isize;
+    if b_row_s <= 0 || b_col_s <= 0 || w_so <= 0 || w_si <= 0 {
+        return false;
+    }
+    let a_vec = (w_si == 1 && w_so % 4 == 0) || (w_so == 1 && w_si % 4 == 0);
+    let b_vec = (b_row_s == 1 && b_col_s % 4 == 0) || (b_col_s == 1 && b_row_s % 4 == 0);
+    a_vec
+        && b_vec
+        && (co_pg as isize * w_so) % 4 == 0
+        && (ci_pg as isize * b_row_s) % 4 == 0
+        && stride_h as isize * in_sh as isize == ow as isize * b_col_s
+        && (n == 1 || in_sn as isize == (oh * ow) as isize * b_col_s)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn wgpu_conv_dispatch(
     op: &Conv,
@@ -255,6 +384,7 @@ pub fn wgpu_conv_dispatch(
     packed_weights: Option<&DeviceTensor>,
     packed_tile: Option<DirectTile>,
     pixel_packed: Option<&DeviceTensor>,
+    vec4_loads: bool,
 ) -> TractResult<()> {
     with_wgpu_queue(|q| {
         q.retain_tensor(input);
@@ -277,7 +407,26 @@ pub fn wgpu_conv_dispatch(
                 f16_accumulation,
             );
         }
+        if try_pointwise_nchw_gemm(op, epilogue, input, weights, extras, output, f16_accumulation)?
+        {
+            return Ok(());
+        }
         let dt = ShaderDtype::from_datum(input.datum_type())?;
+        if packed_weights.is_none()
+            && crate::kernels::coop_conv::try_dispatch(
+                q,
+                op,
+                epilogue,
+                input,
+                weights,
+                extras,
+                output,
+                dt,
+                f16_accumulation,
+            )?
+        {
+            return Ok(());
+        }
         let f16_acc = dt == ShaderDtype::F16 && f16_accumulation;
         let layout = LayoutKind::Chain(3 + extras.len() as u8);
         let in_shape = op.pool_spec.data_format.shape(input.shape())?;
@@ -451,6 +600,21 @@ pub fn wgpu_conv_dispatch(
         let tiled_grid =
             [pixels.div_ceil(MATMUL_TILE) as u32, co_pg.div_ceil(tile_m) as u32, groups as u32];
         if tiled
+            && crate::kernels::coop_conv_padded::try_dispatch(
+                q,
+                op,
+                epilogue,
+                input,
+                weights,
+                extras,
+                output,
+                dt,
+                f16_accumulation,
+            )?
+        {
+            return Ok(());
+        }
+        if tiled
             && let Some(slices) =
                 conv_splitk::slices(dt, groups, co_pg, pixels, ci_pg * kh * kw, tile_m)
         {
@@ -459,6 +623,33 @@ pub fn wgpu_conv_dispatch(
                 tiled_grid,
             );
         }
+        let vec4_k = tiled
+            && vec4_loads
+            && conv_vec4_1x1(
+                kh,
+                kw,
+                padding[0].pad_before,
+                padding[1].pad_before,
+                n,
+                ih,
+                iw,
+                oh,
+                ow,
+                ci_pg,
+                co_pg,
+                strides[0],
+                strides[1],
+                in_sn,
+                in_sc,
+                in_sh,
+                in_sw,
+                w_so,
+                w_si,
+                element_offset(input, 0),
+                element_offset(weight_buf, 0),
+                extras.len(),
+            );
+        let vec4_layout = LayoutKind::Chain(5 + extras.len() as u8);
         let pipeline = if let Some(tile) = direct {
             let entry = if packed { "conv2d_direct_packed_weights" } else { "conv2d_direct" };
             q.context().chain_pipeline(
@@ -476,10 +667,10 @@ pub fn wgpu_conv_dispatch(
             )?
         } else if tiled {
             q.context().chain_pipeline(
-                ("conv_tiled", tile_m, dt, epilogue, extras.len()),
-                layout,
+                ("conv_tiled", tile_m, dt, epilogue, extras.len(), vec4_k),
+                if vec4_k { vec4_layout } else { layout },
                 EntryPoint::typed("conv2d_tiled", dt),
-                || conv_tiled_module(dt, epilogue, extras.len(), tile_m),
+                || conv_tiled_module(dt, epilogue, extras.len(), tile_m, vec4_k),
             )?
         } else if per_pixel {
             // Four output channels re-read the same 3×3 patch. Holding every
@@ -507,9 +698,17 @@ pub fn wgpu_conv_dispatch(
 
         let mut buffers: Vec<&crate::context::WgpuBuffer> =
             vec![get_wgpu_buffer(input), get_wgpu_buffer(weight_buf)];
+        if vec4_k {
+            buffers.push(get_wgpu_buffer(input));
+            buffers.push(get_wgpu_buffer(weight_buf));
+        }
         buffers.extend(extras.iter().map(|t| get_wgpu_buffer(t)));
         buffers.push(get_wgpu_buffer(output));
-        let bg = q.context().bind_group(layout, &buffers, q.uniform())?;
+        let bg = q.context().bind_group(
+            if vec4_k { vec4_layout } else { layout },
+            &buffers,
+            q.uniform(),
+        )?;
         let dyn_off = q.alloc_uniform(&params)?;
         if let Some(tile) = direct {
             let grid = [
@@ -526,7 +725,8 @@ pub fn wgpu_conv_dispatch(
             return q.dispatch_grid("conv_pixel_vec", &pipeline, &bg, dyn_off, [groups, 1, 1]);
         }
         if tiled {
-            return q.dispatch_grid("conv_tiled", &pipeline, &bg, dyn_off, tiled_grid);
+            let label = if vec4_k { "conv_tiled_vec4" } else { "conv_tiled" };
+            return q.dispatch_grid(label, &pipeline, &bg, dyn_off, tiled_grid);
         }
         if per_pixel {
             let groups = pixels.div_ceil(CONV_PIXEL_WG as usize) as u32;
@@ -1364,24 +1564,70 @@ fn conv_k_prologue() -> String {
 /// order; the input slice is gathered on load, taps outside the window reading
 /// zero. Same `Params`, strides and per-channel epilogue as [`conv_module`].
 /// Workgroup `x` tiles the pixels, `y` the output channels of a group in
-/// [`tile_rows`]`(co_pg)` steps, `z` is the group.
+/// [`tile_rows`]`(co_pg)` steps, `z` is the group. `vec4_k` adds `array<vec4>`
+/// views of the input and the weights and stages a 1×1 contiguous reduction
+/// with [`tiled_gemm_core_vec4`]; partial tiles and every other kernel stay on
+/// `ld_a` / `ld_b`.
 ///
 /// [`matmul_tiled_module`]: crate::kernels::matmul::matmul_tiled_module
+/// [`tiled_gemm_core_vec4`]: crate::kernels::tiled_gemm::tiled_gemm_core_vec4
 pub fn conv_tiled_module(
     dt: ShaderDtype,
     epilogue: &[ChainStep],
     extras: usize,
     tile_m: usize,
+    vec4_k: bool,
 ) -> String {
     let t = dt.wgsl();
     let suf = dt.suffix();
-    let out_binding = 2 + extras;
-    let uniform_binding = 3 + extras;
+    let vec_slots = if vec4_k { 2 } else { 0 };
+    let out_binding = 2 + vec_slots + extras;
+    let uniform_binding = 3 + vec_slots + extras;
     let extra_bindings = (0..extras)
         .map(|i| {
-            format!("@group(0) @binding({}) var<storage, read> extra{i}: array<{t}>;\n", 2 + i)
+            format!(
+                "@group(0) @binding({}) var<storage, read> extra{i}: array<{t}>;\n",
+                2 + vec_slots + i
+            )
         })
         .collect::<String>();
+    let vec_bindings = if vec4_k {
+        format!(
+            "@group(0) @binding(2) var<storage, read> b4: array<vec4<{t}>>;\n\
+             @group(0) @binding(3) var<storage, read> a4: array<vec4<{t}>>;\n"
+        )
+    } else {
+        String::new()
+    };
+    let vec_locals = if vec4_k {
+        "    let a_row_s = u32(params.w_so);\n    \
+         let a_col_s = u32(params.w_si);\n    \
+         let a_i = params.off_w + g * params.co_pg * a_row_s;\n    \
+         let b_row_s = u32(params.in_sc);\n    \
+         let b_col_s = u32(params.stride_w) * u32(params.in_sw);\n    \
+         let b_i = params.off_in + g * params.ci_pg * b_row_s;\n"
+    } else {
+        ""
+    };
+    let core = if vec4_k {
+        tiled_gemm_core_vec4(
+            t,
+            "true",
+            "true",
+            "g, ",
+            &conv_k_prologue(),
+            tile_m,
+            "f32",
+            [
+                "a_col_s == 1u && (a_i & 3u) == 0u && (a_row_s & 3u) == 0u",
+                "a_row_s == 1u && (a_i & 3u) == 0u && (a_col_s & 3u) == 0u",
+                "b_col_s == 1u && (b_i & 3u) == 0u && (b_row_s & 3u) == 0u",
+                "b_row_s == 1u && (b_i & 3u) == 0u && (b_col_s & 3u) == 0u",
+            ],
+        )
+    } else {
+        tiled_gemm_core(t, "true", "true", "g, ", &conv_k_prologue(), tile_m)
+    };
     let lib = if epilogue.is_empty() {
         String::new()
     } else {
@@ -1434,7 +1680,7 @@ struct Params {{
 
 @group(0) @binding(0) var<storage, read> inp: array<{t}>;
 @group(0) @binding(1) var<storage, read> wgt: array<{t}>;
-{extra_bindings}@group(0) @binding({out_binding}) var<storage, read_write> outp: array<{t}>;
+{vec_bindings}{extra_bindings}@group(0) @binding({out_binding}) var<storage, read_write> outp: array<{t}>;
 @group(0) @binding({uniform_binding}) var<uniform> params: Params;
 {lib}
 
@@ -1504,12 +1750,11 @@ fn conv2d_tiled_{suf}(@builtin(local_invocation_index) lid: u32, @builtin(workgr
         }}
         pix_info[lid] = info;
     }}
-{core}}}
+{vec_locals}{core}}}
 "#,
         tiles = tiled_gemm_tiles(t, tile_m),
         threads = TILED_THREADS,
         tk = MATMUL_TILE_K,
-        core = tiled_gemm_core(t, "true", "true", "g, ", &conv_k_prologue(), tile_m),
     ));
     s
 }
@@ -2363,7 +2608,9 @@ mod tests {
                 },
                 kernel_fmt: KernelFormat::OIHW,
                 group: 1,
-                q_params: None,
+                compute_dt: None,
+                out_dt: f32::datum_type(),
+                quantized: false,
             };
             let y = model.wire_node("conv", conv, &[x, k, b])?[0];
             model.select_output_outlets(&[y])?;
@@ -2405,7 +2652,9 @@ mod tests {
                 },
                 kernel_fmt: KernelFormat::OIHW,
                 group: 1,
-                q_params: None,
+                compute_dt: None,
+                out_dt: dt,
+                quantized: false,
             };
             let y = model.wire_node("conv", conv, &[x, k, b])?[0];
             model.select_output_outlets(&[y])?;
@@ -2478,7 +2727,9 @@ mod tests {
                 },
                 kernel_fmt: KernelFormat::OIHW,
                 group: 1,
-                q_params: None,
+                compute_dt: None,
+                out_dt: f32::datum_type(),
+                quantized: false,
             };
             let y = model.wire_node("conv", conv, &[x, k, b])?[0];
             model.select_output_outlets(&[y])?;
@@ -2531,7 +2782,9 @@ mod tests {
                 },
                 kernel_fmt: KernelFormat::OIHW,
                 group: 1,
-                q_params: None,
+                compute_dt: None,
+                out_dt: dt,
+                quantized: false,
             };
             let y = model.wire_node("conv", conv, &[x, k, b])?[0];
             model.select_output_outlets(&[y])?;
@@ -2579,7 +2832,9 @@ mod tests {
                 },
                 kernel_fmt: KernelFormat::OIHW,
                 group: 1,
-                q_params: None,
+                compute_dt: None,
+                out_dt: f32::datum_type(),
+                quantized: false,
             };
             let y = model.wire_node("conv", conv, &[x, k, b])?[0];
             model.select_output_outlets(&[y])?;
@@ -2596,6 +2851,110 @@ mod tests {
                 "expected a plain WgpuConv for {ci}->{co} {h}x{w} s{stride}"
             );
         }
+        Ok(())
+    }
+
+    /// NCHW 1×1 with no padding is a matmul on the conv buffers.
+    #[test]
+    fn conv_pointwise_nchw_matches_cpu() -> TractResult<()> {
+        use tract_core::ops::cnn::{Conv, KernelFormat, PaddingSpec, PoolSpec};
+        use tract_core::ops::nn::DataFormat;
+        for (n, ci, co, h, w) in [
+            (1usize, 1152usize, 320usize, 5usize, 8usize),
+            (1, 16, 96, 80, 128),
+            (1, 96, 576, 24, 24),
+            (1, 16, 16, 96, 96),
+            (2, 8, 12, 7, 9),
+        ] {
+            let mut model = TypedModel::default();
+            let x = model.add_source("x", f32::fact([n, ci, h, w]))?;
+            let k =
+                model.add_const("k", Tensor::from_shape(&[co, ci, 1, 1], &fill(3, co * ci))?)?;
+            let b = model.add_const("b", Tensor::zero::<f32>(&[co])?)?;
+            let conv = Conv {
+                pool_spec: PoolSpec {
+                    data_format: DataFormat::NCHW,
+                    kernel_shape: tvec![1, 1],
+                    padding: PaddingSpec::Valid,
+                    dilations: None,
+                    strides: None,
+                    input_channels: ci,
+                    output_channels: co,
+                },
+                kernel_fmt: KernelFormat::OIHW,
+                group: 1,
+                compute_dt: None,
+                out_dt: f32::datum_type(),
+                quantized: false,
+            };
+            let y = model.wire_node("conv", conv, &[x, k, b])?[0];
+            model.select_output_outlets(&[y])?;
+            gpu_vs_cpu(model, Tensor::from_shape(&[n, ci, h, w], &fill(5, n * ci * h * w))?)
+                .with_context(|| format!("{n}x{ci}->{co} {h}x{w}"))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn profile_pointwise_nchw() -> TractResult<()> {
+        use tract_core::ops::cnn::{Conv, KernelFormat, PaddingSpec, PoolSpec};
+        use tract_core::ops::nn::DataFormat;
+
+        crate::wgpu_context();
+        let cases = [
+            ("deep", 1usize, 1152usize, 320usize, 5usize, 8usize),
+            ("shallow", 1, 16, 96, 80, 128),
+            ("mid", 1, 96, 576, 24, 24),
+        ];
+        let iters = 8u32;
+        let mut lines = Vec::new();
+        for (name, n, ci, co, h, w) in cases {
+            let mut model = TypedModel::default();
+            let x = model.add_source("x", f32::fact([n, ci, h, w]))?;
+            let k =
+                model.add_const("k", Tensor::from_shape(&[co, ci, 1, 1], &fill(3, co * ci))?)?;
+            let b = model.add_const("b", Tensor::zero::<f32>(&[co])?)?;
+            let conv = Conv {
+                pool_spec: PoolSpec {
+                    data_format: DataFormat::NCHW,
+                    kernel_shape: tvec![1, 1],
+                    padding: PaddingSpec::Valid,
+                    dilations: None,
+                    strides: None,
+                    input_channels: ci,
+                    output_channels: co,
+                },
+                kernel_fmt: KernelFormat::OIHW,
+                group: 1,
+                compute_dt: None,
+                out_dt: f32::datum_type(),
+                quantized: false,
+            };
+            let y = model.wire_node("conv", conv, &[x, k, b])?[0];
+            model.select_output_outlets(&[y])?;
+            let rt = tract_core::runtime::runtime_for_name("wgpu")?.unwrap();
+            let runnable = rt.prepare(model)?;
+            let input = Tensor::from_shape(&[n, ci, h, w], &fill(5, n * ci * h * w))?;
+            for _ in 0..2 {
+                runnable.run(tvec!(input.clone().into()))?;
+            }
+            let (_r, profile) = crate::with_wgpu_queue(|q| {
+                q.profile(|| {
+                    for _ in 0..iters {
+                        runnable.run(tvec!(input.clone().into()))?;
+                    }
+                    Ok(())
+                })
+            })?;
+            for (label, time) in &profile {
+                let us = time.nanos / time.calls.max(1) as f64 / 1_000.0;
+                lines.push(format!(
+                    "{name} {ci}->{co} {h}x{w} {label}: {us:.1} us calls={}",
+                    time.calls
+                ));
+            }
+        }
+        std::fs::write("/tmp/wgpu-nchw-1x1.txt", lines.join("\n")).unwrap();
         Ok(())
     }
 
@@ -2657,7 +3016,9 @@ mod tests {
                     },
                     kernel_fmt: KernelFormat::OIHW,
                     group,
-                    q_params: None,
+                    compute_dt: None,
+                    out_dt: dt,
+                    quantized: false,
                 };
                 let y = model.wire_node("conv", conv, &[x, k, b])?[0];
                 model.select_output_outlets(&[y])?;
@@ -2678,6 +3039,69 @@ mod tests {
             .with_context(|| format!("case {i}"))?;
         }
         Ok(())
+    }
+
+    /// 1×1 NHWC with `ci` a multiple of 4. The reduction is contiguous, so the
+    /// tiled kernel stages it through `vec4` loads. `TRACT_DISABLE_WGPU_CONV_VEC4`
+    /// keeps the scalar tiled kernel. A 56×56 map of this shape is the timing case.
+    #[test]
+    fn conv_tiled_vec4_1x1_matches_cpu() -> TractResult<()> {
+        use tract_core::ops::cnn::{Conv, KernelFormat, PaddingSpec, PoolSpec};
+        use tract_core::ops::nn::DataFormat;
+        use tract_gpu::tensor::IntoDevice;
+
+        use super::wgpu_conv_dispatch;
+
+        crate::context::wgpu_context();
+        let (n, ci, co, h, w) = (1usize, 64usize, 64usize, 8usize, 8usize);
+        let shape = DataFormat::NHWC.from_n_c_hw(n, ci, [h, w])?.shape.to_vec();
+        let k_shape = [co, ci, 1, 1];
+        let input = Tensor::from_shape(&shape, &fill(3, shape.iter().product()))?;
+        let weights = Tensor::from_shape(&k_shape, &fill(1, k_shape.iter().product()))?;
+        let bias = Tensor::from_shape(&[co], &fill(2, co))?;
+        let op = Conv {
+            pool_spec: PoolSpec {
+                data_format: DataFormat::NHWC,
+                kernel_shape: tvec![1, 1],
+                padding: PaddingSpec::Valid,
+                dilations: None,
+                strides: Some(tvec![1, 1]),
+                input_channels: ci,
+                output_channels: co,
+            },
+            kernel_fmt: KernelFormat::OIHW,
+            group: 1,
+            compute_dt: None,
+            out_dt: f32::datum_type(),
+            quantized: false,
+        };
+        let x = input.clone().into_device()?;
+        let k = weights.clone().into_device()?;
+        let b = bias.clone().into_device()?;
+        let output = tract_gpu::tensor::DeviceTensor::uninitialized_dt(DatumType::F32, &shape)?;
+        let epilogue = [crate::kernels::shaders::ChainStep::Binary {
+            op: "add".into(),
+            rhs: 1,
+            swapped: false,
+        }];
+        crate::set_dispatch_capture(true);
+        let _ = crate::take_dispatch_labels();
+        wgpu_conv_dispatch(&op, &epilogue, &x, &k, &[&b], &output, false, None, None, None, true)?;
+        let labels = crate::take_dispatch_labels();
+        ensure!(
+            labels.contains(&"conv_tiled_vec4"),
+            "1x1 NHWC did not take the vec4 tiled kernel: {labels:?}"
+        );
+        let got = pollster::block_on(crate::to_host_async(&output))?;
+        let mut model = TypedModel::default();
+        let x = model.add_source("x", f32::fact(&shape))?;
+        let k = model.add_const("k", weights)?;
+        let b = model.add_const("b", bias)?;
+        let y = model.wire_node("conv", op, &[x, k, b])?[0];
+        model.select_output_outlets(&[y])?;
+        let cpu = SimplePlan::new(model)?;
+        let expected = cpu.run(tvec!(input.into()))?.remove(0).into_tensor();
+        got.close_enough(&expected, Approximation::Approximate)
     }
 
     /// Convolutions whose few output tiles leave the device idle and whose long
@@ -2743,7 +3167,8 @@ mod tests {
                     .is_some(),
                 "case {i} does not take the split-K path"
             );
-            let conv = Conv { pool_spec, kernel_fmt: KernelFormat::OIHW, group, q_params: None };
+            let conv =
+                Conv::with_default_compute(pool_spec, KernelFormat::OIHW, group, f32::datum_type());
             let mut y = model.wire_node("conv", conv, &[x, k, b])?[0];
             if act {
                 y = model.wire_node("act", sigmoid(), &[y])?[0];
@@ -2781,7 +3206,9 @@ mod tests {
             },
             kernel_fmt: KernelFormat::OIHW,
             group: 1,
-            q_params: None,
+            compute_dt: None,
+            out_dt: f32::datum_type(),
+            quantized: false,
         };
         ensure!(
             super::conv_splitk::slices(super::ShaderDtype::F32, 1, co, 36, ci * 9, 40).is_some()
@@ -2828,7 +3255,9 @@ mod tests {
                 },
                 kernel_fmt: KernelFormat::OIHW,
                 group: 1,
-                q_params: None,
+                compute_dt: None,
+                out_dt: f32::datum_type(),
+                quantized: false,
             };
             let y = model.wire_node("conv", conv, &[x, k, b])?[0];
             model.select_output_outlets(&[y])?;
@@ -2848,8 +3277,18 @@ mod tests {
     /// prepared: products overflow f16 but cancel in pairs of input channels,
     /// so f32 accumulation gives exact zeros and f16 accumulation does not. The
     /// shapes take the direct and the split-K kernels.
+    /// Runs a check of kernels the cooperative convolution would serve first.
+    fn without_subgroups(check: fn() -> TractResult<()>) -> TractResult<()> {
+        tract_data::knobs::KnobScope::for_tests([("TRACT_DISABLE_WGPU_SUBGROUPS", "true")])?
+            .enter(check)
+    }
+
     #[test]
     fn conv_f16_accumulation_follows_knob() -> TractResult<()> {
+        without_subgroups(conv_f16_accumulation_follows_knob_body)
+    }
+
+    fn conv_f16_accumulation_follows_knob_body() -> TractResult<()> {
         use tract_core::ops::cnn::{Conv, KernelFormat, PaddingSpec, PoolSpec};
         use tract_core::ops::nn::DataFormat;
         use tract_data::knobs::KnobScope;
@@ -2875,7 +3314,9 @@ mod tests {
                 },
                 kernel_fmt: KernelFormat::OIHW,
                 group: 1,
-                q_params: None,
+                compute_dt: None,
+                out_dt: f16::datum_type(),
+                quantized: false,
             };
             let y = model.wire_node("conv", conv, &[x, k, b])?[0];
             model.select_output_outlets(&[y])?;
@@ -2964,7 +3405,9 @@ mod tests {
                 },
                 kernel_fmt: KernelFormat::OIHW,
                 group: 1,
-                q_params: None,
+                compute_dt: None,
+                out_dt: f16::datum_type(),
+                quantized: false,
             };
             let epilogue = if bias {
                 vec![ChainStep::Binary { op: "add".into(), rhs: 1, swapped: false }]
@@ -2985,6 +3428,7 @@ mod tests {
                 None,
                 None,
                 None,
+                true,
             )?;
             wgpu_conv_dispatch(
                 &op,
@@ -2997,6 +3441,7 @@ mod tests {
                 Some(&packed),
                 Some(DirectTile { co: 8, rows }),
                 None,
+                true,
             )?;
             crate::with_wgpu_queue(|q| q.flush())?;
             let scalar = scalar_out.to_host()?;
@@ -3107,7 +3552,9 @@ mod tests {
                     },
                     kernel_fmt: KernelFormat::OIHW,
                     group: c,
-                    q_params: None,
+                    compute_dt: None,
+                    out_dt: dt,
+                    quantized: false,
                 };
                 let y = model.wire_node("conv", conv, &[x, k, b])?[0];
                 model.select_output_outlets(&[y])?;
@@ -3129,6 +3576,10 @@ mod tests {
     /// f16 accumulation. A 28×48 map and a wide map keep the direct kernel.
     #[test]
     fn fat_small_map_conv_routes_splitk() -> TractResult<()> {
+        without_subgroups(fat_small_map_conv_routes_splitk_body)
+    }
+
+    fn fat_small_map_conv_routes_splitk_body() -> TractResult<()> {
         use tract_core::ops::cnn::{Conv, KernelFormat, PaddingSpec, PoolSpec};
         use tract_core::ops::nn::DataFormat;
         use tract_data::knobs::KnobScope;
@@ -3160,7 +3611,9 @@ mod tests {
                 },
                 kernel_fmt: KernelFormat::OIHW,
                 group: 1,
-                q_params: None,
+                compute_dt: None,
+                out_dt: f16::datum_type(),
+                quantized: false,
             };
             let epilogue = [crate::kernels::shaders::ChainStep::Binary {
                 op: "add".into(),
@@ -3180,6 +3633,7 @@ mod tests {
                         None,
                         None,
                         None,
+                        true,
                     )
                 })
             })?;
@@ -3241,7 +3695,9 @@ mod tests {
                     },
                     kernel_fmt: KernelFormat::OIHW,
                     group: 1,
-                    q_params: None,
+                    compute_dt: None,
+                    out_dt: dt,
+                    quantized: false,
                 };
                 let y = model.wire_node("conv", conv, &[x, k, b])?[0];
                 model.select_output_outlets(&[y])?;

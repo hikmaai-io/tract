@@ -94,7 +94,8 @@ jobs:
           crates=$(jq -c --argjson skip "$SKIP" 'map(select(("ubuntu-24.04 / " + .) | IN($skip[]) | not))' <<'EOF'
           [ "tract-data", "tract-linalg", "tract-core", "tract-nnef", "tract-hir", "tract-onnx",
             "tract-pulse", "tract-onnx-opl", "tract-pulse-opl", "tract",
-            "test-unit-core", "test-pulse-core", "test-onnx-core", "test-nnef-cycle", "test-f16" ]
+            "test-unit-core", "test-pulse-core", "test-onnx-core", "test-nnef-cycle", "test-f16",
+            "test-bf16" ]
           EOF
           )
           echo "crates=$crates" >> "$GITHUB_OUTPUT"
@@ -164,7 +165,7 @@ jobs:
         echo "GPU: \`$RUNNER_NAME\`: $gpu" >> "$GITHUB_STEP_SUMMARY"
 
     - name: Cargo test
-      run: cargo test -q -p tract-gpu -p tract-cuda -p test-cuda
+      run: cargo test -q -p tract-gpu -p tract-cuda -p test-cuda -p test-cuda-bf16
 
   wgpu:
     # Over Vulkan on the NVIDIA boxes of cuda-tests.
@@ -233,7 +234,7 @@ jobs:
         persist-credentials: false
 
     - name: Cargo test
-      run: cargo test -q -p tract-gpu -p tract-metal -p test-metal
+      run: cargo test -q -p tract-gpu -p tract-metal -p test-metal -p test-metal-bf16
    
   pedantic:
     name: fmt, clippy, etc (${{matrix.os}} / ${{matrix.rust}})

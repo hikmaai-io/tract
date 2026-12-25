@@ -133,15 +133,52 @@ fn apple_get_syscall(key: &str) -> String {
     }
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn apple_sysctl_u64(key: &str) -> Option<u64> {
+    use std::ffi::{CString, c_char, c_int, c_void};
+    use std::ptr::null_mut;
+
+    unsafe extern "C" {
+        fn sysctlbyname(
+            name: *const c_char,
+            oldp: *mut c_void,
+            oldlenp: *mut usize,
+            newp: *mut c_void,
+            newlen: usize,
+        ) -> c_int;
+    }
+    let name = CString::new(key).ok()?;
+    let mut value: u64 = 0;
+    let mut len: usize = std::mem::size_of::<u64>();
+    let status = unsafe {
+        sysctlbyname(name.as_ptr(), &mut value as *mut _ as *mut c_void, &mut len, null_mut(), 0)
+    };
+    (status == 0).then_some(value)
+}
+
 /// The Apple silicon generation, from the CPU brand string, for per-chip cost-model
 /// selection. Returns `None` for chips without a fitted model (they keep the default
 /// dispatch). Distinct chips need distinct models: e.g. M1 has AMX, M4 has SME.
 #[cfg(target_os = "macos")]
 fn apple_chip() -> Option<&'static str> {
-    let brand = apple_get_syscall("machdep.cpu.brand_string");
-    [("M1", "m1"), ("M2", "m2"), ("M3", "m3"), ("M4", "m4")]
-        .into_iter()
-        .find_map(|(needle, id)| brand.contains(needle).then_some(id))
+    apple_chip_from_brand(&apple_get_syscall("machdep.cpu.brand_string"))
+}
+
+#[cfg(target_os = "macos")]
+fn apple_chip_from_brand(brand: &str) -> Option<&'static str> {
+    brand.split_whitespace().find_map(|word| match word {
+        "M1" => Some("m1"),
+        "M2" => Some("m2"),
+        "M3" => Some("m3"),
+        "M4" => Some("m4"),
+        _ => None,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn brand_has_amx(brand: &str) -> bool {
+    !brand.contains("(Virtual)")
+        && matches!(apple_chip_from_brand(brand), Some("m1" | "m2" | "m3" | "m4"))
 }
 
 #[cfg(all(test, any(target_os = "macos", target_os = "ios")))]
@@ -162,11 +199,24 @@ mod tests {
     fn apple_get_syscall_does_not_panic() {
         let _ = apple_get_syscall("machdep.cpu.brand_string");
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn amx_is_limited_to_known_chips() {
+        for brand in ["Apple M1", "Apple M1 Pro", "Apple M2 Ultra", "Apple M3 Max", "Apple M4"] {
+            assert!(brand_has_amx(brand), "{brand}");
+        }
+        for brand in ["Apple M1 (Virtual)", "Apple M6", "Apple M6 Pro", "Apple M10", ""] {
+            assert!(!brand_has_amx(brand), "{brand}");
+        }
+    }
 }
 
+/// Whether the Apple AMX kernels can run here. AMX is undocumented, has no feature flag to query
+/// and traps on chips that dropped it, so it is only reported on the chips known to execute it.
 #[cfg(target_os = "macos")]
 pub fn has_amx() -> bool {
-    !apple_get_syscall("machdep.cpu.brand_string").contains("(Virtual)")
+    brand_has_amx(&apple_get_syscall("machdep.cpu.brand_string"))
 }
 
 #[cfg(target_os = "ios")]
@@ -203,6 +253,27 @@ pub fn has_fp16() -> bool {
             || *KIND == Kind::CortexA55
             || *KIND == Kind::CortexA75
             || *HAS_FP16)
+}
+
+/// FEAT_BF16 (BFDOT, BFMMLA and the bf16 conversions), ARMv8.6 and optional from ARMv8.2.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn has_bf16() -> bool {
+    apple_sysctl_u64("hw.optional.arm.FEAT_BF16").is_some_and(|v| v != 0)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub fn has_bf16() -> bool {
+    const HWCAP2_BF16: u64 = 1 << 14;
+    const AT_HWCAP2: u64 = 26;
+    unsafe extern "C" {
+        fn getauxval(t: u64) -> u64;
+    }
+    unsafe { (getauxval(AT_HWCAP2) & HWCAP2_BF16) != 0 }
+}
+
+#[cfg(not(all(any(target_os = "macos", target_os = "linux"), target_arch = "aarch64")))]
+pub fn has_bf16() -> bool {
+    false
 }
 
 // FEAT_DotProd (SDOT/UDOT), ARMv8.2. TRACT_DOTPROD_DISABLE=1 forces it off so
@@ -287,6 +358,11 @@ pub enum Kind {
     CortexA72,
     CortexA73,
     CortexA75,
+}
+
+/// The aarch64 CPU family detected for this process.
+pub fn cpu_kind() -> Kind {
+    *KIND
 }
 
 impl Kind {
@@ -456,6 +532,43 @@ inventory::submit! {
     }
 }
 
+/// bf16 weights against bf16 activations on the BFDOT kernels: the GEMV for a single column, the
+/// tile otherwise. On SME or Apple AMX hosts only the GEMV, which reads half the bytes of the f32
+/// one; their matrix units keep the GEMMs. SVE2 hosts leave bf16 to the SVE kernels.
+#[cfg(tract_arm64_bf16)]
+fn arm64bf16_preferred(
+    isa: &IsaSet,
+    dt: DatumType,
+    query: &Query,
+    _suitable: &[Suitable],
+) -> Option<&'static str> {
+    let bf16_weights = query.weight == crate::WeightType::Plain(DatumType::BF16);
+    if dt != DatumType::F32 || !bf16_weights || query.activation != DatumType::BF16 {
+        return None;
+    }
+    if cfg!(tract_sve_bf16) && isa.has(Isa::Aarch64Sve2) {
+        return None;
+    }
+    if query.n == Some(1) {
+        Some(arm64bf16_mmm_f32_64x1.name.as_str())
+    } else if isa.has(Isa::Aarch64Sme) || isa.has(Isa::Aarch64AppleAmx) {
+        None
+    } else {
+        Some(arm64bf16_mmm_f32_8x8.name.as_str())
+    }
+}
+
+#[cfg(tract_arm64_bf16)]
+inventory::submit! {
+    crate::mmm_tiers::MmmTier {
+        arch: Some(crate::isa::Arch::Aarch64),
+        precedence: 9,
+        name: "arm64bf16",
+        applies: |isa| isa.has(Isa::Aarch64Bf16),
+        preferred: arm64bf16_preferred,
+    }
+}
+
 /// The per-chip Apple f32 cost model, the top rung: it refines the AMX heuristic and the
 /// always-SME default wherever the shape is pinned. Which chip this is and what the chip can run
 /// are separate questions — the model is fitted per microarchitecture, and whether its AMX or SME
@@ -515,6 +628,10 @@ pub fn isa_set() -> crate::isa::IsaSet {
     if has_dotprod() {
         set = set.with(Isa::Aarch64DotProd);
     }
+    #[cfg(tract_arm64_bf16)]
+    if has_bf16() {
+        set = set.with(Isa::Aarch64Bf16);
+    }
     if sve::has_sve2() {
         set = set.with(Isa::Aarch64Sve2);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -529,6 +646,10 @@ pub fn isa_set() -> crate::isa::IsaSet {
         }
         if sme::has_sme2() {
             set = set.with(Isa::Aarch64Sme2);
+        }
+        #[cfg(tract_sme_f16f16)]
+        if sme::has_sme_f16f16() {
+            set = set.with(Isa::Aarch64SmeF16F16);
         }
     }
     #[cfg(any(target_os = "macos", all(target_os = "ios", feature = "apple-amx-ios")))]

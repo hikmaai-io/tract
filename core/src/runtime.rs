@@ -4,6 +4,9 @@ use std::fmt::Debug;
 use downcast_rs::Downcast;
 use dyn_clone::DynClone;
 use lazy_static::lazy_static;
+use metrics::Histogram;
+use metrics::Label;
+use metrics::Unit;
 use tract_linalg::multithread::Executor;
 
 use crate::internal::*;
@@ -131,7 +134,9 @@ impl Runtime for DefaultRuntime {
         options: &RunOptions,
     ) -> TractResult<Box<dyn Runnable>> {
         let model = model.into_optimized()?;
-        Ok(Box::new(TypedSimplePlan::new_with_options(model, options)?))
+        let plan = TypedSimplePlan::new_with_options(model, options)?;
+        plan.register_metrics();
+        Ok(Box::new(plan))
     }
 
     fn check(&self) -> TractResult<()> {
@@ -168,8 +173,72 @@ impl Runnable for Arc<TypedRunnableModel> {
     }
 }
 
+/// What a plan reports through the `metrics` facade when run through
+/// [`State::run`], labelled `runnable` with the model's `tract.name` when it
+/// has one. The histogram's sample count is the number of runs.
+#[derive(Clone, Debug)]
+pub(crate) struct PlanMeters {
+    run: Histogram,
+}
+
+impl PlanMeters {
+    fn new(name: Option<&str>) -> PlanMeters {
+        metrics::describe_histogram!(
+            "tract_plan_run_seconds",
+            Unit::Seconds,
+            "One run of a model's plan, failed ones included"
+        );
+        let labels: Vec<Label> =
+            name.map(|name| Label::new("runnable", name.to_string())).into_iter().collect();
+        PlanMeters { run: metrics::histogram!("tract_plan_run_seconds", labels) }
+    }
+}
+
+impl TypedSimplePlan {
+    fn meters(&self) -> &PlanMeters {
+        self.meters.get_or_init(|| PlanMeters::new(self.model.name()))
+    }
+
+    /// Register this plan's `tract_plan_run_seconds` with the current recorder,
+    /// so it is reported, empty, before the first run. Runtimes call it when
+    /// preparing a plan; one not registered is on its first reported run.
+    pub fn register_metrics(&self) {
+        self.meters();
+    }
+
+    /// Record one run of this plan, of `elapsed`, in `tract_plan_run_seconds`.
+    /// [`State::run`] does it for the runs it makes; a runnable that produces a
+    /// run's outputs without running the plan reports the run here.
+    pub fn report_run(&self, elapsed: std::time::Duration) {
+        self.meters().run.record(elapsed);
+    }
+
+    /// Call `f` as one run of this plan and report its duration through
+    /// [`report_run`](Self::report_run). `wasm32-unknown-unknown` has no clock
+    /// (`Instant::now` panics there): `f` runs untimed and nothing is reported.
+    pub fn timed_run<R>(&self, f: impl FnOnce() -> R) -> R {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            let start = std::time::Instant::now();
+            let result = f();
+            self.report_run(start.elapsed());
+            result
+        }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        f()
+    }
+}
+
 impl State for TypedSimpleState {
     fn run(&mut self, inputs: TVec<TValue>) -> TractResult<TVec<TValue>> {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            let start = std::time::Instant::now();
+            let outputs = self.run(inputs);
+            self.plan.report_run(start.elapsed());
+            outputs
+        }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         self.run(inputs)
     }
 
@@ -266,3 +335,48 @@ macro_rules! register_runtime {
 }
 
 register_runtime!(DefaultRuntime = DefaultRuntime);
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod test {
+    use super::*;
+    use crate::ops::math::mul;
+    use metrics_util::debugging::DebugValue;
+    use metrics_util::debugging::DebuggingRecorder;
+
+    fn reported_runs(recorder: &DebuggingRecorder) -> Vec<DebugValue> {
+        recorder
+            .snapshotter()
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(key, _, _, _)| {
+                key.key().name() == "tract_plan_run_seconds"
+                    && key.key().labels().any(|l| l.key() == "runnable" && l.value() == "doubler")
+            })
+            .map(|(_, _, _, value)| value)
+            .collect()
+    }
+
+    #[test]
+    fn a_prepared_plan_reports_its_runs_through_the_state_trait_only() -> TractResult<()> {
+        let mut model = TypedModel::default();
+        model.set_name("doubler");
+        let input = model.add_source("input", f32::fact([3]))?;
+        let two = model.add_const("two", tensor1(&[2f32]))?;
+        let doubled = model.wire_node("doubled", mul(), &[input, two])?;
+        model.select_output_outlets(&doubled)?;
+        let recorder = DebuggingRecorder::new();
+        let runnable = metrics::with_local_recorder(&recorder, || DefaultRuntime.prepare(model))?;
+        assert_eq!(reported_runs(&recorder), vec![DebugValue::Histogram(vec![])]);
+        let x = || tvec!(tensor1(&[1f32, 2., 3.]).into_tvalue());
+        runnable.run(x())?;
+        let mut state = runnable.spawn()?;
+        state.run(x())?;
+        assert!(state.run(tvec!(tensor1(&[1f32]).into_tvalue())).is_err());
+        runnable.typed_plan().unwrap().run(x())?;
+        let runs = reported_runs(&recorder);
+        let [DebugValue::Histogram(runs)] = &runs[..] else { panic!("{runs:?}") };
+        assert_eq!(runs.len(), 3);
+        Ok(())
+    }
+}

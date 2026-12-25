@@ -1,9 +1,13 @@
 use std::ops::{Deref, DerefMut};
 
-use cudarc::driver::{CudaSlice, DevicePtr};
+use cudarc::driver::result::memcpy_htod_async;
+use cudarc::driver::{
+    CudaContext, CudaEvent, CudaSlice, CudaStream, DevicePtr, DevicePtrMut, PinnedHostSlice,
+};
 use tract_core::internal::tract_smallvec::ToSmallVec;
 use tract_core::internal::*;
 use tract_core::prelude::{DatumType, TVec};
+use tract_core::prelude::{NamedStorage, WeightSink};
 use tract_core::tract_linalg::block_quant::{BlockQuantFact, BlockQuantStorage, Q8_1};
 use tract_gpu::device::DeviceBuffer;
 use tract_gpu::tensor::{DeviceTensor, OwnedDeviceTensor};
@@ -42,6 +46,84 @@ impl PartialEq for CudaBuffer {
 }
 impl Eq for CudaBuffer {}
 
+/// Two pinned host buffers weights are read into on their way to the device: reading a piece
+/// into one overlaps the copy of the previous piece out of the other. Each is allocated on first
+/// use and grown when a weight asks for a larger piece, to the next power of two up to
+/// [`PIECE`](Self::PIECE) bytes, so that small weights do not pin full pieces.
+pub struct UploadStaging {
+    context: Arc<CudaContext>,
+    buffers: [(Option<PinnedHostSlice<u8>>, CudaEvent); 2],
+    next: usize,
+}
+
+impl UploadStaging {
+    const PIECE: usize = 64 << 20;
+
+    pub fn new(context: &Arc<CudaContext>) -> TractResult<UploadStaging> {
+        Ok(UploadStaging {
+            context: context.clone(),
+            buffers: [(None, context.new_event(None)?), (None, context.new_event(None)?)],
+            next: 0,
+        })
+    }
+
+    /// The next buffer, once its previous copy has completed, of at least `remaining` bytes or
+    /// a full piece.
+    fn next_buffer(&mut self, remaining: usize) -> TractResult<&mut [u8]> {
+        let wanted = remaining.clamp(1, Self::PIECE);
+        let (host, copied) = &mut self.buffers[self.next];
+        copied.synchronize()?;
+        if host.as_ref().is_none_or(|h| h.len() < wanted) {
+            let size = wanted.next_power_of_two().min(Self::PIECE);
+            *host = None;
+            // SAFETY: the memory is zeroed right away, before anything can read it.
+            let mut fresh = unsafe { self.context.alloc_pinned::<u8>(size)? };
+            fresh.as_mut_slice()?.fill(0);
+            *host = Some(fresh);
+        }
+        Ok(host.as_mut().unwrap().as_mut_slice()?)
+    }
+}
+
+impl Drop for UploadStaging {
+    fn drop(&mut self) {
+        for (_, copied) in &self.buffers {
+            let _ = copied.synchronize();
+        }
+    }
+}
+
+struct DeviceSink<'a> {
+    stream: &'a Arc<CudaStream>,
+    staging: &'a mut UploadStaging,
+    device: &'a mut CudaSlice<u8>,
+    offset: usize,
+}
+
+impl WeightSink for DeviceSink<'_> {
+    fn buffer(&mut self, remaining: usize) -> TractResult<&mut [u8]> {
+        self.staging.next_buffer(remaining)
+    }
+
+    fn filled(&mut self, len: usize) -> TractResult<()> {
+        ensure!(self.offset + len <= self.device.len(), "Weight streamed past its size");
+        let (host, copied) = &self.staging.buffers[self.staging.next];
+        let host = host.as_ref().context("Staging buffer filled before it was handed out")?;
+        let piece = &host.as_slice()?[..len];
+        self.stream.context().bind_to_thread()?;
+        let mut target = self.device.slice_mut(self.offset..self.offset + len);
+        let (target, _record) = target.device_ptr_mut(self.stream);
+        // SAFETY: `target` spans `len` bytes of the device buffer, and `piece` is pinned memory
+        // left untouched until `copied`, recorded right after the copy, completes: `buffer`
+        // waits on it before handing this buffer out again, and so does dropping the staging.
+        unsafe { memcpy_htod_async(target, piece, self.stream.cu_stream())? };
+        copied.record(self.stream)?;
+        self.offset += len;
+        self.staging.next = 1 - self.staging.next;
+        Ok(())
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct CudaTensor {
     buffer: Arc<CudaBuffer>,
@@ -53,6 +135,9 @@ pub struct CudaTensor {
 
 impl CudaTensor {
     pub fn from_tensor(tensor: &Tensor) -> TractResult<Self> {
+        if let Some(named) = tensor.storage_as::<NamedStorage>() {
+            return Self::from_named(tensor, named);
+        }
         if let Some(bqs) = tensor.storage_as::<BlockQuantStorage>() {
             let bqf = BlockQuantFact::new(
                 tract_core::dyn_clone::clone_box(bqs.format()),
@@ -90,6 +175,29 @@ impl CudaTensor {
         }
     }
 
+    /// Uploads a named weight a piece at a time through the stream's pinned staging, so that
+    /// the host holds at most two pieces of it and the weight itself stays unloaded.
+    fn from_named(tensor: &Tensor, named: &NamedStorage) -> TractResult<Self> {
+        crate::with_cuda_stream(|stream| {
+            let len = named.byte_len();
+            // SAFETY: the stream below writes every byte before the tensor is built, and a stream
+            // that ends short is an error that drops the buffer unread.
+            let mut device = unsafe { stream.alloc::<u8>(len)? };
+            let mut staging = stream.upload_staging()?;
+            let mut sink =
+                DeviceSink { stream, staging: &mut staging, device: &mut device, offset: 0 };
+            named.stream_bytes(&mut sink)?;
+            ensure!(sink.offset == len, "Weight {:?} streamed short", named.name());
+            Ok(CudaTensor {
+                buffer: Arc::new(CudaBuffer { inner: device }),
+                datum_type: tensor.datum_type(),
+                shape: tensor.shape().into(),
+                strides: tensor.strides().into(),
+                exotic_fact: None,
+            })
+        })
+    }
+
     pub fn uninitialized_dt(shape: &[usize], dt: DatumType) -> TractResult<Self> {
         crate::with_cuda_stream(|stream| unsafe {
             let device_data = stream.alloc(shape.iter().product::<usize>() * dt.size_of()).unwrap();
@@ -121,8 +229,8 @@ impl CudaTensor {
                     exotic_fact: Some(Box::new(bqf.clone())),
                 })
             })
-        } else if let Some(ggml_q81_fact) = exotic_fact.downcast_ref::<GgmlQuantQ81Fact>() {
-            let mem_size = ggml_q81_fact.mem_size().as_i64().unwrap() as usize;
+        } else if let Some(ggml_q8_1_fact) = exotic_fact.downcast_ref::<GgmlQuantQ81Fact>() {
+            let mem_size = ggml_q8_1_fact.mem_size().as_i64().unwrap() as usize;
 
             crate::with_cuda_stream(|stream| unsafe {
                 let device_data = stream.alloc(mem_size)?;
@@ -132,7 +240,7 @@ impl CudaTensor {
                     datum_type: f32::datum_type(),
                     shape: tvec!(),
                     strides: tvec!(),
-                    exotic_fact: Some(Box::new(ggml_q81_fact.clone())),
+                    exotic_fact: Some(Box::new(ggml_q8_1_fact.clone())),
                 })
             })
         } else {
@@ -200,8 +308,8 @@ impl OwnedDeviceTensor for CudaTensor {
                 stream.memcpy_dtoh(&self.buffer.inner, blob.as_bytes_mut())?;
                 let bqf = if let Some(bqf) = of.downcast_ref::<BlockQuantFact>() {
                     (*bqf).clone()
-                } else if let Some(ggml_q81) = of.downcast_ref::<GgmlQuantQ81Fact>() {
-                    let out_shape = ggml_q81.concrete_out_shape()?;
+                } else if let Some(ggml_q8_1) = of.downcast_ref::<GgmlQuantQ81Fact>() {
+                    let out_shape = ggml_q8_1.concrete_out_shape()?;
                     BlockQuantFact::new(Box::new(Q8_1), out_shape.into())
                 } else {
                     bail!("Unknown exotic fact")
@@ -237,8 +345,10 @@ mod tests {
     use std::ops::Range;
 
     use super::*;
+    use tract_core::tract_linalg::block_quant::{BlockQuant, Q4_0};
     use tract_gpu::device::get_context;
     use tract_gpu::memory::{DeviceMemoryPool, DeviceResolvedMemSchema};
+    use tract_gpu::ops::change_axes::GpuAxisOp;
     use tract_gpu::ops::dyn_kv_cache::{GpuDynKVCache, GpuDynKVCacheState};
     use tract_gpu::tensor::{DeviceTensorExt, IntoDevice, LazyHostStorage};
 
@@ -457,6 +567,26 @@ mod tests {
             assert!(matches!(window, DeviceTensor::View(_)));
             assert_eq!(window.shape(), &[2, 3, 5, 4]);
             window.to_host()?.close_enough(&input.slice(2, 0, 5)?, Approximation::Exact)
+        })
+    }
+
+    /// An axis op on a block-quantized weight already on the device regroups
+    /// its outer axes over the same bytes, as it does on the host.
+    #[test]
+    fn axis_op_on_a_block_quant_device_tensor() -> TractResult<()> {
+        crate::with_cuda_stream(|_| {
+            let values = (0..16 * 96).map(|i| (i % 17) as f32 - 8.0).collect::<Vec<_>>();
+            let blob = Arc::new(Q4_0.quant_f32(&values)?);
+            let weight = BlockQuantStorage::new(Box::new(Q4_0), 16, 96, blob.clone())?
+                .into_tensor_with_shape(f32::datum_type(), &[16, 96]);
+            let device = weight.into_device()?.into_tensor().into_tvalue();
+            let op = GpuAxisOp::new(AxisOp::Add(0));
+            let out = op.eval(&EvalContext::out_of_plan(), tvec!(device))?;
+            let host = out[0].to_device_tensor()?.to_host()?;
+            assert_eq!(host.shape(), &[1, 16, 96]);
+            let bqs = host.try_storage_as::<BlockQuantStorage>()?;
+            assert_eq!(bqs.value().as_bytes(), blob.as_bytes());
+            Ok(())
         })
     }
 }

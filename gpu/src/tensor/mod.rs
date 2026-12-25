@@ -13,6 +13,7 @@ use num_traits::AsPrimitive;
 use std::ffi::c_void;
 use std::fmt::Display;
 use tract_core::internal::*;
+use tract_core::tract_linalg::block_quant::BlockQuantFact;
 use tract_data::itertools::Itertools;
 
 use crate::device::{DeviceBuffer, get_context};
@@ -45,6 +46,7 @@ impl DeviceTensor {
         Ok(match dt {
             DatumType::F32 => "f32",
             DatumType::F16 => "f16",
+            DatumType::BF16 => "bf16",
             DatumType::U8 => "u8",
             DatumType::U16 => "u16",
             DatumType::U32 => "u32",
@@ -77,6 +79,12 @@ impl DeviceTensor {
 
     pub fn is_supported_dt(dt: DatumType) -> bool {
         Self::SUPPORTED_DT.contains(&dt)
+    }
+
+    /// Whether a device tensor can hold `dt`: the [`Self::SUPPORTED_DT`] every backend computes
+    /// on, plus bf16, which only backends that instantiate bf16 kernels move to the device.
+    pub fn is_storable_dt(dt: DatumType) -> bool {
+        Self::is_supported_dt(dt) || dt == DatumType::BF16
     }
 
     /// Get the datum type of the tensor.
@@ -166,8 +174,14 @@ impl DeviceTensor {
         Ok(copy)
     }
 
-    /// Reshaped tensor with given shape.
+    /// Reshaped tensor with given shape, sharing this tensor's device bytes.
+    ///
+    /// A block-quantized tensor can only regroup its outer axes, as
+    /// `AxisOp::change_tensor` does on a `BlockQuantStorage`.
     pub fn reshaped(&self, shape: TVec<usize>) -> TractResult<Self> {
+        if let Some(bqf) = self.block_quant_fact() {
+            return self.block_quant_reshaped(bqf, &shape);
+        }
         match self {
             Self::Owned(t) => Ok(t.reshaped(shape)?),
             Self::View(t) => Ok(Self::View(t.reshaped(shape)?)),
@@ -226,6 +240,43 @@ impl DeviceTensor {
         .into())
     }
 
+    fn block_quant_fact(&self) -> Option<&BlockQuantFact> {
+        let exotic = match self {
+            Self::Owned(owned) => owned.exotic_fact(),
+            Self::View(view) => view.exotic_fact(),
+        };
+        exotic?.downcast_ref::<BlockQuantFact>()
+    }
+
+    /// Blocks run along the last axis, so `shape` must keep it and the row
+    /// count: only the outer axes are regrouped.
+    fn block_quant_reshaped(
+        &self,
+        bqf: &BlockQuantFact,
+        shape: &[usize],
+    ) -> TractResult<DeviceTensor> {
+        ensure!(
+            shape.last() == bqf.shape().last()
+                && shape.iter().product::<usize>() == bqf.shape().iter().product::<usize>(),
+            "block-quantized {:?} can not be viewed as {shape:?}",
+            bqf.shape()
+        );
+        let (buffer, offset_bytes) = match self {
+            Self::Owned(owned) => (Arc::new(tract_core::dyn_clone::clone_box(&**owned)), 0),
+            Self::View(view) => (Arc::clone(&view.buffer), view.offset_bytes),
+        };
+        Ok(DeviceView {
+            buffer,
+            dt: self.datum_type(),
+            len: shape.iter().product(),
+            shape: shape.into(),
+            strides: Tensor::natural_strides(shape),
+            offset_bytes,
+            exotic_fact: Some(Box::new(BlockQuantFact::new(bqf.format.clone(), shape.into()))),
+        }
+        .into())
+    }
+
     /// Slice `[start, end)` along `axis` by a copy made on the device, or `None`
     /// where the backends' `copy_nd` kernels cannot serve the case and the
     /// caller has to fall back.
@@ -258,7 +309,7 @@ impl DeviceTensor {
         let servable = dt == self.datum_type()
             && shape == self.shape()
             && !self.is_exotic()
-            && Self::is_supported_dt(dt)
+            && Self::is_storable_dt(dt)
             && self.strides().iter().all(|s| *s > 0)
             && (1..=MAX_COPY_RANK).contains(
                 &merge_copy_axes(self.strides(), &sliced, &Tensor::natural_strides(&sliced))

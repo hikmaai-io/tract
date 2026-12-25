@@ -2030,7 +2030,7 @@ fn wire_terminator_reduce(
     ensure!(!in_streaming.is_empty());
     let chunk_pos = in_streaming[0];
     let new_axis = chunked_axis_index(op.axes[0], chunk_pos);
-    let new_reduce = Reduce { axes: tvec!(new_axis), reducer: op.reducer };
+    let new_reduce = Reduce::new(tvec!(new_axis), op.reducer);
     let chunked_term =
         patch.wire_node(format!("{}.blockified", node.name), new_reduce, &[chunked_input])?[0];
 
@@ -2279,7 +2279,7 @@ fn chunkify_einsum(
         .map(|(i, s)| if i == 0 { insert_at(s, output_streaming_start) } else { s.clone() })
         .collect();
     let new_mapping = AxesMapping::from_strs(&new_inputs, &new_outputs)?;
-    Ok(EinSum { axes: new_mapping, operating_dt: op.operating_dt, q_params: op.q_params })
+    Ok(EinSum { axes: new_mapping, ..op.clone() })
 }
 
 #[cfg(test)]
@@ -2448,11 +2448,7 @@ mod tests {
     }
 
     fn einsum_for(inputs: &[&str], output: &str) -> EinSum {
-        EinSum {
-            axes: AxesMapping::from_strs(inputs, &[output]).unwrap(),
-            operating_dt: f32::datum_type(),
-            q_params: None,
-        }
+        EinSum::new(AxesMapping::from_strs(inputs, &[output]).unwrap(), f32::datum_type())
     }
 
     fn axes_to_strings(op: &EinSum) -> (Vec<String>, Vec<String>) {

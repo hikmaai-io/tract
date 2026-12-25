@@ -24,7 +24,7 @@ for c in test-rt/test*; do
             echo "$WHITE ### $c ### IGNORED $NC"
             continue
             ;;
-        test-rt/test-metal)
+        test-rt/test-metal|test-rt/test-metal-bf16)
             if [ "$(uname)" != "Darwin" ] || [ -n "$CI" ]; then
                 echo "$WHITE ### $c ### IGNORED $NC"
                 continue
@@ -37,7 +37,7 @@ for c in test-rt/test*; do
                 continue
             fi
             ;;
-        test-rt/test-cuda)
+        test-rt/test-cuda|test-rt/test-cuda-bf16)
             if ! command -v nvcc >/dev/null; then
                 echo "$WHITE ### $c ### IGNORED $NC"
                 continue

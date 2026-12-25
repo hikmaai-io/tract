@@ -5,15 +5,33 @@ use crate::ops::cnn::PoolSpec;
 use crate::ops::cnn::wire_reshape_bias_for_bin;
 use crate::ops::einsum::EinSum;
 
-#[derive(Clone, Debug, new, Hash, PartialEq, Eq)]
+/// Transposed convolution of `input` by `kernel`, plus `bias`. Float only.
+///
+/// The type fields follow [`EinSum`]'s: `compute_dt` is the accumulation type, `None` leaving
+/// it to [`crate::ops::default_compute_dt`], the input type, the only one implemented, so an
+/// explicit value must match it; `out_dt` is the output type, the input type.
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct Deconv {
     pub pool_spec: PoolSpec,
     pub kernel_format: KernelFormat,
     pub adjustments: TVec<usize>,
     pub group: usize,
+    pub compute_dt: Option<DatumType>,
+    pub out_dt: DatumType,
 }
 
 impl Deconv {
+    /// A deconvolution producing `out_dt`, its input type, with the compute type unspecified.
+    pub fn with_default_compute(
+        pool_spec: PoolSpec,
+        kernel_format: KernelFormat,
+        adjustments: TVec<usize>,
+        group: usize,
+        out_dt: DatumType,
+    ) -> Deconv {
+        Deconv { pool_spec, kernel_format, adjustments, group, compute_dt: None, out_dt }
+    }
+
     /// Whether every output pixel receives exactly one kernel tap whatever the input size:
     /// on each spatial axis the kernel extent equals the stride, with no dilation, no
     /// adjustment and no padding. `DeconvSum` then takes the bias unbroadcast.
@@ -146,7 +164,7 @@ impl Deconv {
         }
         let einsum = target.wire_node(
             format!("{name}.einsum"),
-            EinSum { axes: expr.parse()?, operating_dt: kernel_fact.datum_type, q_params: None },
+            EinSum::new(expr.parse()?, kernel_fact.datum_type),
             &[kernel[0], input[0]],
         )?;
 
@@ -201,6 +219,11 @@ impl EvalOp for Deconv {
 
     fn eval(&self, _ctx: &EvalContext, inputs: TVec<TValue>) -> TractResult<TVec<TValue>> {
         ensure!(inputs.len() == 3);
+        if inputs[0].datum_type() == DatumType::BF16 {
+            return crate::ops::cast::eval_op_bf16_through_f32(inputs, |inputs| {
+                self.eval(_ctx, inputs)
+            });
+        }
         let mut model = TypedModel::default();
         let inputs = inputs
             .into_iter()
@@ -226,8 +249,19 @@ impl TypedOp for Deconv {
             self.pool_spec.input_channels.to_dim()
                 == *self.kernel_format.input_channels(&k_fact.shape, self.group)
         );
+        let default_compute_dt = crate::ops::default_compute_dt(inputs.iter().copied(), false)?;
+        ensure!(
+            self.compute_dt.is_none_or(|dt| dt == default_compute_dt),
+            "Deconvolution computes in {default_compute_dt:?}, got compute_dt {:?}",
+            self.compute_dt
+        );
+        ensure!(
+            self.out_dt == x_fact.datum_type,
+            "Deconvolution out_dt must be its input type, got {:?} for {x_fact:?}",
+            self.out_dt
+        );
         let output_shape = super::output_shape(&self.pool_spec, &x_fact.shape, &self.adjustments)?;
-        Ok(tvec!(x_fact.datum_type.fact(&output_shape)))
+        Ok(tvec!(self.out_dt.fact(&output_shape)))
     }
 
     fn axes_mapping(
@@ -263,11 +297,35 @@ impl TypedOp for Deconv {
         Ok(axes)
     }
 
+    /// Channel moves and batch-axis changes on the data, through `PoolSpec::change_axes`. The
+    /// kernel and bias keep their layout.
+    fn change_axes(
+        &self,
+        model: &TypedModel,
+        node: &TypedNode,
+        io: InOut,
+        change: &AxisOp,
+    ) -> TractResult<Option<AxisChangeConsequence>> {
+        rule_if!(io == InOut::In(0) || io == InOut::Out(0));
+        let shape = model.outlet_fact(node.inputs[0])?.shape.to_tvec();
+        rule_if_some!(pool_spec = self.pool_spec.change_axes(&shape, change)?);
+        let op = Deconv { pool_spec, ..self.clone() };
+        Ok(Some(AxisChangeConsequence::substitute(op).wire_in(0, change).wire_out(0, change)))
+    }
+
     fn codegen(
         &self,
         model: &TypedModel,
         node: &TypedNode,
     ) -> TractResult<Option<TypedModelPatch>> {
+        if model.outlet_fact(node.inputs[0])?.datum_type == DatumType::BF16 {
+            let f32_op = Deconv {
+                compute_dt: Some(f32::datum_type()),
+                out_dt: f32::datum_type(),
+                ..self.clone()
+            };
+            return crate::ops::cast::wire_bf16_through_f32(model, node, f32_op, &[]).map(Some);
+        }
         let mut patch = TypedModelPatch::default();
         let inputs = patch.taps(model, &node.inputs)?;
         let output = self
@@ -278,4 +336,58 @@ impl TypedOp for Deconv {
     }
 
     as_op!();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ops::cnn::PaddingSpec;
+    use crate::ops::nn::DataFormat;
+
+    #[test]
+    fn channel_move_folds_into_deconv() -> TractResult<()> {
+        let pool_spec = PoolSpec::new(
+            DataFormat::NCHW,
+            tvec![3, 3],
+            PaddingSpec::Valid,
+            None,
+            Some(tvec![2, 2]),
+            3,
+            2,
+        );
+        let op = Deconv::with_default_compute(
+            pool_spec,
+            KernelFormat::OIHW,
+            tvec![0, 0],
+            1,
+            f32::datum_type(),
+        );
+        let mut model = TypedModel::default();
+        let x = model.add_source("x", f32::fact([1, 4, 5, 3]))?;
+        let nchw = model.wire_node("to_nchw", AxisOp::Move(3, 1), &[x])?[0];
+        let kernel = Tensor::from_shape(
+            &[2, 3, 3, 3],
+            &(0..54).map(|i| ((i * 5) % 7) as f32 - 3.0).collect::<Vec<_>>(),
+        )?;
+        let kernel = model.add_const("kernel", kernel)?;
+        let bias = model.add_const("bias", tensor1(&[0.5f32, -1.0]))?;
+        let deconv = model.wire_node("deconv", op, &[nchw, kernel, bias])?;
+        let out = model.wire_node("to_nhwc", AxisOp::Move(1, 3), &deconv)?;
+        model.select_output_outlets(&out)?;
+        let input = Tensor::from_shape(
+            &[1, 4, 5, 3],
+            &(0..60).map(|i| (i % 9) as f32 - 4.0).collect::<Vec<_>>(),
+        )?;
+        let reference = model.clone().into_runnable()?.run(tvec!(input.clone().into_tvalue()))?;
+        let decluttered = model.into_decluttered()?;
+        ensure!(!decluttered.nodes().iter().any(|n| n.op_is::<AxisOp>()), "{decluttered}");
+        let formats: Vec<_> = decluttered
+            .nodes()
+            .iter()
+            .filter_map(|n| n.op_as::<Deconv>().map(|d| d.pool_spec.data_format))
+            .collect();
+        ensure!(formats == [DataFormat::NHWC], "{decluttered}");
+        let found = decluttered.into_runnable()?.run(tvec!(input.into_tvalue()))?;
+        found[0].close_enough(&reference[0], Approximation::Exact)
+    }
 }

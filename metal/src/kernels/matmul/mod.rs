@@ -4,11 +4,12 @@ pub mod mfa;
 mod mlx_gemm;
 pub mod mlx_sdpa;
 mod mpp;
+pub mod ring;
 
 pub use basic::BasicMatMul;
 pub(crate) use ggml_gemm::dispatch_router_scores;
 pub use ggml_gemm::{
-    GgmlGemm, RoutedQ40InputMode, RoutedSwigluAct, dispatch_routed_f32, dispatch_routed_swiglu_f32,
+    GgmlGemm, RoutedInputMode, RoutedSwigluAct, dispatch_routed_f32, dispatch_routed_swiglu_f32,
     eval_routed_f32, routed_pair_supported, routed_weights_supported,
 };
 pub use mfa::MfaGemm;
@@ -39,8 +40,13 @@ pub enum MetalGemmImplKind {
 /// list of the [`GpuWeightFormat`]s they have kernels for.
 pub fn ggml_quant(format: &dyn BlockQuant) -> Option<GpuWeightFormat> {
     match GpuWeightFormat::of_block_quant(format)? {
-        format @ (GpuWeightFormat::Q40 | GpuWeightFormat::Q20T) => Some(format),
-        GpuWeightFormat::F16 | GpuWeightFormat::F32 => None,
+        format @ (GpuWeightFormat::Q40
+        | GpuWeightFormat::Q20T
+        | GpuWeightFormat::Q80
+        | GpuWeightFormat::Q4K
+        | GpuWeightFormat::Q6K
+        | GpuWeightFormat::Q5K) => Some(format),
+        GpuWeightFormat::F16 | GpuWeightFormat::BF16 | GpuWeightFormat::F32 => None,
     }
 }
 
@@ -243,7 +249,7 @@ pub trait GemmKernel:
     }
 
     fn output_dt(&self, a_dt: DatumType, b_dt: DatumType) -> TractResult<DatumType> {
-        ensure!([DatumType::F16, DatumType::F32].contains(&a_dt));
+        ensure!([DatumType::F16, DatumType::F32, DatumType::BF16].contains(&a_dt));
         ensure!(a_dt == b_dt);
         Ok(a_dt)
     }
@@ -301,7 +307,7 @@ impl<M: GemmKernel> GemmImpl<M> {
         b_dt: DatumType,
     ) -> TractResult<TVec<TypedFact>> {
         let out_dt = self.matmul.output_dt(a_dt, b_dt)?;
-        ensure!([DatumType::F16, DatumType::F32].contains(&out_dt));
+        ensure!([DatumType::F16, DatumType::F32, DatumType::BF16].contains(&out_dt));
         Ok(tvec!(out_dt.fact(shape)))
     }
 
@@ -333,13 +339,13 @@ impl<M: GemmKernel> GemmImpl<M> {
     ) -> TractResult<()> {
         let _retained = stream.retain_for_dispatch(&[a, b, c]);
 
-        let quant_b = match b {
-            DeviceTensor::Owned(t) => t
-                .exotic_fact()
-                .and_then(|of| of.downcast_ref::<BlockQuantFact>())
-                .and_then(|bqf| ggml_quant(&*bqf.format)),
-            DeviceTensor::View(_) => None,
+        let exotic = match b {
+            DeviceTensor::Owned(t) => t.exotic_fact(),
+            DeviceTensor::View(t) => t.exotic_fact(),
         };
+        let quant_b = exotic
+            .and_then(|of| of.downcast_ref::<BlockQuantFact>())
+            .and_then(|bqf| ggml_quant(&*bqf.format));
         // For block-quant weights the tensor shape already carries the full logical
         // dimensions [batch, n, k].  No need to chain with the fact shape.
         let b_shape = b.shape().to_vec();
@@ -415,7 +421,9 @@ mod tests {
     use proptest::prelude::*;
     use tract_core::ops::einsum::prefix_matmul::PrefixMatMul;
     use tract_core::tract_data::itertools::Itertools;
-    use tract_core::tract_linalg::block_quant::{BlockQuant, BlockQuantStorage, Q4_0};
+    use tract_core::tract_linalg::block_quant::{
+        BlockQuant, BlockQuantStorage, Q4_0, Q4_K, Q5_K, Q6_K, Q8_0,
+    };
     use tract_gpu::tensor::IntoDevice;
 
     pub(crate) fn run_mmm_test_case<K: GemmKernel>(
@@ -460,6 +468,13 @@ mod tests {
                 )?
             };
 
+            if a_dt == DatumType::BF16 {
+                a = a.cast_to_dt(DatumType::BF16)?.into_owned();
+            }
+            if b_dt == DatumType::BF16 {
+                b = b.cast_to_dt(DatumType::BF16)?.into_owned();
+            }
+
             let metal_output = GemmImpl::<K>::new(transpose_a, transpose_b).eval(
                 stream,
                 &a.clone().into_device()?,
@@ -470,8 +485,7 @@ mod tests {
                 transpose_a,
                 transpose_b,
                 transpose_c: false,
-                quantize_output: None,
-                operating_dt: Some(DatumType::F32),
+                compute_dt: Some(DatumType::F32),
             };
 
             // Compare to full precision
@@ -892,10 +906,26 @@ mod tests {
         }
 
         #[test]
+        fn mmm_mlx_prop_bf16(pb in any::<MmmProblem<MlxGemm, bf16>>()) {
+            if crate::metal_supports_bf16() {
+                let output = pb.run().unwrap();
+                prop_assert!(output.close_enough(&pb.reference().unwrap(), Approximation::VeryApproximate).is_ok())
+            }
+        }
+
+        #[test]
+        fn mmm_mpp_prop_bf16(pb in any::<MmmProblem<MppGemm, bf16>>()) {
+            if crate::metal_supports_bf16() && MppGemm::is_available() {
+                let output = pb.run().unwrap();
+                prop_assert!(output.close_enough(&pb.reference().unwrap(), Approximation::VeryApproximate).is_ok())
+            }
+        }
+
+        #[test]
         fn mmm_ggml_prop_f32(pb in <MmmProblem<GgmlGemm, f32>>::arbitrary_with(
             MmmProblemParams {
                 force_k_as_inner_axis: true,
-                q4_0_weights: false,
+                weights_format: None,
             }
         )) {
             let output = pb.run().unwrap();
@@ -906,7 +936,7 @@ mod tests {
         fn mmm_ggml_prop_f16(pb in <MmmProblem<GgmlGemm, f16>>::arbitrary_with(
             MmmProblemParams {
                 force_k_as_inner_axis: true,
-                q4_0_weights: false,
+                weights_format: None,
             }
         )) {
             let output = pb.run().unwrap();
@@ -917,7 +947,7 @@ mod tests {
         fn mmm_ggml_prop_q4(pb in <MmmProblem<GgmlGemm, f32>>::arbitrary_with(
             MmmProblemParams {
                 force_k_as_inner_axis: true,
-                q4_0_weights: true,
+                weights_format: Some(&Q4_0),
             }
         )) {
             let output = pb.run().unwrap();
@@ -928,7 +958,95 @@ mod tests {
         fn mmm_ggml_prop_q4_f16(pb in <MmmProblem<GgmlGemm, f16>>::arbitrary_with(
             MmmProblemParams {
                 force_k_as_inner_axis: true,
-                q4_0_weights: true,
+                weights_format: Some(&Q4_0),
+            }
+        )) {
+            let output = pb.run().unwrap();
+            prop_assert!(output.close_enough(&pb.reference().unwrap(), Approximation::VeryApproximate).is_ok())
+        }
+
+        #[test]
+        fn mmm_ggml_prop_q8_0(pb in <MmmProblem<GgmlGemm, f32>>::arbitrary_with(
+            MmmProblemParams {
+                force_k_as_inner_axis: true,
+                weights_format: Some(&Q8_0),
+            }
+        )) {
+            let output = pb.run().unwrap();
+            prop_assert!(output.close_enough(&pb.reference().unwrap(), Approximation::Approximate).is_ok())
+        }
+
+        #[test]
+        fn mmm_ggml_prop_q8_0_f16(pb in <MmmProblem<GgmlGemm, f16>>::arbitrary_with(
+            MmmProblemParams {
+                force_k_as_inner_axis: true,
+                weights_format: Some(&Q8_0),
+            }
+        )) {
+            let output = pb.run().unwrap();
+            prop_assert!(output.close_enough(&pb.reference().unwrap(), Approximation::VeryApproximate).is_ok())
+        }
+
+        #[test]
+        fn mmm_ggml_prop_q4_k(pb in <MmmProblem<GgmlGemm, f32>>::arbitrary_with(
+            MmmProblemParams {
+                force_k_as_inner_axis: true,
+                weights_format: Some(&Q4_K),
+            }
+        )) {
+            let output = pb.run().unwrap();
+            prop_assert!(output.close_enough(&pb.reference().unwrap(), Approximation::Approximate).is_ok())
+        }
+
+        #[test]
+        fn mmm_ggml_prop_q4_k_f16(pb in <MmmProblem<GgmlGemm, f16>>::arbitrary_with(
+            MmmProblemParams {
+                force_k_as_inner_axis: true,
+                weights_format: Some(&Q4_K),
+            }
+        )) {
+            let output = pb.run().unwrap();
+            prop_assert!(output.close_enough(&pb.reference().unwrap(), Approximation::VeryApproximate).is_ok())
+        }
+
+        #[test]
+        fn mmm_ggml_prop_q6_k(pb in <MmmProblem<GgmlGemm, f32>>::arbitrary_with(
+            MmmProblemParams {
+                force_k_as_inner_axis: true,
+                weights_format: Some(&Q6_K),
+            }
+        )) {
+            let output = pb.run().unwrap();
+            prop_assert!(output.close_enough(&pb.reference().unwrap(), Approximation::Approximate).is_ok())
+        }
+
+        #[test]
+        fn mmm_ggml_prop_q6_k_f16(pb in <MmmProblem<GgmlGemm, f16>>::arbitrary_with(
+            MmmProblemParams {
+                force_k_as_inner_axis: true,
+                weights_format: Some(&Q6_K),
+            }
+        )) {
+            let output = pb.run().unwrap();
+            prop_assert!(output.close_enough(&pb.reference().unwrap(), Approximation::VeryApproximate).is_ok())
+        }
+
+        #[test]
+        fn mmm_ggml_prop_q5_k(pb in <MmmProblem<GgmlGemm, f32>>::arbitrary_with(
+            MmmProblemParams {
+                force_k_as_inner_axis: true,
+                weights_format: Some(&Q5_K),
+            }
+        )) {
+            let output = pb.run().unwrap();
+            prop_assert!(output.close_enough(&pb.reference().unwrap(), Approximation::Approximate).is_ok())
+        }
+
+        #[test]
+        fn mmm_ggml_prop_q5_k_f16(pb in <MmmProblem<GgmlGemm, f16>>::arbitrary_with(
+            MmmProblemParams {
+                force_k_as_inner_axis: true,
+                weights_format: Some(&Q5_K),
             }
         )) {
             let output = pb.run().unwrap();
@@ -936,10 +1054,39 @@ mod tests {
         }
     }
 
+    /// Block-quantized GEMVs (n = 1), GEMMs (n > 8) and a tile taller than 64 rows, over
+    /// several batches.
+    #[test]
+    fn mmm_ggml_block_quant_edges() -> TractResult<()> {
+        let formats: [&'static dyn BlockQuant; 5] = [&Q4_0, &Q8_0, &Q4_K, &Q6_K, &Q5_K];
+        for format in formats {
+            let k = format.block_len() * 3;
+            for (b, m, n) in [(1, 1, 1), (2, 1, 37), (1, 9, 37), (1, 130, 128), (3, 17, 5)] {
+                let data = |len: usize| (0..len).map(|i| (i % 7) as f32 / 7.0).collect_vec();
+                let pb = MmmProblem::<GgmlGemm, f32> {
+                    b,
+                    m,
+                    k,
+                    n,
+                    lhs: data(b * m * k),
+                    transpose_lhs: false,
+                    rhs: data(b * n * k),
+                    transpose_rhs: true,
+                    weights_format: Some(format),
+                    _phantom: std::marker::PhantomData,
+                };
+                pb.run()?
+                    .close_enough(&pb.reference()?, Approximation::Approximate)
+                    .with_context(|| format!("{format:?} b={b} m={m} k={k} n={n}"))?;
+            }
+        }
+        Ok(())
+    }
+
     #[derive(Default, Debug, Clone)]
     pub struct MmmProblemParams {
         pub force_k_as_inner_axis: bool,
-        pub q4_0_weights: bool,
+        pub weights_format: Option<&'static dyn BlockQuant>,
     }
 
     #[derive(Debug)]
@@ -956,7 +1103,7 @@ mod tests {
         pub transpose_lhs: bool,
         pub rhs: Vec<F>,
         pub transpose_rhs: bool,
-        pub q4_0: bool,
+        pub weights_format: Option<&'static dyn BlockQuant>,
         pub _phantom: std::marker::PhantomData<K>,
     }
 
@@ -972,8 +1119,8 @@ mod tests {
         fn arbitrary_with(params: MmmProblemParams) -> Self::Strategy {
             (1usize..4, 1usize..128, 1usize..256, 1usize..128)
                 .prop_flat_map(move |(b, m, mut k, n)| {
-                    if params.q4_0_weights {
-                        k = k.div_ceil(32) * 32
+                    if let Some(format) = params.weights_format {
+                        k = k.next_multiple_of(format.block_len())
                     };
 
                     let lhs_len = b * m * k;
@@ -1003,12 +1150,37 @@ mod tests {
                         transpose_lhs,
                         rhs,
                         transpose_rhs,
-                        q4_0: params.q4_0_weights,
+                        weights_format: params.weights_format,
                         _phantom: std::marker::PhantomData,
                     }
                 })
                 .boxed()
         }
+    }
+
+    /// Batched `lhs · rhs`, each dot product summed sequentially in f16: the golden of a kernel
+    /// that accumulates in f16. `PrefixMatMul::eval` accumulates f16 in f32.
+    fn f16_summed_matmul(
+        lhs: &Tensor,
+        rhs: &Tensor,
+        transpose_lhs: bool,
+        transpose_rhs: bool,
+    ) -> TractResult<Tensor> {
+        let lhs = lhs.cast_to::<f16>()?;
+        let rhs = rhs.cast_to::<f16>()?;
+        let lhs = lhs.to_plain_array_view::<f16>()?.into_dimensionality::<tract_ndarray::Ix3>()?;
+        let rhs = rhs.to_plain_array_view::<f16>()?.into_dimensionality::<tract_ndarray::Ix3>()?;
+        let products = lhs
+            .outer_iter()
+            .zip(rhs.outer_iter())
+            .map(|(a, b)| {
+                let a = if transpose_lhs { a.reversed_axes() } else { a };
+                let b = if transpose_rhs { b.reversed_axes() } else { b };
+                a.dot(&b)
+            })
+            .collect::<Vec<_>>();
+        let views = products.iter().map(|p| p.view()).collect::<Vec<_>>();
+        Ok(tract_ndarray::stack(tract_ndarray::Axis(0), &views)?.into_tensor())
     }
 
     impl<K, F> MmmProblem<K, F>
@@ -1018,18 +1190,6 @@ mod tests {
         f32: AsPrimitive<F>,
     {
         pub fn reference(&self) -> TractResult<Tensor> {
-            let matmul = PrefixMatMul {
-                transpose_a: self.transpose_lhs,
-                transpose_b: self.transpose_rhs,
-                transpose_c: false,
-                quantize_output: None,
-                // Accumulate the golden in each kernel's own accumulation precision. GGML/MLX
-                // accumulate in f32, so a f16 reference accumulator would be noisier than the
-                // kernel it checks and flag spurious mismatches at large k; MFA's GEMM instead
-                // accumulates in the operand dtype.
-                operating_dt: Some(K::accumulator_dt(F::datum_type())),
-            };
-
             let lhs_tensor = if self.transpose_lhs {
                 Tensor::from_shape(&[self.b, self.k, self.m], &self.lhs)?
             } else {
@@ -1041,8 +1201,25 @@ mod tests {
                 Tensor::from_shape(&[self.b, self.k, self.n], &self.rhs)?
             };
 
-            if self.q4_0 {
-                rhs_tensor = Q4_0.simulate_precision_loss(rhs_tensor, 2)?
+            if let Some(format) = self.weights_format {
+                rhs_tensor = format.simulate_precision_loss(rhs_tensor, 2)?
+            };
+            // The golden accumulates in each kernel's own precision: GGML and MLX accumulate in
+            // f32, MFA's GEMM in the operand type.
+            let acc_dt = K::accumulator_dt(F::datum_type());
+            if acc_dt == DatumType::F16 {
+                return f16_summed_matmul(
+                    &lhs_tensor,
+                    &rhs_tensor,
+                    self.transpose_lhs,
+                    self.transpose_rhs,
+                );
+            }
+            let matmul = PrefixMatMul {
+                transpose_a: self.transpose_lhs,
+                transpose_b: self.transpose_rhs,
+                transpose_c: false,
+                compute_dt: Some(acc_dt),
             };
             let output = matmul.eval(
                 &EvalContext::out_of_plan(),
@@ -1060,10 +1237,8 @@ mod tests {
                     Tensor::from_shape(&[self.b, self.m, self.k], &self.lhs)?.into_device()?
                 };
                 let rhs = if self.transpose_rhs {
-                    if !self.q4_0 {
-                        Tensor::from_shape(&[self.b, self.n, self.k], &self.rhs)?
-                    } else {
-                        let b_quant = Q4_0.quant_f32(
+                    if let Some(format) = self.weights_format {
+                        let b_quant = format.quant_f32(
                             &self
                                 .rhs
                                 .clone()
@@ -1073,12 +1248,14 @@ mod tests {
                         )?;
 
                         BlockQuantStorage::new(
-                            Box::new(Q4_0),
+                            tract_core::dyn_clone::clone_box(format),
                             self.b * self.n,
                             self.k,
                             Arc::new(b_quant),
                         )?
                         .into_tensor_with_shape(f32::datum_type(), &[self.b, self.n, self.k])
+                    } else {
+                        Tensor::from_shape(&[self.b, self.n, self.k], &self.rhs)?
                     }
                 } else {
                     Tensor::from_shape(&[self.b, self.k, self.n], &self.rhs)?

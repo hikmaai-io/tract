@@ -1,9 +1,10 @@
-//! Experimental subgroup GEMV and subgroup-matrix GEMM.
+//! Subgroup GEMV and subgroup-matrix GEMM.
 //!
-//! `TRACT_WGPU_SUBGROUPS` defaults off. The device is created once, so the
-//! feature is requested only when the knob is already on at that moment.
-//! Dispatch reads the knob again and will not use the kernel when a later
-//! scope turns it off.
+//! On by default; `TRACT_DISABLE_WGPU_SUBGROUPS` turns them off. The device is
+//! created once, so the feature is requested only when the disable knob is off
+//! at that moment. Dispatch reads the knob again and will not use the kernel
+//! when a later scope turns it off. Lane-parallel `gemv_kc` / `gemv_small`
+//! still take m=1 products they own.
 //!
 //! Sizes and tiles come from the adapter. Chrome 158 on this Mac advertises
 //! `subgroups` and `subgroup-size-control` at 32/32 and does not advertise
@@ -16,6 +17,10 @@
 //! `enable chromium_experimental_subgroup_matrix;`. Naga 30 rejects
 //! `enable subgroups;`, so the native shader uses `enable wgpu_cooperative_matrix;`
 //! and only the square `coop_mat8x8` / `coop_mat16x16` tiles Naga can parse.
+//! An f16 product uses the device's mixed tile when that store can keep the
+//! f32 accumulator. Dawn has no extract from an f32 result matrix into an f16
+//! buffer, so its matrix path keeps the f16 tile and only behind
+//! `TRACT_WGPU_ALLOW_F16_ACCUMULATION`.
 //! The matrix tile runs only when the subgroup size is one value. Equal
 //! adapter bounds are that value. A range is probed: one workgroup writes
 //! `subgroup_size`, and a single power of two inside the range becomes the
@@ -36,7 +41,7 @@ use tract_core::internal::*;
 use tract_gpu::tensor::DeviceTensor;
 
 use crate::context::WgpuQueue;
-use crate::kernels::TRACT_WGPU_SUBGROUPS;
+use crate::kernels::TRACT_DISABLE_WGPU_SUBGROUPS;
 use crate::kernels::matmul::Transposes;
 use crate::kernels::shaders::{
     AT8, ChainStep, EntryPoint, GRID_LIMIT, LayoutKind, ShaderDtype, binary_ops_wgsl,
@@ -68,6 +73,8 @@ pub struct SubgroupCaps {
     pub matrix: bool,
     pub f32_tile: Option<MatrixTile>,
     pub f16_tile: Option<MatrixTile>,
+    /// Tile that multiplies `f16` operands into an `f32` accumulator.
+    pub f16_mixed_tile: Option<MatrixTile>,
     /// Subgroup size the kernels actually use. `min == max`, or the one size
     /// a probe observed. Zero when the size is still a range.
     pub fixed_size: u32,
@@ -122,6 +129,17 @@ pub(crate) fn chosen_subgroup(caps: &SubgroupCaps) -> Option<SubgroupChoice> {
     Some(SubgroupChoice { size: max, pin: false, varying: true })
 }
 
+/// Subgroup size for an 8×8 cooperative matrix. The store walks the matrix
+/// with one column per eight lanes, so the size has to be 8, 16, 32, or 64,
+/// and fixed: a varying size never reaches the matrix op.
+pub(crate) fn matrix_subgroup(caps: &SubgroupCaps) -> Option<u32> {
+    let choice = chosen_subgroup(caps)?;
+    if choice.varying || choice.pin {
+        return None;
+    }
+    matches!(choice.size, 8 | 16 | 32 | 64).then_some(choice.size)
+}
+
 /// Columns one GEMV workgroup owns. The product with the subgroup size stays
 /// inside 256 and inside the device's workgroup limit.
 pub(crate) fn gemv_cols(subgroup: u32, max_invocations: u32, max_x: u32) -> Option<u32> {
@@ -150,6 +168,21 @@ fn larger_tile(candidate: MatrixTile, best: Option<MatrixTile>) -> Option<Matrix
             }
         }
     }
+}
+
+/// The 8x8 tile that multiplies `f16` operands into an `f32` accumulator.
+pub(crate) fn pick_native_mixed_tile(
+    props: &[wgpu::CooperativeMatrixProperties],
+) -> Option<MatrixTile> {
+    props
+        .iter()
+        .find(|p| {
+            !p.saturating_accumulation
+                && p.ab_type == wgpu::CooperativeScalarType::F16
+                && p.cr_type == wgpu::CooperativeScalarType::F32
+                && (p.m_size, p.n_size, p.k_size) == (8, 8, 8)
+        })
+        .map(|p| MatrixTile { m: p.m_size, n: p.n_size, k: p.k_size })
 }
 
 /// Largest square 8 or 16 tile whose inputs and result share `scalar`,
@@ -228,6 +261,7 @@ pub fn caps_from_native(
         caps.f32_tile = pick_native_tile(&props, wgpu::CooperativeScalarType::F32);
         if shader_f16 {
             caps.f16_tile = pick_native_tile(&props, wgpu::CooperativeScalarType::F16);
+            caps.f16_mixed_tile = pick_native_mixed_tile(&props);
         }
     }
     caps
@@ -573,14 +607,47 @@ struct GemvPlan {
     cols: u32,
     pin: bool,
     varying: bool,
+    bias: bool,
 }
 
 struct MatrixPlan {
     tile: MatrixTile,
+    /// Component type of the hardware accumulator. `f32` for a mixed f16 tile.
+    acc: ShaderDtype,
     size: u32,
     pin: bool,
     major: [AxisMajor; 3],
     block: OutputBlock,
+}
+
+/// Hardware tile and the type it accumulates in. An f16 product takes the
+/// mixed tile (f16 operands, f32 accumulator) when the device lists one and
+/// this backend can write that accumulator back to an f16 buffer. Dawn cannot
+/// extract an f32 result matrix, so it keeps the matching f16 tile, and only
+/// when `f16_accumulation` is set.
+pub(crate) fn matrix_operand_tile(
+    caps: &SubgroupCaps,
+    dt: ShaderDtype,
+    f16_accumulation: bool,
+) -> Option<(MatrixTile, ShaderDtype)> {
+    match dt {
+        ShaderDtype::F32 => caps.f32_tile.map(|tile| (tile, ShaderDtype::F32)),
+        ShaderDtype::F16 => f16_matrix_tile(caps, f16_accumulation),
+    }
+}
+
+fn f16_matrix_tile(
+    caps: &SubgroupCaps,
+    f16_accumulation: bool,
+) -> Option<(MatrixTile, ShaderDtype)> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(tile) = caps.f16_mixed_tile {
+        return Some((tile, ShaderDtype::F32));
+    }
+    if !f16_accumulation {
+        return None;
+    }
+    caps.f16_tile.map(|tile| (tile, ShaderDtype::F16))
 }
 
 /// How many hardware tiles one subgroup owns, how the subgroups tile the
@@ -771,23 +838,31 @@ fn cover_block(
     best
 }
 
-fn knob_on(caps: &SubgroupCaps) -> bool {
-    caps.subgroups && TRACT_WGPU_SUBGROUPS.get()
+pub(crate) fn knob_on(caps: &SubgroupCaps) -> bool {
+    caps.subgroups && !TRACT_DISABLE_WGPU_SUBGROUPS.get()
 }
 
-fn limits_of(q: &WgpuQueue) -> (u32, u32) {
+pub(crate) fn limits_of(q: &WgpuQueue) -> (u32, u32) {
     let limits = q.context().device().limits();
     (limits.max_compute_invocations_per_workgroup, limits.max_compute_workgroup_size_x)
 }
 
+/// One-row subgroup GEMV. The epilogue is empty, or one bias add of extra 0.
+/// An activation or any other step is `None`. A residual operand is declined
+/// later, once its layout is known.
 fn gemv_plan(
     caps: &SubgroupCaps,
     max_inv: u32,
     max_x: u32,
     m: usize,
-    epilogue_empty: bool,
+    epilogue: &[ChainStep],
 ) -> Option<GemvPlan> {
-    if !epilogue_empty || m != 1 || !knob_on(caps) {
+    let bias = match epilogue {
+        [] => false,
+        [ChainStep::Binary { op, rhs: 1, .. }] if op == "add" => true,
+        _ => return None,
+    };
+    if m != 1 || !knob_on(caps) {
         return None;
     }
     let choice = chosen_subgroup(caps)?;
@@ -795,13 +870,53 @@ fn gemv_plan(
         if choice.size > max_inv || choice.size > max_x {
             return None;
         }
-        return Some(GemvPlan { size: choice.size, cols: 1, pin: false, varying: true });
+        return Some(GemvPlan { size: choice.size, cols: 1, pin: false, varying: true, bias });
     }
     let cols = gemv_cols(choice.size, max_inv, max_x)?;
-    Some(GemvPlan { size: choice.size, cols, pin: choice.pin, varying: false })
+    Some(GemvPlan { size: choice.size, cols, pin: choice.pin, varying: false, bias })
 }
 
-fn stride_pair(tensor: &DeviceTensor, transpose: bool) -> (isize, isize) {
+/// Shapes the Apple-tuned `matmul_gemv_small` kernel owns. Subgroup GEMV must
+/// not take them; the lane-parallel path is the measured winner there.
+#[allow(clippy::too_many_arguments)]
+fn gemv_small_shape(
+    dt: ShaderDtype,
+    m: usize,
+    k: usize,
+    n: usize,
+    prefix: usize,
+    a: &DeviceTensor,
+    b: &DeviceTensor,
+    output: &DeviceTensor,
+    t: Transposes,
+) -> bool {
+    m == 1
+        && dt == ShaderDtype::F16
+        && prefix == 1
+        && matches!((k, n), (480, 120) | (672, 168) | (960, 240))
+        && !t.a
+        && t.b
+        && !t.c
+        && a.strides()[a.rank() - 1] == 1
+        && b.strides()[b.rank() - 1] == 1
+        && b.strides()[b.rank() - 2] == k as isize
+        && output.strides()[output.rank() - 1] == 1
+        && element_offset(a, 0).is_multiple_of(4)
+        && element_offset(b, 0).is_multiple_of(4)
+}
+
+/// Scalar or one value per column. An operand the size of the output is a residual.
+fn column_bias(extras: &[&DeviceTensor], n: usize, output: &DeviceTensor) -> bool {
+    if extras.len() != 1 {
+        return false;
+    }
+    matches!(
+        crate::kernels::matmul::gemm_epilogue_mode(extras[0], n, output),
+        Ok(mode) if mode < 2
+    )
+}
+
+pub(crate) fn stride_pair(tensor: &DeviceTensor, transpose: bool) -> (isize, isize) {
     let rank = tensor.rank();
     let row = tensor.strides()[rank - if transpose { 1 } else { 2 }];
     let col = tensor.strides()[rank - if transpose { 2 } else { 1 }];
@@ -827,15 +942,7 @@ fn matrix_plan(
     if !knob_on(caps) || !caps.matrix {
         return None;
     }
-    let tile = match dt {
-        ShaderDtype::F32 => caps.f32_tile?,
-        ShaderDtype::F16 => {
-            if !f16_accumulation {
-                return None;
-            }
-            caps.f16_tile?
-        }
-    };
+    let (tile, acc) = matrix_operand_tile(caps, dt, f16_accumulation)?;
     let choice = chosen_subgroup(caps)?;
     // Every subgroup participates. Returning the extras before a cooperative
     // op is `UniformityRequirements(COOP_OPS)`.
@@ -878,6 +985,7 @@ fn matrix_plan(
     }
     Some(MatrixPlan {
         tile,
+        acc,
         size: choice.size,
         pin: choice.pin,
         major: [a_major, b_major, o_major],
@@ -885,7 +993,7 @@ fn matrix_plan(
     })
 }
 
-fn enables(dt: ShaderDtype, matrix: bool, pin: bool) -> String {
+pub(crate) fn enables(dt: ShaderDtype, matrix: bool, pin: bool) -> String {
     let mut lines = Vec::new();
     #[cfg(target_arch = "wasm32")]
     {
@@ -910,7 +1018,7 @@ fn enables(dt: ShaderDtype, matrix: bool, pin: bool) -> String {
     if lines.is_empty() { String::new() } else { format!("{}\n", lines.join("\n")) }
 }
 
-fn bindings(dt: ShaderDtype, extras: usize) -> String {
+pub(crate) fn bindings(dt: ShaderDtype, extras: usize, a_type: &str, b_type: &str) -> String {
     let t = dt.wgsl();
     let out_binding = 2 + extras;
     let uniform_binding = 3 + extras;
@@ -945,13 +1053,18 @@ fn bindings(dt: ShaderDtype, extras: usize) -> String {
     mode_extra: vec4<u32>,
 }}
 
-@group(0) @binding(0) var<storage, read> a: array<{t}>;
-@group(0) @binding(1) var<storage, read> b: array<{t}>;
+@group(0) @binding(0) var<storage, read> a: {a_type};
+@group(0) @binding(1) var<storage, read> b: {b_type};
 {extra_bindings}@group(0) @binding({out_binding}) var<storage, read_write> outp: array<{t}>;
 @group(0) @binding({uniform_binding}) var<uniform> params: Params;
 {AT8}
 "#
     )
+}
+
+fn flat_bindings(dt: ShaderDtype, extras: usize) -> String {
+    let flat = format!("array<{}>", dt.wgsl());
+    bindings(dt, extras, &flat, &flat)
 }
 
 const PREFIX_DECODE: &str = r#"    var a_i = params.off_a;
@@ -986,13 +1099,14 @@ pub(crate) fn gemv_shader(
     cols: u32,
     pin: bool,
     varying: bool,
+    bias: bool,
 ) -> String {
     let t = dt.wgsl();
     let suf = dt.suffix();
     let wg = cols * size;
     let attr = pin_attr(pin, size);
     let mut source = enables(dt, false, pin);
-    source.push_str(&bindings(dt, extras));
+    source.push_str(&flat_bindings(dt, extras));
     let sg_param = if varying { ", @builtin(subgroup_size) sg_size: u32" } else { "" };
     source.push_str(&format!(
         "{attr}@compute @workgroup_size({wg}) fn matmul_gemv_sg_{suf}(@builtin(subgroup_invocation_id) lane: u32, @builtin(subgroup_id) sg: u32, @builtin(workgroup_id) wid: vec3<u32>{sg_param}) {{\n"
@@ -1009,6 +1123,13 @@ pub(crate) fn gemv_shader(
 {vary_gate}"#
     ));
     source.push_str(PREFIX_DECODE);
+    let store = if bias {
+        format!(
+            "        let bias = f32(extra0[params.off_extra[0u] + select(0u, col, params.mode_extra[0u] == 1u)]);\n        outp[o_i + col * o_n_s] = {t}(sum + bias);\n"
+        )
+    } else {
+        format!("        outp[o_i + col * o_n_s] = {t}(sum);\n")
+    };
     source.push_str(&format!(
         r#"    let a_k_s = select(at8(params.a_s0, params.a_s1, 7u), at8(params.a_s0, params.a_s1, 6u), params.ta != 0u);
     let b_k_s = select(at8(params.b_s0, params.b_s1, 6u), at8(params.b_s0, params.b_s1, 7u), params.tb != 0u);
@@ -1023,8 +1144,7 @@ pub(crate) fn gemv_shader(
     }}
     let sum = subgroupAdd(acc);
     if (lane == 0u && col < params.n) {{
-        outp[o_i + col * o_n_s] = {t}(sum);
-    }}
+{store}    }}
 }}
 "#
     ));
@@ -1082,6 +1202,8 @@ fn stage_base(sg_m: u32, sg_n: u32, sg_k: u32, span: u32) -> String {
 #[allow(clippy::too_many_arguments)]
 fn matrix_body(
     tile: MatrixTile,
+    ab: &str,
+    cr: &str,
     major: [AxisMajor; 3],
     tm: u32,
     tn: u32,
@@ -1126,6 +1248,11 @@ fn matrix_body(
     strides.push_str(&origin);
     #[cfg(target_arch = "wasm32")]
     {
+        // `subgroupMatrixStore` writes the result component type. There is no
+        // extract, so an f32 accumulator cannot land in the f16 output.
+        if ab != cr {
+            return None;
+        }
         let a_layout = match a_major {
             AxisMajor::Row => "row_major",
             AxisMajor::Col => "col_major",
@@ -1145,20 +1272,20 @@ fn matrix_body(
         for i in 0..tm {
             for j in 0..tn {
                 decls.push_str(&format!(
-                    "    var acc_{i}_{j} = subgroup_matrix_result<{{ty}}, {n}, {m}>();\n"
+                    "    var acc_{i}_{j} = subgroup_matrix_result<{{cr}}, {n}, {m}>();\n"
                 ));
             }
         }
         for i in 0..tm {
             let row = i * m;
             loads.push_str(&format!(
-                "        let a_{i} = subgroupMatrixLoad<subgroup_matrix_left<{{ty}}, {k}, {m}>, {a_layout}>(&a, a_i + (row0 + {row}u) * a_row_s + k0 * a_col_s, {a_stride});\n"
+                "        let a_{i} = subgroupMatrixLoad<subgroup_matrix_left<{{ab}}, {k}, {m}>, {a_layout}>(&a, a_i + (row0 + {row}u) * a_row_s + k0 * a_col_s, {a_stride});\n"
             ));
         }
         for j in 0..tn {
             let col = j * n;
             loads.push_str(&format!(
-                "        let b_{j} = subgroupMatrixLoad<subgroup_matrix_right<{{ty}}, {n}, {k}>, {b_layout}>(&b, b_i + k0 * b_row_s + (col0 + {col}u) * b_col_s, {b_stride});\n"
+                "        let b_{j} = subgroupMatrixLoad<subgroup_matrix_right<{{ab}}, {n}, {k}>, {b_layout}>(&b, b_i + k0 * b_row_s + (col0 + {col}u) * b_col_s, {b_stride});\n"
             ));
         }
         for i in 0..tm {
@@ -1193,6 +1320,9 @@ fn matrix_body(
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
+        if ab != cr && !stage {
+            return None;
+        }
         let name = match (tile.m, tile.n, tile.k) {
             (8, 8, 8) => "coop_mat8x8",
             (16, 16, 16) => "coop_mat16x16",
@@ -1216,19 +1346,19 @@ fn matrix_body(
         let mut stores = String::new();
         for i in 0..tm {
             for j in 0..tn {
-                decls.push_str(&format!("    var acc_{i}_{j} = {name}<{{ty}}, C>();\n"));
+                decls.push_str(&format!("    var acc_{i}_{j} = {name}<{{cr}}, C>();\n"));
             }
         }
         for i in 0..tm {
             let row = i * m;
             loads.push_str(&format!(
-                "        let a_{i} = {a_load}<{name}<{{ty}}, A>>(&a[a_i + (row0 + {row}u) * a_row_s + k0 * a_col_s], {a_stride});\n"
+                "        let a_{i} = {a_load}<{name}<{{ab}}, A>>(&a[a_i + (row0 + {row}u) * a_row_s + k0 * a_col_s], {a_stride});\n"
             ));
         }
         for j in 0..tn {
             let col = j * n;
             loads.push_str(&format!(
-                "        let b_{j} = {b_load}<{name}<{{ty}}, B>>(&b[b_i + k0 * b_row_s + (col0 + {col}u) * b_col_s], {b_stride});\n"
+                "        let b_{j} = {b_load}<{name}<{{ab}}, B>>(&b[b_i + k0 * b_row_s + (col0 + {col}u) * b_col_s], {b_stride});\n"
             ));
         }
         for i in 0..tm {
@@ -1268,6 +1398,7 @@ fn matrix_body(
 /// it: a branch on `subgroup_id` before a cooperative op is rejected.
 fn k_split_reduce(
     dt: ShaderDtype,
+    acc: ShaderDtype,
     epilogue: &[ChainStep],
     rows: u32,
     cols: u32,
@@ -1280,6 +1411,12 @@ fn k_split_reduce(
         .map(|s| format!("f32(stage[{s}u * span + cc * {rows}u + rr])"))
         .collect::<Vec<_>>()
         .join(" + ");
+    let (body, stored) = if acc == dt {
+        (body, "v".to_string())
+    } else {
+        (widen_epilogue(&body), format!("{t}(v)"))
+    };
+    let value = if acc == dt { format!("{t}({sum})") } else { sum };
     format!(
         r#"    workgroupBarrier();
     if (sg == 0u) {{
@@ -1290,26 +1427,45 @@ fn k_split_reduce(
             let row = row0 + rr;
             let col = col0 + cc;
             let oe = o_i - params.off_out + row * o_row_s + col * o_col_s;
-            var v = {t}({sum});
-{body}            outp[o_i + row * o_row_s + col * o_col_s] = v;
+            var v = {value};
+{body}            outp[o_i + row * o_row_s + col * o_col_s] = {stored};
         }}
     }}
 "#
     )
 }
 
+/// Epilogue loads of an f16 operand, evaluated in the f32 accumulator.
+fn widen_epilogue(body: &str) -> String {
+    body.lines()
+        .map(|line| {
+            if line.trim_start().starts_with("let e") {
+                format!("{}\n", line.replacen(" = ", " = f32(", 1).replace("];", "]);"))
+            } else {
+                format!("{line}\n")
+            }
+        })
+        .collect()
+}
+
 fn matrix_epilogue(
     dt: ShaderDtype,
+    acc: ShaderDtype,
     epilogue: &[ChainStep],
     rows: u32,
     cols: u32,
     size: u32,
 ) -> String {
-    if epilogue.is_empty() {
+    if epilogue.is_empty() && acc == dt {
         return String::new();
     }
     let t = dt.wgsl();
     let body = epilogue_body_at(epilogue, "col", "oe");
+    let (value, body, stored) = if acc == dt {
+        (format!("{t}(stage[base + cc * {rows}u + rr])"), body, "v".to_string())
+    } else {
+        (format!("stage[base + cc * {rows}u + rr]"), widen_epilogue(&body), format!("{t}(v)"))
+    };
     format!(
         r#"    workgroupBarrier();
     let span = {rows}u * {cols}u;
@@ -1319,8 +1475,8 @@ fn matrix_epilogue(
         let row = row0 + rr;
         let col = col0 + cc;
         let oe = o_i - params.off_out + row * o_row_s + col * o_col_s;
-        var v = {t}(stage[base + cc * {rows}u + rr]);
-{body}        outp[o_i + row * o_row_s + col * o_col_s] = v;
+        var v = {value};
+{body}        outp[o_i + row * o_row_s + col * o_col_s] = {stored};
     }}
 "#
     )
@@ -1329,6 +1485,7 @@ fn matrix_epilogue(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn matrix_shader(
     dt: ShaderDtype,
+    acc: ShaderDtype,
     epilogue: &[ChainStep],
     extras: usize,
     tile: MatrixTile,
@@ -1343,10 +1500,23 @@ pub(crate) fn matrix_shader(
     unroll: bool,
     k_limit: u32,
 ) -> Option<String> {
-    let stage = !epilogue.is_empty() || sg_k > 1;
-    let body = matrix_body(tile, major, tm, tn, sg_m, sg_n, sg_k, stage, unroll, k_limit)?;
-    let body = body.replace("{ty}", dt.wgsl());
-    if !body.contains(dt.wgsl()) {
+    let stage = !epilogue.is_empty() || sg_k > 1 || acc != dt;
+    let body = matrix_body(
+        tile,
+        dt.wgsl(),
+        acc.wgsl(),
+        major,
+        tm,
+        tn,
+        sg_m,
+        sg_n,
+        sg_k,
+        stage,
+        unroll,
+        k_limit,
+    )?;
+    let body = body.replace("{ab}", dt.wgsl()).replace("{cr}", acc.wgsl());
+    if !body.contains(dt.wgsl()) || !body.contains(acc.wgsl()) {
         return None;
     }
     let threads = size.checked_mul(sg_m)?.checked_mul(sg_n)?.checked_mul(sg_k)?;
@@ -1363,7 +1533,7 @@ pub(crate) fn matrix_shader(
     }
     builtins.push("@builtin(workgroup_id) wid: vec3<u32>");
     let mut source = enables(dt, true, pin);
-    source.push_str(&bindings(dt, extras));
+    source.push_str(&flat_bindings(dt, extras));
     if stage {
         let stage_len = sg_m
             .checked_mul(sg_n)?
@@ -1375,9 +1545,10 @@ pub(crate) fn matrix_shader(
         // The tile is stored here, the bias is applied, and device memory is
         // written once. Reloading the product from device memory was slower
         // than split-K on the biased convs.
-        source.push_str(&format!("var<workgroup> stage: array<{}, {stage_len}>;\n", dt.wgsl()));
-        source.push_str(&unary_ops_wgsl(dt.wgsl()));
-        source.push_str(&binary_ops_wgsl(dt.wgsl()));
+        source.push_str(&format!("var<workgroup> stage: array<{}, {stage_len}>;\n", acc.wgsl()));
+        let ops = if epilogue.is_empty() { dt.wgsl() } else { acc.wgsl() };
+        source.push_str(&unary_ops_wgsl(ops));
+        source.push_str(&binary_ops_wgsl(ops));
     }
     source.push_str(&format!(
         "{attr}@compute @workgroup_size({threads}) fn matmul_sgemm_{suf}({}) {{\n",
@@ -1387,9 +1558,9 @@ pub(crate) fn matrix_shader(
     source.push_str(PREFIX_DECODE);
     source.push_str(&body);
     if sg_k > 1 {
-        source.push_str(&k_split_reduce(dt, epilogue, tile.m * tm, tile.n * tn, size, sg_k));
+        source.push_str(&k_split_reduce(dt, acc, epilogue, tile.m * tm, tile.n * tn, size, sg_k));
     } else {
-        source.push_str(&matrix_epilogue(dt, epilogue, tile.m * tm, tile.n * tn, size));
+        source.push_str(&matrix_epilogue(dt, acc, epilogue, tile.m * tm, tile.n * tn, size));
     }
     source.push_str("}\n");
     Some(source)
@@ -1459,9 +1630,26 @@ pub fn try_dispatch(
     if prefix == 0 || n == 0 || k == 0 {
         return Ok(false);
     }
+    if crate::kernels::coop_gemm::try_dispatch(
+        q,
+        t,
+        epilogue,
+        a,
+        b,
+        extras,
+        output,
+        dt,
+        f16_accumulation,
+        m,
+        k,
+        n,
+        prefix,
+        out_shape,
+    )? {
+        return Ok(true);
+    }
     let caps = *q.context().subgroup_caps();
     let (max_inv, max_x) = limits_of(q);
-    let empty = epilogue.is_empty();
     let layout = LayoutKind::Chain(3 + extras.len() as u8);
     if let Some(plan) =
         matrix_plan(&caps, max_inv, max_x, dt, f16_accumulation, m, k, n, prefix, a, b, output, t)
@@ -1470,52 +1658,32 @@ pub fn try_dispatch(
         // The bound is baked into the shader. A loop on params.k stayed
         // serial in Dawn and lost to split-K there.
         let unroll = k >= 256;
-        let Some(source_main) = matrix_shader(
-            dt,
-            epilogue,
-            extras.len(),
-            plan.tile,
-            plan.size,
-            plan.pin,
-            plan.major,
-            block.tm,
-            block.tn,
-            block.sg_m,
-            block.sg_n,
-            block.sg_k,
-            unroll,
-            k as u32,
-        ) else {
-            return Ok(false);
-        };
-        let source_edge = if block.edge_rows > 0 {
-            let Some(source) = matrix_shader(
+        let source = |tm, tn, sg_m, sg_n, sg_k| {
+            matrix_shader(
                 dt,
+                plan.acc,
                 epilogue,
                 extras.len(),
                 plan.tile,
                 plan.size,
                 plan.pin,
                 plan.major,
-                block.edge_tm,
-                block.edge_tn,
-                block.edge_sg_m,
-                block.edge_sg_n,
-                1,
+                tm,
+                tn,
+                sg_m,
+                sg_n,
+                sg_k,
                 unroll,
                 k as u32,
-            ) else {
-                return Ok(false);
-            };
-            Some(source)
-        } else {
-            None
+            )
+            .expect("a planned block always renders")
         };
         let major = plan.major;
         let pipeline = match q.context().chain_pipeline(
             (
                 "matmul_sgemm",
                 dt,
+                plan.acc,
                 plan.tile.m,
                 plan.tile.n,
                 plan.tile.k,
@@ -1528,7 +1696,7 @@ pub fn try_dispatch(
             ),
             layout,
             EntryPoint::typed("matmul_sgemm", dt),
-            || source_main,
+            || source(block.tm, block.tn, block.sg_m, block.sg_n, block.sg_k),
         ) {
             Ok(pipeline) => pipeline,
             Err(e) => {
@@ -1538,11 +1706,12 @@ pub fn try_dispatch(
                 return Ok(false);
             }
         };
-        let edge_pipeline = if let Some(source_edge) = source_edge {
+        let edge_pipeline = if block.edge_rows > 0 {
             match q.context().chain_pipeline(
                 (
                     "matmul_sgemm",
                     dt,
+                    plan.acc,
                     plan.tile.m,
                     plan.tile.n,
                     plan.tile.k,
@@ -1562,7 +1731,7 @@ pub fn try_dispatch(
                 ),
                 layout,
                 EntryPoint::typed("matmul_sgemm", dt),
-                || source_edge,
+                || source(block.edge_tm, block.edge_tn, block.edge_sg_m, block.edge_sg_n, 1),
             ) {
                 Ok(pipeline) => Some(pipeline),
                 Err(e) => {
@@ -1625,12 +1794,35 @@ pub fn try_dispatch(
         }
         return Ok(true);
     }
-    if let Some(plan) = gemv_plan(&caps, max_inv, max_x, m, empty) {
+    let b_k_stride = b.strides()[b.rank() - if t.b { 1 } else { 2 }];
+    let prefer_lane_gemv = crate::kernels::matmul::gemv_kc_applies(
+        m,
+        k,
+        n,
+        prefix,
+        false,
+        b_k_stride,
+        crate::kernels::matmul::MATMUL_GEMV_KC_MAX_M,
+    ) || gemv_small_shape(dt, m, k, n, prefix, a, b, output, t);
+    if !prefer_lane_gemv && let Some(plan) = gemv_plan(&caps, max_inv, max_x, m, epilogue) {
+        if plan.bias && !column_bias(extras, n, output) {
+            return Ok(false);
+        }
         let pipeline = q.context().chain_pipeline(
-            ("matmul_gemv_sg", dt, plan.size, plan.cols, extras.len()),
+            ("matmul_gemv_sg", dt, plan.size, plan.cols, extras.len(), plan.bias),
             layout,
             EntryPoint::typed("matmul_gemv_sg", dt),
-            || gemv_shader(dt, extras.len(), plan.size, plan.cols, plan.pin, plan.varying),
+            || {
+                gemv_shader(
+                    dt,
+                    extras.len(),
+                    plan.size,
+                    plan.cols,
+                    plan.pin,
+                    plan.varying,
+                    plan.bias,
+                )
+            },
         )?;
         let tiles = prefix * n.div_ceil(plan.cols as usize);
         let x = tiles.min(GRID_LIMIT as usize) as u32;
@@ -1660,10 +1852,10 @@ pub fn try_dispatch(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn dispatch_groups(
+pub(crate) fn dispatch_groups(
     q: &WgpuQueue,
     label: &'static str,
-    pipeline: &std::sync::Arc<wgpu::ComputePipeline>,
+    pipeline: &std::sync::Arc<crate::pipeline::Pipeline>,
     layout: LayoutKind,
     a: &DeviceTensor,
     b: &DeviceTensor,
@@ -1713,6 +1905,14 @@ mod tests {
         assert_eq!(gemv_cols(128, 1024, 1024), Some(2));
         assert_eq!(gemv_cols(4, 256, 256), Some(64));
         assert_eq!(gemv_cols(32, 16, 1024), None);
+        assert_eq!(matrix_subgroup(&caps(32, 32)), Some(32));
+        assert_eq!(matrix_subgroup(&caps(8, 8)), Some(8));
+        assert_eq!(matrix_subgroup(&caps(16, 16)), Some(16));
+        assert_eq!(matrix_subgroup(&caps(64, 64)), Some(64));
+        assert_eq!(matrix_subgroup(&caps(4, 4)), None);
+        assert_eq!(matrix_subgroup(&caps(4, 64)), None);
+        let probed = SubgroupCaps { fixed_size: 8, ..caps(4, 64) };
+        assert_eq!(matrix_subgroup(&probed), Some(8));
         let probed = SubgroupCaps { fixed_size: 32, ..caps(4, 64) };
         assert_eq!(
             chosen_subgroup(&probed),
@@ -1790,6 +1990,7 @@ mod tests {
         );
         let wide = matrix_shader(
             ShaderDtype::F16,
+            ShaderDtype::F16,
             &[],
             0,
             tile,
@@ -1812,6 +2013,7 @@ mod tests {
         assert!(!wide.contains("if (sg"));
         let occupied = matrix_shader(
             ShaderDtype::F16,
+            ShaderDtype::F16,
             &[],
             0,
             tile,
@@ -1833,6 +2035,7 @@ mod tests {
         assert!(occupied.contains("wid.y * 2u + srow"));
         assert!(!occupied.contains("if (sg"));
         let split = matrix_shader(
+            ShaderDtype::F16,
             ShaderDtype::F16,
             &[],
             0,
@@ -1857,6 +2060,7 @@ mod tests {
         assert!(split.contains("f32(stage[0u * span"));
         assert!(!split.contains("let srow"));
         let piped = matrix_shader(
+            ShaderDtype::F16,
             ShaderDtype::F16,
             &[],
             0,
@@ -1944,17 +2148,160 @@ mod tests {
     }
 
     #[test]
+    fn mixed_f16_tile_is_selected_only_when_advertised() {
+        let tile = MatrixTile { m: 8, n: 8, k: 8 };
+        let wide = MatrixTile { m: 16, n: 16, k: 16 };
+        let bare = SubgroupCaps {
+            subgroups: true,
+            matrix: true,
+            min_size: 32,
+            max_size: 32,
+            fixed_size: 32,
+            f32_tile: Some(wide),
+            f16_tile: Some(wide),
+            ..Default::default()
+        };
+        assert_eq!(matrix_operand_tile(&bare, ShaderDtype::F16, false), None);
+        assert_eq!(
+            matrix_operand_tile(&bare, ShaderDtype::F16, true),
+            Some((wide, ShaderDtype::F16))
+        );
+        assert_eq!(
+            matrix_operand_tile(&bare, ShaderDtype::F32, false),
+            Some((wide, ShaderDtype::F32))
+        );
+        let advertised = SubgroupCaps { f16_mixed_tile: Some(tile), ..bare };
+        let selected = matrix_operand_tile(&advertised, ShaderDtype::F16, false);
+        let selected_with_knob = matrix_operand_tile(&advertised, ShaderDtype::F16, true);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            assert_eq!(selected, Some((tile, ShaderDtype::F32)));
+            assert_eq!(selected_with_knob, Some((tile, ShaderDtype::F32)));
+            let source = matrix_shader(
+                ShaderDtype::F16,
+                ShaderDtype::F32,
+                &[],
+                0,
+                tile,
+                32,
+                false,
+                [AxisMajor::Row; 3],
+                2,
+                2,
+                1,
+                1,
+                1,
+                false,
+                0,
+            )
+            .expect("mixed tile shader");
+            assert!(source.contains("coop_mat8x8<f16, A>"));
+            assert!(source.contains("coop_mat8x8<f16, B>"));
+            assert!(source.contains("coop_mat8x8<f32, C>()"));
+            assert!(source.contains("var<workgroup> stage: array<f32"));
+            assert!(source.contains("= f16(v);"));
+            assert!(!source.contains("coop_mat8x8<f16, C>"));
+            assert!(!source.contains("coopStoreT"));
+            let bias = [ChainStep::Binary { op: "add".into(), rhs: 1, swapped: false }];
+            let fused = matrix_shader(
+                ShaderDtype::F16,
+                ShaderDtype::F32,
+                &bias,
+                1,
+                tile,
+                32,
+                false,
+                [AxisMajor::Row; 3],
+                1,
+                2,
+                1,
+                1,
+                1,
+                false,
+                0,
+            )
+            .expect("mixed tile with bias");
+            assert!(fused.contains("let e0 = f32(extra0["));
+            assert!(fused.contains("fn op_add(a: f32, b: f32)"));
+            assert!(fused.contains("= f16(v);"));
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            assert_eq!(selected, None);
+            assert_eq!(selected_with_knob, Some((wide, ShaderDtype::F16)));
+            assert!(
+                matrix_shader(
+                    ShaderDtype::F16,
+                    ShaderDtype::F32,
+                    &[],
+                    0,
+                    tile,
+                    32,
+                    false,
+                    [AxisMajor::Row; 3],
+                    2,
+                    2,
+                    1,
+                    1,
+                    1,
+                    false,
+                    0,
+                )
+                .is_none()
+            );
+        }
+        let no_subgroups = SubgroupCaps { subgroups: false, ..advertised };
+        let no_matrix = SubgroupCaps { matrix: false, ..advertised };
+        let dispatches = |caps: &SubgroupCaps| {
+            knob_on(caps)
+                && caps.matrix
+                && matrix_operand_tile(caps, ShaderDtype::F16, false).is_some()
+        };
+        tract_data::knobs::KnobScope::for_tests([("TRACT_DISABLE_WGPU_SUBGROUPS", "false")])
+            .unwrap()
+            .enter(|| {
+                assert!(!dispatches(&bare));
+                assert!(!dispatches(&no_subgroups));
+                assert!(!dispatches(&no_matrix));
+                #[cfg(not(target_arch = "wasm32"))]
+                assert!(dispatches(&advertised));
+                #[cfg(target_arch = "wasm32")]
+                assert!(!dispatches(&advertised));
+            });
+        tract_data::knobs::KnobScope::for_tests([("TRACT_DISABLE_WGPU_SUBGROUPS", "true")])
+            .unwrap()
+            .enter(|| {
+                assert!(!dispatches(&advertised));
+            });
+    }
+
+    #[test]
     fn shader_dialect_matches_the_backend() {
-        let gemv = gemv_shader(ShaderDtype::F32, 0, 32, 8, false, false);
+        let gemv = gemv_shader(ShaderDtype::F32, 0, 32, 8, false, false, false);
         assert!(gemv.contains("subgroupAdd"));
         assert!(gemv.contains("subgroup_invocation_id"));
         assert!(gemv.contains("@workgroup_size(256)"));
         assert!(!gemv.contains("enable subgroup_size_control;"));
         let tile = MatrixTile { m: 8, n: 8, k: 8 };
         let row = [AxisMajor::Row; 3];
-        let matrix =
-            matrix_shader(ShaderDtype::F32, &[], 0, tile, 32, false, row, 1, 1, 1, 1, 1, false, 0)
-                .expect("8x8 shader");
+        let matrix = matrix_shader(
+            ShaderDtype::F32,
+            ShaderDtype::F32,
+            &[],
+            0,
+            tile,
+            32,
+            false,
+            row,
+            1,
+            1,
+            1,
+            1,
+            1,
+            false,
+            0,
+        )
+        .expect("8x8 shader");
         assert!(!matrix.contains("sgid"));
         assert!(!matrix.contains("subgroup_id"));
         assert!(!matrix.contains("if (sgid != 0u)"));
@@ -1969,7 +2316,7 @@ mod tests {
             );
             assert!(matrix.contains("subgroupMatrixMultiplyAccumulate"));
             assert!(!matrix.contains("wgpu_cooperative_matrix"));
-            let pinned = gemv_shader(ShaderDtype::F16, 0, 32, 8, true, false);
+            let pinned = gemv_shader(ShaderDtype::F16, 0, 32, 8, true, false, false);
             assert!(pinned.contains("enable subgroup_size_control;"));
             assert!(pinned.contains("@subgroup_size(32)"));
             assert!(pinned.contains("enable f16;"));
@@ -1985,13 +2332,14 @@ mod tests {
             assert!(matrix.contains("coopStoreT"));
             assert!(!matrix.contains("enable subgroups;"));
             assert!(!matrix.contains("chromium_experimental"));
-            let varying = gemv_shader(ShaderDtype::F32, 0, 64, 1, false, true);
+            let varying = gemv_shader(ShaderDtype::F32, 0, 64, 1, false, true, false);
             assert!(varying.contains("@builtin(subgroup_size) sg_size"));
             assert!(varying.contains("k += sg_size"));
             assert!(varying.contains("if (sg != 0u) { return; }"));
             assert!(varying.contains("@workgroup_size(64)"));
             assert!(
                 matrix_shader(
+                    ShaderDtype::F32,
                     ShaderDtype::F32,
                     &[],
                     0,
@@ -2010,6 +2358,7 @@ mod tests {
                 .is_none()
             );
             let wide = matrix_shader(
+                ShaderDtype::F16,
                 ShaderDtype::F16,
                 &[],
                 0,
@@ -2040,6 +2389,7 @@ mod tests {
         assert!(!major_fits(AxisMajor::Col, 1, 4, 8, 8));
         let bias = [ChainStep::Binary { op: "add".into(), rhs: 1, swapped: false }];
         let matrix = matrix_shader(
+            ShaderDtype::F16,
             ShaderDtype::F16,
             &bias,
             1,
@@ -2079,13 +2429,110 @@ mod tests {
         }
     }
 
+    /// m = 1 with one bias. The subgroup GEMV is required only when this process
+    /// can already see subgroup caps; otherwise the plan is checked directly.
+    #[test]
+    fn biased_gemv_matches_cpu_when_caps_are_visible() -> TractResult<()> {
+        tract_data::knobs::KnobScope::for_tests([("TRACT_DISABLE_WGPU_SUBGROUPS", "false")])?
+            .enter(|| {
+                let on = caps(32, 32);
+                let bias = [ChainStep::Binary { op: "add".into(), rhs: 1, swapped: false }];
+                assert!(gemv_plan(&on, 1024, 1024, 1, &bias).is_some());
+                assert!(gemv_plan(&on, 1024, 1024, 1, &[]).is_some());
+                assert!(gemv_plan(&on, 1024, 1024, 2, &bias).is_none());
+                let act = [ChainStep::Unary("sigmoid".into())];
+                assert!(gemv_plan(&on, 1024, 1024, 1, &act).is_none());
+                let both = [
+                    ChainStep::Binary { op: "add".into(), rhs: 1, swapped: false },
+                    ChainStep::Unary("sigmoid".into()),
+                ];
+                assert!(gemv_plan(&on, 1024, 1024, 1, &both).is_none());
+                let shader = gemv_shader(ShaderDtype::F32, 1, 32, 8, false, false, true);
+                assert!(shader.contains("lane == 0u"));
+                assert!(shader.contains("sum + bias"));
+                assert!(shader.contains("f32(extra0"));
+                assert!(!shader.contains("op_sigmoid"));
+                let plain = gemv_shader(ShaderDtype::F32, 0, 32, 8, false, false, false);
+                assert!(!plain.contains("sum + bias"));
+                assert!(!plain.contains("extra0"));
+            });
+        if subgroup_gemv_caps_visible() {
+            biased_gemv_matches_cpu()?;
+        }
+        Ok(())
+    }
+
+    fn subgroup_gemv_caps_visible() -> bool {
+        if TRACT_DISABLE_WGPU_SUBGROUPS.get() {
+            return false;
+        }
+        let ctx = crate::wgpu_context();
+        let caps = *ctx.subgroup_caps();
+        if !caps.subgroups {
+            return false;
+        }
+        let limits = ctx.device().limits();
+        let bias = [ChainStep::Binary { op: "add".into(), rhs: 1, swapped: false }];
+        gemv_plan(
+            &caps,
+            limits.max_compute_invocations_per_workgroup,
+            limits.max_compute_workgroup_size_x,
+            1,
+            &bias,
+        )
+        .is_some()
+    }
+
+    fn biased_gemv_matches_cpu() -> TractResult<()> {
+        use tract_core::ops::einsum::prefix_matmul::PrefixMatMul;
+        use tract_core::ops::math::add;
+        let (k, n) = (96usize, 13usize);
+        let op = PrefixMatMul {
+            transpose_a: false,
+            transpose_b: false,
+            transpose_c: false,
+            compute_dt: None,
+        };
+        let mut model = TypedModel::default();
+        let a = model.add_source("a", f32::fact([1, k]))?;
+        let b = model
+            .add_const("b", Tensor::from_shape(&[k, n], &crate::test_utils::fill(1, k * n))?)?;
+        let y = model.wire_node("gemv", op, &[a, b])?[0];
+        let bias_t = model
+            .add_const("bias", Tensor::from_shape(&[1, n], &crate::test_utils::fill(3, n))?)?;
+        let y = model.wire_node("bias_add", add(), &[y, bias_t])?[0];
+        model.select_output_outlets(&[y])?;
+        let fused = crate::test_utils::transformed(model.clone())?;
+        let gemm = fused
+            .nodes()
+            .iter()
+            .find_map(|node| node.op_as::<crate::ops::matmul::WgpuGemm>())
+            .context("biased gemv left the gemm")?;
+        ensure!(
+            gemm.epilogue.len() == 1,
+            "bias should be the gemm epilogue, got {:?}",
+            gemm.epilogue
+        );
+        crate::set_dispatch_capture(true);
+        let _ = crate::take_dispatch_labels();
+        crate::test_utils::gpu_vs_cpu(
+            model,
+            Tensor::from_shape(&[1, k], &crate::test_utils::fill(2, k))?,
+        )?;
+        let labels = crate::take_dispatch_labels();
+        crate::set_dispatch_capture(false);
+        let shown = labels.join(" ");
+        ensure!(labels.contains(&"matmul_gemv_sg"), "biased gemv ran [{shown}]");
+        Ok(())
+    }
+
     /// Numeric check. The device is process-global, so this only runs when
-    /// `TRACT_WGPU_SUBGROUPS=1` is set before the first device is created:
-    /// `TRACT_WGPU_SUBGROUPS=1 cargo test -p tract-wgpu --lib subgroup_kernels_match_cpu -- --test-threads=1`.
+    /// `TRACT_DISABLE_WGPU_SUBGROUPS=0` is set before the first device is created:
+    /// `TRACT_DISABLE_WGPU_SUBGROUPS=0 cargo test -p tract-wgpu --lib subgroup_kernels_match_cpu -- --test-threads=1`.
     #[test]
     fn subgroup_kernels_match_cpu() -> TractResult<()> {
-        if !TRACT_WGPU_SUBGROUPS.get() {
-            eprintln!("subgroup numeric test skipped: TRACT_WGPU_SUBGROUPS is off");
+        if TRACT_DISABLE_WGPU_SUBGROUPS.get() {
+            eprintln!("subgroup numeric test skipped: TRACT_DISABLE_WGPU_SUBGROUPS is on");
             return Ok(());
         }
         if crate::wgpu_context_created() && !crate::wgpu_context().subgroup_caps().subgroups {
@@ -2098,6 +2545,7 @@ mod tests {
         eprintln!("subgroup caps {caps:?}");
         let bias = [ChainStep::Binary { op: "add".into(), rhs: 1, swapped: false }];
         let col_major = matrix_shader(
+            ShaderDtype::F16,
             ShaderDtype::F16,
             &bias,
             1,
@@ -2123,6 +2571,7 @@ mod tests {
         .context("column-major bias shader did not compile")?;
         let k_split = matrix_shader(
             ShaderDtype::F16,
+            ShaderDtype::F16,
             &bias,
             1,
             MatrixTile { m: 8, n: 8, k: 8 },
@@ -2146,7 +2595,7 @@ mod tests {
         )
         .context("k-split shader did not compile")?;
         if !caps.subgroups {
-            bail!("TRACT_WGPU_SUBGROUPS is on but the device has no subgroups: {caps:?}");
+            bail!("TRACT_DISABLE_WGPU_SUBGROUPS is off but the device has no subgroups: {caps:?}");
         }
         let limits = ctx.device().limits();
         if gemv_plan(
@@ -2154,7 +2603,7 @@ mod tests {
             limits.max_compute_invocations_per_workgroup,
             limits.max_compute_workgroup_size_x,
             1,
-            true,
+            &[],
         )
         .is_none()
         {
@@ -2164,8 +2613,7 @@ mod tests {
             transpose_a: false,
             transpose_b: false,
             transpose_c: false,
-            quantize_output: None,
-            operating_dt: None,
+            compute_dt: None,
         };
         let mut model = TypedModel::default();
         let a = model.add_source("a", f32::fact([1, 96]))?;
@@ -2188,6 +2636,7 @@ mod tests {
                     tile.m, tile.n, tile.k, caps.min_size, caps.max_size
                 );
                 let source = matrix_shader(
+                    ShaderDtype::F32,
                     ShaderDtype::F32,
                     &[],
                     0,
@@ -2232,7 +2681,8 @@ mod tests {
     }
 
     /// 48×256×256 takes the same 2×2 four-subgroup block as MODNet 144 and is
-    /// past both gates, so the dispatch is the unrolled `matmul_sgemm`. The
+    /// past both gates, so the dispatch is the unrolled `matmul_sgemm`. Batched,
+    /// because a single product of this layout takes the cooperative GEMM. The
     /// values are an f16 dot plus the bias column.
     fn biased_block_matches_cpu() -> TractResult<()> {
         use tract_gpu::tensor::IntoDevice;
@@ -2249,12 +2699,14 @@ mod tests {
         let a_h = pack(11, k * m);
         let b_h = pack(12, n * k);
         let bias_h = pack(13, n);
-        let a = Tensor::from_shape(&[k, m], &a_h)?.into_device()?;
-        let b = Tensor::from_shape(&[n, k], &b_h)?.into_device()?;
+        let a =
+            Tensor::from_shape(&[2, k, m], &[a_h.clone(), a_h.clone()].concat())?.into_device()?;
+        let b =
+            Tensor::from_shape(&[2, n, k], &[b_h.clone(), b_h.clone()].concat())?.into_device()?;
         let bias = Tensor::from_shape(&[n], &bias_h)?.into_device()?;
         let extras = [&bias];
         let epilogue = [ChainStep::Binary { op: "add".into(), rhs: 1, swapped: false }];
-        let output = DeviceTensor::uninitialized_dt(f16::datum_type(), &[n, m])?;
+        let output = DeviceTensor::uninitialized_dt(f16::datum_type(), &[2, n, m])?;
         crate::set_dispatch_capture(true);
         let _ = crate::take_dispatch_labels();
         crate::kernels::matmul::wgpu_matmul_dispatch(
@@ -2278,7 +2730,10 @@ mod tests {
                     acc += a_h[ki * m + mi] * b_h[ni * k + ki];
                 }
                 acc += bias_h[ni];
-                worst = worst.max((got[ni * m + mi].to_f32() - acc.to_f32()).abs());
+                for batch in 0..2 {
+                    let have = got[(batch * n + ni) * m + mi].to_f32();
+                    worst = worst.max((have - acc.to_f32()).abs());
+                }
             }
         }
         let shown = labels.join(" ");
@@ -2345,8 +2800,7 @@ mod tests {
             transpose_a: true,
             transpose_b: true,
             transpose_c: true,
-            quantize_output: None,
-            operating_dt: None,
+            compute_dt: None,
         };
         let mut y = model.wire_node("mm", op, &[a, b])?[0];
         if bias {

@@ -43,9 +43,9 @@ impl WinogradGeometry {
     pub fn for_conv(conv: &Conv, in_facts: &[&TypedFact]) -> Option<WinogradGeometry> {
         let dt = in_facts[0].datum_type;
         if conv.group != 1
-            || conv.q_params.is_some()
+            || conv.quantized
             || conv.kernel_fmt != KernelFormat::OHWI
-            || !matches!(dt, DatumType::F16 | DatumType::F32)
+            || !crate::transform::is_metal_float(dt)
             || in_facts[1].datum_type != dt
             || !conv.pool_spec.data_format.c_is_last()
             || conv.pool_spec.kernel_shape.as_slice() != [3, 3]
@@ -98,7 +98,8 @@ impl WinogradStage {
         let tname = match dt {
             DatumType::F32 => "f32",
             DatumType::F16 => "f16",
-            _ => bail!("Winograd conv: F32/F16 only, got {dt:?}"),
+            DatumType::BF16 => "bf16",
+            _ => bail!("Winograd conv: F32/F16/BF16 only, got {dt:?}"),
         };
         let stage = match self {
             Self::Weights => "weights",
@@ -169,7 +170,7 @@ mod tests {
             c,
             o,
         );
-        let op = Conv { pool_spec, kernel_fmt: KernelFormat::OIHW, group: 1, q_params: None };
+        let op = Conv::with_default_compute(pool_spec, KernelFormat::OIHW, 1, dt);
         let mut model = TypedModel::default();
         let i = model.add_source("i", dt.fact([1, hw, hw, c]))?;
         let kernel = Tensor::zero_dt(dt, &[o, c, 3, 3])?;
@@ -185,7 +186,10 @@ mod tests {
     /// either way, so the routing they are sized for is checked here.
     #[test]
     fn winograd_takes_large_3x3_convs() -> TractResult<()> {
-        for dt in [DatumType::F16, DatumType::F32] {
+        for dt in [DatumType::F16, DatumType::F32, DatumType::BF16] {
+            if dt == DatumType::BF16 && !crate::metal_supports_bf16() {
+                continue;
+            }
             assert!(routes_through_winograd(dt, 64, 128, 128)?, "{dt:?}");
             assert!(!routes_through_winograd(dt, 12, 128, 128)?, "{dt:?}: too few pixels");
             assert!(!routes_through_winograd(dt, 64, 64, 64)?, "{dt:?}: too few channels");

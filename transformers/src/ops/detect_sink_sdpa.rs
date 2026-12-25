@@ -24,7 +24,8 @@ fn sink_qk_branch(
     rule_if!(fold.op_as::<AxisOp>() == Some(&AxisOp::Reshape(0, groups.clone(), heads.clone())));
     let dot = model.node(fold.inputs[0].node);
     rule_if_some!(op = dot.op_as::<EinSum>());
-    rule_if!(dot.inputs.len() == 2 && op.q_params.is_none() && op.operating_dt == DatumType::F16);
+    rule_if!(dot.inputs.len() == 2 && !op.quantized);
+    rule_if!(op.effective_compute_dt(&model.node_input_facts(dot.id)?)? == DatumType::F16);
     rule_if!(same_axes(&op.axes, "bhgsd,bhgtd->hgst")?);
     let q_fold = model.node(dot.inputs[0].node);
     rule_if!(q_fold.op_as::<AxisOp>() == Some(&AxisOp::Reshape(1, heads.clone(), groups.clone())));
@@ -75,7 +76,8 @@ pub fn detect_sink_sdpa_rule(
     use tract_core::ops::math::{Add, Mul, Sub};
     use tract_core::ops::nn::{Reduce, Reducer, Softmax, SoftmaxKind};
 
-    rule_if!(node.inputs.len() == 2 && pv.q_params.is_none() && pv.operating_dt == DatumType::F16);
+    rule_if!(node.inputs.len() == 2 && !pv.quantized);
+    rule_if!(pv.effective_compute_dt(&model.node_input_facts(node.id)?)? == DatumType::F16);
     rule_if!(same_axes(&pv.axes, "hgsk,bhkd->hgsd")?);
     let fold = model.node(node.inputs[0].node);
     rule_if_some!(AxisOp::Reshape(0, heads, groups) = fold.op_as::<AxisOp>());
@@ -169,8 +171,8 @@ pub fn detect_sink_sdpa_rule(
     )?[0];
     let sdpa = Sdpa {
         scale: Some(tensor0(consts[0].val().cast_to_scalar::<f32>()?)),
-        datum_type: DatumType::F16,
-        acc_datum_type: DatumType::F32,
+        out_dt: DatumType::F16,
+        compute_dt: Some(DatumType::F32),
         is_causal: false,
     };
     let output = patch.wire_node(format!("{name}.sink_sdpa"), sdpa, &[q, k, v, mask, sinks])?[0];

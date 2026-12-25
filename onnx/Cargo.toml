@@ -1,6 +1,6 @@
 [package]
 name = "tract-onnx"
-version = "0.23.11-pre"
+version = "0.23.13-pre"
 authors = ["Mathieu Poumeyrol <kali@zoy.org>"]
 license = "MIT OR Apache-2.0"
 description = "Tiny, no-nonsense, self contained, TensorFlow and ONNX inference"
@@ -21,7 +21,6 @@ maintenance = { status = "actively-developed" }
 bytes.workspace = true
 derive-new.workspace = true
 log.workspace = true
-memmap2.workspace = true
 nom.workspace = true
 nom-language.workspace = true
 num-integer.workspace = true
@@ -34,6 +33,11 @@ tract-hir.workspace = true
 tract-onnx-opl.workspace = true
 tract-extra.workspace = true
 tract-transformers = { workspace = true, optional = true }
+
+# memmap2 calls madvise(); QNX has posix_madvise() instead, so model files are
+# read rather than mapped there. See RazrFalcon/memmap2-rs#182.
+[target.'cfg(not(any(target_os = "qnx", target_os = "nto")))'.dependencies]
+memmap2.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
@@ -61,3 +65,7 @@ default = ["transformers"]
 # those three operators are unknown and tract-transformers is not linked.
 transformers = ["dep:tract-transformers"]
 getrandom-js = ["tract-onnx-opl/getrandom-js"]
+
+# Older rustc, including the 1.91 MSRV CI job, does not know target_os = "qnx".
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("qnx"))'] }
