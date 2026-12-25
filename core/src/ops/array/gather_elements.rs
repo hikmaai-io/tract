@@ -6,6 +6,7 @@ use crate::ops::element_wise::ElementWiseOp;
 use crate::ops::konst::Const;
 use crate::ops::math::Neg;
 use ndarray::*;
+use tract_linalg::multithread::par_chunks_mut;
 
 /// For every coordinate of `indices`, reads `data` at that same coordinate with
 /// `axis` replaced by the index value found there. The output has `indices`'
@@ -38,7 +39,7 @@ impl GatherElements {
         &self,
         data: &ArrayViewD<T>,
         indices: &ArrayViewD<i64>,
-    ) -> TractResult<Option<ArrayD<T>>> {
+    ) -> TractResult<Option<Tensor>> {
         let rank = data.ndim();
         let Some(last_axis) = rank.checked_sub(1) else { return Ok(None) };
         if self.axis != last_axis
@@ -54,26 +55,33 @@ impl GatherElements {
         };
         let row_len = data.shape()[last_axis];
         let gathered_len = indices.shape()[last_axis];
+        let mut output = unsafe { Tensor::uninitialized::<T>(indices.shape())? };
         // A zero gathered length still has leading coordinates to walk, and
         // walking them would be pure waste for an empty output.
-        let rows = if indices.is_empty() { 0 } else { indices.len() / gathered_len };
-        let mut output = Vec::with_capacity(indices.len());
-        for row in 0..rows {
-            let data_row = &data_slice[row * row_len..][..row_len];
-            for &index in &index_slice[row * gathered_len..][..gathered_len] {
-                let resolved = if index < 0 { index + row_len as i64 } else { index };
-                let value = usize::try_from(resolved)
-                    .ok()
-                    .and_then(|resolved| data_row.get(resolved))
-                    .with_context(|| {
-                        format!(
-                            "Invalid GatherElements index {index} in row {row} on axis of len {row_len}"
-                        )
-                    })?;
-                output.push(value.clone());
-            }
+        if !indices.is_empty() {
+            let output = unsafe { output.as_slice_mut_unchecked::<T>() };
+            par_chunks_mut(output, gathered_len, indices.len(), |first_row, chunk| {
+                for (ix, out_row) in chunk.chunks_exact_mut(gathered_len).enumerate() {
+                    let row = first_row + ix;
+                    let data_row = &data_slice[row * row_len..][..row_len];
+                    let index_row = &index_slice[row * gathered_len..][..gathered_len];
+                    for (out, &index) in out_row.iter_mut().zip(index_row) {
+                        let resolved = if index < 0 { index + row_len as i64 } else { index };
+                        *out = usize::try_from(resolved)
+                            .ok()
+                            .and_then(|resolved| data_row.get(resolved))
+                            .with_context(|| {
+                                format!(
+                                    "Invalid GatherElements index {index} in row {row} on axis of len {row_len}"
+                                )
+                            })?
+                            .clone();
+                    }
+                }
+                Ok(())
+            })?;
         }
-        Ok(Some(ArrayD::from_shape_vec(indices.shape(), output)?))
+        Ok(Some(output))
     }
 
     unsafe fn eval_t<T: Datum>(
@@ -83,7 +91,7 @@ impl GatherElements {
     ) -> TractResult<TValue> {
         let data_plain = data.try_as_plain_ram()?;
         let data_view = unsafe { data_plain.to_array_view_unchecked::<T>() };
-        let output = match self.eval_contiguous_last_axis::<T>(&data_view, indices)? {
+        let mut tensor = match self.eval_contiguous_last_axis::<T>(&data_view, indices)? {
             Some(output) => output,
             None => ArrayD::<T>::from_shape_fn(indices.shape(), |mut coords| {
                 let index = indices[&coords];
@@ -91,9 +99,9 @@ impl GatherElements {
                     if index < 0 { index + data_view.shape()[self.axis] as i64 } else { index }
                         as usize;
                 data_view[coords].clone()
-            }),
+            })
+            .into_tensor(),
         };
-        let mut tensor = output.into_tensor();
         unsafe { tensor.set_datum_type(data.datum_type()) };
         Ok(tensor.into_tvalue())
     }
@@ -336,6 +344,23 @@ mod tests {
         assert_eq!(model.outlet_fact(gather.inputs[1])?.datum_type, i64::datum_type());
         let output = model.into_runnable()?.run(tvec!(tensor1(&[1f32, 2., 3.]).into_tvalue()))?;
         assert_eq!(*output[0], tensor1(&[3f32]));
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn last_axis_across_threads_matches_serial() -> TractResult<()> {
+        let data: Vec<f32> = (0..12 * 90 * 50).map(|i| i as f32).collect();
+        let indices: Vec<i64> = (0..12 * 90 * 100).map(|i| i * 7 % 100 - 50).collect();
+        let data = Tensor::from_shape(&[12, 90, 50], &data)?.into_tvalue();
+        let indices = Tensor::from_shape(&[12, 90, 100], &indices)?.into_tvalue();
+        let eval = || {
+            GatherElements::new(2)
+                .eval(&EvalContext::out_of_plan(), tvec!(data.clone(), indices.clone()))
+        };
+        let expected = eval()?;
+        let pool = tract_linalg::multithread::Executor::multithread(4);
+        assert_eq!(tract_linalg::multithread::multithread_tract_scope(pool, eval)?, expected);
         Ok(())
     }
 }
