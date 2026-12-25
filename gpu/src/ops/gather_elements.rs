@@ -1,3 +1,5 @@
+use crate::ops::change_axes::GpuAxisOp;
+use crate::ops::fused_output::{FusedOutputLayout, make_fused_output_for_node};
 use crate::tensor::{DeviceTensor, DeviceTensorExt};
 use derive_new::new;
 use tract_core::internal::*;
@@ -6,8 +8,9 @@ use tract_core::ops::array::GatherElements;
 /// Axes a backend kernel walks.
 pub const MAX_RANK: usize = 6;
 
-/// Reads `data`, for every coordinate of i64 `indices`, at that coordinate with `axis` replaced
-/// by the index found there. Negative indices wrap.
+/// Reads `data`, for every coordinate of `output`, at that coordinate with `axis` replaced by the
+/// index found there in i64 `indices`, which broadcasts to the shape of `output`. Negative indices
+/// wrap. The axes of `output` can be laid out in any order, without gaps.
 pub type DispatchGatherElementsFn = fn(
     axis: usize,
     data: &DeviceTensor,
@@ -19,6 +22,10 @@ pub type DispatchGatherElementsFn = fn(
 #[derive(Clone, new)]
 pub struct GpuGatherElements {
     pub axis: usize,
+    /// The shape the indices broadcast to, when they come without the copies.
+    pub broadcast_indices: Option<ShapeFact>,
+    /// The axis ops that lead from the output of the gather to the layout it is written in.
+    pub out_axis_ops: TVec<GpuAxisOp>,
     pub backend_name: &'static str,
     pub dispatch: DispatchGatherElementsFn,
 }
@@ -33,6 +40,21 @@ impl GpuGatherElements {
     }
 }
 
+impl FusedOutputLayout for GpuGatherElements {
+    fn out_axis_ops(&self) -> &[GpuAxisOp] {
+        &self.out_axis_ops
+    }
+
+    fn with_out_axis_ops(&self, ops: TVec<GpuAxisOp>) -> Box<dyn TypedOp> {
+        Box::new(GpuGatherElements { out_axis_ops: ops, ..self.clone() })
+    }
+
+    /// Every element is found on its own.
+    fn writes_runs(&self) -> bool {
+        false
+    }
+}
+
 impl std::fmt::Debug for GpuGatherElements {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "{}GatherElements", self.backend_name)
@@ -41,7 +63,10 @@ impl std::fmt::Debug for GpuGatherElements {
 
 impl PartialEq for GpuGatherElements {
     fn eq(&self, other: &Self) -> bool {
-        self.backend_name == other.backend_name && self.axis == other.axis
+        self.backend_name == other.backend_name
+            && self.axis == other.axis
+            && self.broadcast_indices == other.broadcast_indices
+            && self.out_axis_ops == other.out_axis_ops
     }
 }
 impl Eq for GpuGatherElements {}
@@ -50,6 +75,8 @@ impl std::hash::Hash for GpuGatherElements {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.backend_name.hash(state);
         self.axis.hash(state);
+        self.broadcast_indices.hash(state);
+        self.out_axis_ops.hash(state);
     }
 }
 
@@ -58,7 +85,14 @@ impl Op for GpuGatherElements {
         format!("{}GatherElements", self.backend_name).into()
     }
     fn info(&self) -> TractResult<Vec<String>> {
-        Ok(vec![format!("axis={}", self.axis)])
+        let mut info = vec![format!("axis={}", self.axis)];
+        if let Some(shape) = &self.broadcast_indices {
+            info.push(format!("indices broadcast to {shape:?}"));
+        }
+        if !self.out_axis_ops.is_empty() {
+            info.push(format!("output written through {:?}", self.out_axis_ops));
+        }
+        Ok(info)
     }
     op_as_typed_op!();
 }
@@ -70,10 +104,14 @@ impl EvalOp for GpuGatherElements {
         let (data, indices) = args_2!(inputs);
         let data = data.to_device_tensor()?;
         let indices = indices.to_device_tensor()?;
-        let output =
-            crate::turn_handler::make_tensor_for_node(ctx, data.datum_type(), indices.shape())?;
+        let shape = match &self.broadcast_indices {
+            Some(shape) => shape.eval_to_usize(ctx.symbols)?.into_owned(),
+            None => indices.shape().into(),
+        };
+        let (view, output) =
+            make_fused_output_for_node(ctx, data.datum_type(), &shape, &self.out_axis_ops)?;
         if output.len() > 0 {
-            (self.dispatch)(self.axis, data, indices, &output)?;
+            (self.dispatch)(self.axis, data, indices, &view)?;
         }
         Ok(tvec!(output.into_tensor().into_tvalue()))
     }
@@ -82,9 +120,43 @@ impl EvalOp for GpuGatherElements {
 impl TypedOp for GpuGatherElements {
     fn output_facts(&self, inputs: &[&TypedFact]) -> TractResult<TVec<TypedFact>> {
         crate::utils::facts_to_device_facts(inputs, |facts| {
-            GatherElements::new(self.axis).output_facts(facts)
+            let indices = match &self.broadcast_indices {
+                Some(shape) => facts[1].datum_type.fact(shape.clone()),
+                None => facts[1].clone(),
+            };
+            let mut outputs = GatherElements::new(self.axis).output_facts(&[facts[0], &indices])?;
+            for op in &self.out_axis_ops {
+                op.inner.change_shape(&mut outputs[0].shape, false)?;
+            }
+            Ok(outputs)
         })
         .with_context(|| format!("Error while computing facts for {:?}", self.name()))
     }
+
+    fn set_symbols(
+        &self,
+        _source: &TypedModel,
+        node: &TypedNode,
+        target: &mut TypedModel,
+        mapping: &HashMap<OutletId, OutletId>,
+        subs: &HashMap<Symbol, TDim>,
+    ) -> TractResult<TVec<OutletId>> {
+        let substitute = |dims: &[TDim]| -> TractResult<TVec<TDim>> {
+            dims.iter().map(|d| d.substitute_all(subs)).collect()
+        };
+        let mut op = self.clone();
+        if let Some(shape) = &self.broadcast_indices {
+            op.broadcast_indices = Some(substitute(shape)?.into());
+        }
+        for axis_op in &mut op.out_axis_ops {
+            if let AxisOp::Reshape(_, from, to) = &mut axis_op.inner {
+                *from = substitute(from)?;
+                *to = substitute(to)?;
+            }
+        }
+        let inputs = node.inputs.iter().map(|i| mapping[i]).collect::<TVec<_>>();
+        target.wire_node(&node.name, op, &inputs)
+    }
+
     as_op!();
 }

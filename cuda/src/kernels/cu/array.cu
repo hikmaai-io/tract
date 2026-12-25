@@ -410,37 +410,56 @@ INSTANTIATE_GATHER_Q4_0(f32, float)
 INSTANTIATE_GATHER_Q4_0(f16, __half)
 INSTANTIATE_GATHER_Q4_0(bf16, __nv_bfloat16)
 
-// GatherElements: output element i copies the element of data at the coordinates
-// of i in `dims`, the shape of the indices, with the gathered axis, which has a
-// stride of 0 there, at index i. Indices wrap and default to 0 as in gather above.
+// GatherElements: the output element at some coordinates copies the element of data
+// at the same ones, but for the gathered axis, which has a stride of 0 in
+// data_stride, where it is at the index found there. An axis the indices are
+// broadcast over has a stride of 0 in index_stride. Indices wrap and default to 0
+// as in gather above.
+//
+// `dims` is the shape of the output in the order it is laid out, padded with ones
+// in front. A block takes a tile of its last two axes: a line of the inputs is
+// then read several times by the same block, even when the output is transposed.
+#define GATHER_ELEMENTS_OUTER_AXIS(ax)                                         \
+    if (dim##ax > 1) {                                                         \
+        const uint32_t rest = outer / (uint32_t)dim##ax;                       \
+        const int64_t coord = outer - rest * (uint32_t)dim##ax;                \
+        src += coord * data_stride##ax;                                        \
+        idx += coord * index_stride##ax;                                       \
+        outer = rest;                                                          \
+    }
+
 #define INSTANTIATE_GATHER_ELEMENTS(name, T)                                   \
     extern "C" __global__ void gather_elements_##name(                         \
-        const T *data, const int64_t *indices, T *output, const int64_t len,   \
+        const T *data, const int64_t *indices, T *output,                      \
         const int64_t axis_len, const int64_t axis_stride, const int64_t dim0, \
         const int64_t dim1, const int64_t dim2, const int64_t dim3,            \
-        const int64_t dim4, const int64_t dim5, const int64_t stride0,         \
-        const int64_t stride1, const int64_t stride2, const int64_t stride3,   \
-        const int64_t stride4, const int64_t stride5) {                        \
-        const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;      \
-        if (i >= len)                                                          \
+        const int64_t dim4, const int64_t dim5, const int64_t data_stride0,    \
+        const int64_t data_stride1, const int64_t data_stride2,                \
+        const int64_t data_stride3, const int64_t data_stride4,                \
+        const int64_t data_stride5, const int64_t index_stride0,               \
+        const int64_t index_stride1, const int64_t index_stride2,              \
+        const int64_t index_stride3, const int64_t index_stride4,              \
+        const int64_t index_stride5) {                                         \
+        const uint32_t cols = (dim5 + blockDim.x - 1) / blockDim.x;            \
+        const uint32_t rows = (dim4 + blockDim.y - 1) / blockDim.y;            \
+        const uint32_t tile = blockIdx.x / cols;                               \
+        uint32_t outer = tile / rows;                                          \
+        const int64_t col = (int64_t)(blockIdx.x % cols) * blockDim.x + threadIdx.x;\
+        const int64_t row = (int64_t)(tile % rows) * blockDim.y + threadIdx.y; \
+        if (col >= dim5 || row >= dim4)                                        \
             return;                                                            \
-        int64_t k = indices[i];                                                \
+        T *dst = output + ((int64_t)outer * dim4 + row) * dim5 + col;          \
+        int64_t src = row * data_stride4 + col * data_stride5;                 \
+        int64_t idx = row * index_stride4 + col * index_stride5;               \
+        GATHER_ELEMENTS_OUTER_AXIS(3)                                          \
+        GATHER_ELEMENTS_OUTER_AXIS(2)                                          \
+        GATHER_ELEMENTS_OUTER_AXIS(1)                                          \
+        src += outer * data_stride0;                                           \
+        idx += outer * index_stride0;                                          \
+        int64_t k = indices[idx];                                              \
         if (k < 0)                                                             \
             k += axis_len;                                                     \
-        if (k < 0 || k >= axis_len) {                                          \
-            output[i] = (T)0;                                                  \
-            return;                                                            \
-        }                                                                      \
-        const int64_t dims[6] = {dim0, dim1, dim2, dim3, dim4, dim5};          \
-        const int64_t strides[6] = {stride0, stride1, stride2,                 \
-                                    stride3, stride4, stride5};                \
-        int64_t src = k * axis_stride;                                         \
-        int64_t rest = i;                                                      \
-        for (int32_t ax = 5; ax >= 0; ax--) {                                  \
-            src += rest % dims[ax] * strides[ax];                              \
-            rest /= dims[ax];                                                  \
-        }                                                                      \
-        output[i] = data[src];                                                 \
+        *dst = (k < 0 || k >= axis_len) ? (T)0 : data[src + k * axis_stride];  \
     }
 
 INSTANTIATE_GATHER_ELEMENTS(f32, float)
