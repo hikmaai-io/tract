@@ -344,11 +344,15 @@ pub fn par_chunks_mut<T: Send>(
         debug_assert!(row_len >= 1 && out.len() % row_len == 0);
         let n_rows = out.len() / row_len;
         // Checked before the executor lock. Hundreds of nodes sit under the threshold.
-        let threshold = current_threading_element_threshold();
-        if n_rows < 2 || (threshold > 0 && total_elems / threshold < 2) {
+        if n_rows < 2 || total_elems < current_threading_element_threshold().saturating_mul(2) {
             return f(0, out);
         }
-        let threads = current_executor_threads().max(1);
+        let executor = current_tract_executor();
+        let threads = executor.threads().max(1);
+        let threshold = current_threading_element_threshold();
+        if total_elems < threshold.saturating_mul(2) {
+            return f(0, out);
+        }
         let n_chunks = total_elems.checked_div(threshold).map_or_else(
             || n_rows.min(threads),
             |work| work.max(threads).min(4 * threads).min(n_rows),
@@ -362,7 +366,7 @@ pub fn par_chunks_mut<T: Send>(
                 .enumerate()
                 .try_for_each(|(i, chunk)| f(i * chunk_rows, chunk))
         };
-        match current_tract_executor() {
+        match executor {
             Executor::MultiThread(pool) if pool.current_num_threads() > 1 => {
                 pool.install(|| run(out))
             }
@@ -398,12 +402,10 @@ pub enum BShare {
 ///
 /// `a` is `a.len() / period` blocks of `period` elements; `share` says how `b`
 /// lines up with those blocks. Serially it is a single kernel call over all of `a`, which matches the
-/// [`BinFn`] contract under both shares. A parallel split hands each call one
-/// piece of one block, cut on `vector_size()`-element boundaries, which keeps
-/// `a`'s and `b`'s offsets congruent modulo the kernel alignment —
-/// `unicast_with_alignment` hard-asserts that congruence.
-/// `OptBinUnicast::check_b_alignement` is what guarantees `period` itself is such
-/// a multiple whenever there is more than one block.
+/// [`BinFn`] contract under both shares. A parallel split hands each call several whole
+/// blocks, or where they are too few one piece of one block, cut on
+/// `vector_size()`-element boundaries, which keeps `a`'s and `b`'s offsets congruent
+/// modulo the kernel alignment.
 ///
 /// An empty `a` is a no-op: the kernels cannot take one, as `as_slice_mut` would
 /// build a slice from the null data pointer.
@@ -450,67 +452,60 @@ pub fn par_bin(
         let dt = a.datum_type();
         let a_item = dt.size_of();
         let b_item = b.datum_type().size_of();
-        // `a_part` is the piece of block `block` starting `offset` elements into it. Both
-        // tensors are naturally strided, so b's matching flat element index is `offset`
-        // (Lockstep) or `block` (PerBlock).
-        let call = |block: usize, offset: usize, a_part: &mut [u8]| -> TractResult<()> {
+        // `a_part` is a piece of a block, or whole blocks, from element `start` of `a`. Both
+        // tensors are naturally strided.
+        let call = |start: usize, a_part: &mut [u8]| -> TractResult<()> {
             static STRIDES: [isize; 1] = [1];
             let len = a_part.len() / a_item;
             let a_shape = [len];
             let (b_offset, b_shape) = match share {
-                BShare::Lockstep => (offset * b_item, [len]),
-                BShare::PerBlock => (block * b_item, [1]),
+                BShare::Lockstep => (start % period, [len.min(period)]),
+                BShare::PerBlock => (start / period, [len.div_ceil(period)]),
             };
             let mut a_view = TensorViewMut::from_pod_bytes(dt, a_part, &a_shape, &STRIDES)?;
-            let b_view = TensorView::from_bytes(b, b_offset, &b_shape, &STRIDES)?;
+            let b_view = TensorView::from_bytes(b, b_offset * b_item, &b_shape, &STRIDES)?;
             eval_fn(&mut a_view, &b_view)
         };
-        // Threshold first: reading the executor takes a global lock, and a graph
+        // Threshold first: reading the executor may take a global lock, and a graph
         // has hundreds of these nodes sitting below the threshold.
-        let threshold = current_threading_element_threshold();
-        // Two full thresholds, or the launch is larger than the work. The old
-        // `4 * threads` split did that to every tensor that merely cleared one.
-        if threshold == 0 || a.len() / threshold >= 2 {
+        if a.len() >= current_threading_element_threshold().saturating_mul(2) {
             let executor = current_tract_executor();
             let nth = executor.threads();
-            if nth > 1 {
-                // Every thread gets a block once launched; more with the work, up to `4 * nth`.
+            let threshold = current_threading_element_threshold();
+            // Two full thresholds, or the launch is larger than the work.
+            if nth > 1 && a.len() >= threshold.saturating_mul(2) {
+                // Every thread gets a piece once launched; more with the work, up to `4 * nth`.
                 let by_work =
                     a.len().checked_div(threshold).map_or(nth, |w| w.max(nth).min(4 * nth));
-                let per_block = by_work.div_ceil(n_blocks).max(1);
-                let chunk = period.div_ceil(per_block).next_multiple_of(vector_size()).min(period);
-                let per_block = period.div_ceil(chunk);
-                if n_blocks * per_block > 1 {
+                let blocks = n_blocks.div_ceil(by_work);
+                let span = blocks * period;
+                let chunk = if blocks > 1 {
+                    span
+                } else {
+                    let per_block = by_work.div_ceil(n_blocks);
+                    period.div_ceil(per_block).next_multiple_of(vector_size()).min(period)
+                };
+                if a.len() > chunk {
                     a.try_as_plain_ram_mut()?;
-                    let a_bytes = a.as_bytes_mut();
+                    let parts: Vec<(usize, &mut [u8])> = a
+                        .as_bytes_mut()
+                        .chunks_mut(span * a_item)
+                        .enumerate()
+                        .flat_map(|(s, span_bytes)| {
+                            span_bytes
+                                .chunks_mut(chunk * a_item)
+                                .enumerate()
+                                .map(move |(c, part)| (s * span + c * chunk, part))
+                        })
+                        .collect();
                     if let Executor::Spin(pool) = &executor {
-                        let parts = a_bytes
-                            .chunks_mut(period * a_item)
-                            .enumerate()
-                            .flat_map(|(block, block_bytes)| {
-                                block_bytes
-                                    .chunks_mut(chunk * a_item)
-                                    .enumerate()
-                                    .map(move |(i, part)| (block, i * chunk, part))
-                            })
-                            .collect();
-                        return pool.for_each_owned(parts, |_, (block, offset, part)| {
-                            call(block, offset, part)
-                        });
+                        return pool.for_each_owned(parts, |_, (start, part)| call(start, part));
                     }
-                    let run = |a_bytes: &mut [u8]| {
-                        a_bytes.par_chunks_mut(period * a_item).enumerate().try_for_each(
-                            |(block, block_bytes)| {
-                                block_bytes
-                                    .par_chunks_mut(chunk * a_item)
-                                    .enumerate()
-                                    .try_for_each(|(i, part)| call(block, i * chunk, part))
-                            },
-                        )
-                    };
+                    let run =
+                        || parts.into_par_iter().try_for_each(|(start, part)| call(start, part));
                     return match executor {
-                        Executor::MultiThread(pool) => pool.install(|| run(a_bytes)),
-                        _ => run(a_bytes),
+                        Executor::MultiThread(pool) => pool.install(run),
+                        _ => run(),
                     };
                 }
             }
@@ -532,11 +527,12 @@ pub struct BinChainStep<'a> {
 fn chain_workers(len: usize) -> usize {
     #[cfg(feature = "multithread-mm")]
     {
-        // Threshold first: reading the executor takes a global lock.
+        // Threshold first: reading the executor may take a global lock.
         if len < current_threading_element_threshold() {
             return 1;
         }
-        current_executor_threads()
+        let executor = current_tract_executor();
+        if len < current_threading_element_threshold() { 1 } else { executor.threads() }
     }
     #[cfg(not(feature = "multithread-mm"))]
     {
@@ -547,12 +543,10 @@ fn chain_workers(len: usize) -> usize {
 
 /// Apply every step of `steps` to `a` in place, chunk by chunk, so each chunk
 /// of `a` is still cache-hot when the next step's kernel runs over it instead
-/// of streaming the whole tensor once per step. A chunk may not cross a
-/// PerBlock step's block boundary, so its length must divide that step's
-/// period; a Lockstep step whose period is a `vector_size()` multiple may span
-/// several periods per chunk, its kernel then being called once per period
-/// piece without copying `b`. Any `vector_size()` multiple dividing the gcd
-/// of those spans works. The walk
+/// of streaming the whole tensor once per step. A chunk spans several short
+/// periods, or a piece of a long one: its length divides a multiple of the period
+/// of every step, that multiple being one of `vector_size()`. The periods of a
+/// Lockstep step must be multiples of `vector_size()` themselves. The walk
 /// picks the largest such chunk under `CHAIN_CHUNK` elements that still
 /// splits `a` into `4 * threads` pieces — giving the same operand mapping
 /// `par_bin` would produce and a bit-identical result.
@@ -593,20 +587,18 @@ pub fn par_bin_chain(steps: &[BinChainStep], a: &mut Tensor) -> TractResult<()> 
     let workers = chain_workers(a_len);
     let max_chunk = if workers > 1 { CHAIN_CHUNK.min(a_len / (4 * workers)) } else { CHAIN_CHUNK }
         .max(4 * vector_size());
-    // A short Lockstep period (a per-channel operand over channel-last data)
-    // would cap the chunk at one period; let the chunk span `k` whole periods
-    // instead, the step kernel then running once per period inside it.
+    // A short period (a per-channel operand over channel-last data, or a scalar per row of a
+    // few elements) would cap the chunk: let it span `k` whole periods instead.
     let span = |s: &BinChainStep| -> usize {
-        if s.share != BShare::Lockstep
-            || s.period * 2 > max_chunk
-            || !s.period.is_multiple_of(vector_size())
+        if s.period * 2 > max_chunk
+            || (s.share == BShare::Lockstep && !s.period.is_multiple_of(vector_size()))
         {
             return s.period;
         }
         let blocks = a_len / s.period;
         let k = (1..=blocks.min(max_chunk / s.period))
             .rev()
-            .find(|k| blocks.is_multiple_of(*k))
+            .find(|k| blocks.is_multiple_of(*k) && (k * s.period).is_multiple_of(vector_size()))
             .unwrap_or(1);
         k * s.period
     };
@@ -643,35 +635,29 @@ pub fn par_bin_chain(steps: &[BinChainStep], a: &mut Tensor) -> TractResult<()> 
     a.try_as_plain_ram_mut()?;
     let a_bytes = a.as_bytes_mut();
     let chunk_bytes = chunk * a_item;
-    static STRIDES: [isize; 1] = [1];
-    let a_shape = [chunk];
-    // `chunk` divides every step's span, so a PerBlock step sees one block per
-    // chunk, and a Lockstep step crosses its period boundaries only at
-    // `vector_size()` multiples, where it restarts `b`.
+    // Each call gets the whole periods it can, or the piece of one the chunk starts or ends with.
     let call = |ix: usize, a_chunk: &mut [u8]| -> TractResult<()> {
-        let g = ix * chunk;
+        static STRIDES: [isize; 1] = [1];
         for s in steps {
             let b_item = s.b.datum_type().size_of();
-            if s.share == BShare::PerBlock {
-                let mut a_view = TensorViewMut::from_pod_bytes(dt, a_chunk, &a_shape, &STRIDES)?;
-                let b_view = TensorView::from_bytes(s.b, (g / s.period) * b_item, &[1], &STRIDES)?;
-                (s.eval_fn)(&mut a_view, &b_view)?;
-                continue;
-            }
             let mut pos = 0;
             while pos < chunk {
-                let offset = (g + pos) % s.period;
+                let start = ix * chunk + pos;
+                let offset = start % s.period;
                 let rest = chunk - pos;
                 let len = if offset == 0 && rest >= s.period {
                     rest - rest % s.period
                 } else {
                     (s.period - offset).min(rest)
                 };
-                let part_shape = [len];
-                let b_shape = [len.min(s.period)];
+                let (b_offset, b_shape) = match s.share {
+                    BShare::Lockstep => (offset, [len.min(s.period)]),
+                    BShare::PerBlock => (start / s.period, [len.div_ceil(s.period)]),
+                };
+                let a_shape = [len];
                 let a_part = &mut a_chunk[pos * a_item..(pos + len) * a_item];
-                let mut a_view = TensorViewMut::from_pod_bytes(dt, a_part, &part_shape, &STRIDES)?;
-                let b_view = TensorView::from_bytes(s.b, offset * b_item, &b_shape, &STRIDES)?;
+                let mut a_view = TensorViewMut::from_pod_bytes(dt, a_part, &a_shape, &STRIDES)?;
+                let b_view = TensorView::from_bytes(s.b, b_offset * b_item, &b_shape, &STRIDES)?;
                 (s.eval_fn)(&mut a_view, &b_view)?;
                 pos += len;
             }
@@ -683,7 +669,7 @@ pub fn par_bin_chain(steps: &[BinChainStep], a: &mut Tensor) -> TractResult<()> 
     {
         use rayon::prelude::*;
         let n_chunks = a_len / chunk;
-        if a_len >= current_threading_element_threshold() && n_chunks > 1 {
+        if workers > 1 && n_chunks > 1 {
             let executor = current_tract_executor();
             let nth = executor.threads();
             if nth > 1 {
@@ -771,6 +757,9 @@ mod chain_tests {
             [96, 96, 12288],
             [192, 192, 12288],
             [192, 384, 128],
+            [768, 96, 24],
+            [12288, 384, 48],
+            [192, 3072, 6],
         ] {
             let b0 = Tensor::from_shape(
                 &[1, 1, periods[0]],
@@ -827,6 +816,52 @@ mod chain_tests {
                 let got = a.try_as_plain_ram().unwrap().as_slice::<f32>().unwrap();
                 let want = reference.try_as_plain_ram().unwrap().as_slice::<f32>().unwrap();
                 assert_eq!(got, want, "len={len} periods={periods:?} nth={nth}");
+            }
+        }
+    }
+
+    /// Rows of any length, more of them than there are pieces of work or fewer: a split gives the
+    /// result of the one call, in no more than four calls per thread and one of rounding.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn par_bin_groups_whole_blocks() {
+        use crate::spin_pool::SpinPool;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        fn counting(eval_fn: Box<BinFn>, calls: &Arc<AtomicUsize>) -> Box<BinFn> {
+            let calls = calls.clone();
+            Box::new(move |a: &mut TensorViewMut, b: &TensorView| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                eval_fn(a, b)
+            })
+        }
+        let mul = counting(Box::new(mul()), &calls);
+        let add_per_block = counting(Box::new(add_per_block()), &calls);
+        let executors =
+            [Executor::multithread(4), Executor::Spin(SpinPool::new(4, "test").unwrap().into())];
+        for (blocks, period) in [(1, 90112), (3, 30000), (17, 5000), (31, 4096), (2048, 41)] {
+            for share in [BShare::Lockstep, BShare::PerBlock] {
+                let (eval_fn, b_len) = match share {
+                    BShare::Lockstep => (&mul, period),
+                    BShare::PerBlock => (&add_per_block, blocks),
+                };
+                let b: Vec<f32> = (0..b_len).map(|i| 1. + i as f32 / 64.).collect();
+                let b = Tensor::from_shape(&[b_len], &b).unwrap();
+                let a: Vec<f32> = (0..blocks * period).map(|i| i as f32).collect();
+                let a = Tensor::from_shape(&[blocks * period], &a).unwrap();
+                let mut expected = a.clone();
+                eval_fn(&mut expected.view_mut(), &b.view()).unwrap();
+                for executor in &executors {
+                    calls.store(0, Ordering::Relaxed);
+                    let mut found = a.clone();
+                    multithread_tract_scope(executor.clone(), || {
+                        par_bin(eval_fn, &mut found, &b, period, share).unwrap()
+                    });
+                    assert_eq!(found, expected, "{blocks} blocks of {period}, {share:?}");
+                    let calls = calls.load(Ordering::Relaxed);
+                    assert!((2..=20).contains(&calls), "{calls} calls for {blocks} blocks");
+                }
             }
         }
     }
