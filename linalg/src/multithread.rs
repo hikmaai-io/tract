@@ -8,7 +8,6 @@ use crate::spin_pool::SpinPool;
 #[cfg(feature = "multithread-mm")]
 use rayon::{ThreadPool, ThreadPoolBuilder};
 
-use tract_data::internal::num_integer::Integer;
 use tract_data::internal::vector_size;
 use tract_data::internal::{Tensor, TensorView, TensorViewMut, TractResult, bail, ensure};
 
@@ -563,17 +562,10 @@ fn chain_workers(len: usize) -> usize {
 
 /// Apply every step of `steps` to `a` in place, chunk by chunk, so each chunk
 /// of `a` is still cache-hot when the next step's kernel runs over it instead
-/// of streaming the whole tensor once per step. A chunk spans several short
-/// periods, or a piece of a long one: its length divides a multiple of the period
-/// of every step, that multiple being one of `vector_size()`. The periods of a
-/// Lockstep step must be multiples of `vector_size()` themselves. The walk
-/// picks the largest such chunk under `CHAIN_CHUNK` elements that still
-/// splits `a` into `4 * threads` pieces — giving the same operand mapping
-/// `par_bin` would produce and a bit-identical result.
-///
-/// Falls back to sequential `par_bin` calls when no usable chunk exists, and
-/// launches like `par_bin` does, so a chain is never less parallel than the
-/// steps it replaces.
+/// of streaming the whole tensor once per step. A chunk holds up to `CHAIN_CHUNK`
+/// elements, fewer if that splits `a` into `4 * threads` pieces. It may start or end
+/// inside a period: the operand mapping is the one of `par_bin` and the result is
+/// bit-identical.
 pub fn par_bin_chain(steps: &[BinChainStep], a: &mut Tensor) -> TractResult<()> {
     /// Largest chunk that keeps `a` plus one operand slice inside L1/L2.
     const CHAIN_CHUNK: usize = 16384;
@@ -605,52 +597,8 @@ pub fn par_bin_chain(steps: &[BinChainStep], a: &mut Tensor) -> TractResult<()> 
         }
     }
     let workers = chain_workers(a_len);
-    let max_chunk = if workers > 1 { CHAIN_CHUNK.min(a_len / (4 * workers)) } else { CHAIN_CHUNK }
-        .max(4 * vector_size());
-    // A short period (a per-channel operand over channel-last data, or a scalar per row of a
-    // few elements) would cap the chunk: let it span `k` whole periods instead.
-    let span = |s: &BinChainStep| -> usize {
-        if s.period * 2 > max_chunk
-            || (s.share == BShare::Lockstep && !s.period.is_multiple_of(vector_size()))
-        {
-            return s.period;
-        }
-        let blocks = a_len / s.period;
-        let k = (1..=blocks.min(max_chunk / s.period))
-            .rev()
-            .find(|k| blocks.is_multiple_of(*k) && (k * s.period).is_multiple_of(vector_size()))
-            .unwrap_or(1);
-        k * s.period
-    };
-    let unit = steps.iter().fold(a_len, |u, s| u.gcd(&span(s)));
-    if unit % vector_size() != 0 {
-        for s in steps {
-            par_bin(s.eval_fn, a, s.b, s.period, s.share)?;
-        }
-        return Ok(());
-    }
-    let q = unit / vector_size();
-    // Largest `chunk = vector_size() * t` with `t | q` and `chunk <=
-    // max_chunk`.
-    let mut t = 1;
-    let mut d = 1;
-    while d * d <= q {
-        if q % d == 0 {
-            for cand in [d, q / d] {
-                if cand <= max_chunk / vector_size() {
-                    t = t.max(cand);
-                }
-            }
-        }
-        d += 1;
-    }
-    let chunk = t * vector_size();
-    if chunk < 4 * vector_size() {
-        for s in steps {
-            par_bin(s.eval_fn, a, s.b, s.period, s.share)?;
-        }
-        return Ok(());
-    }
+    let max_chunk = if workers > 1 { CHAIN_CHUNK.min(a_len / (4 * workers)) } else { CHAIN_CHUNK };
+    let chunk = (max_chunk / vector_size()).max(4) * vector_size();
     let dt = a.datum_type();
     a.try_as_plain_ram_mut()?;
     let a_bytes = a.as_bytes_mut();
@@ -658,13 +606,14 @@ pub fn par_bin_chain(steps: &[BinChainStep], a: &mut Tensor) -> TractResult<()> 
     // Each call gets the whole periods it can, or the piece of one the chunk starts or ends with.
     let call = |ix: usize, a_chunk: &mut [u8]| -> TractResult<()> {
         static STRIDES: [isize; 1] = [1];
+        let chunk_len = a_chunk.len() / a_item;
         for s in steps {
             let b_item = s.b.datum_type().size_of();
             let mut pos = 0;
-            while pos < chunk {
+            while pos < chunk_len {
                 let start = ix * chunk + pos;
                 let offset = start % s.period;
-                let rest = chunk - pos;
+                let rest = chunk_len - pos;
                 let len = if offset == 0 && rest >= s.period {
                     rest - rest % s.period
                 } else {
@@ -688,36 +637,32 @@ pub fn par_bin_chain(steps: &[BinChainStep], a: &mut Tensor) -> TractResult<()> 
     #[cfg(feature = "multithread-mm")]
     {
         use rayon::prelude::*;
-        let n_chunks = a_len / chunk;
+        let n_chunks = a_len.div_ceil(chunk);
         if workers > 1 && n_chunks > 1 {
             let executor = current_tract_executor();
             let nth = executor.threads();
             if nth > 1 {
-                let per_worker = n_chunks.div_ceil(nth);
-                if let Executor::Spin(pool) = &executor {
-                    return pool.for_each_owned(
-                        a_bytes.chunks_mut(per_worker * chunk_bytes).collect(),
-                        |w, worker| {
-                            worker
-                                .chunks_mut(chunk_bytes)
-                                .enumerate()
-                                .try_for_each(|(i, c)| call(w * per_worker + i, c))
-                        },
-                    );
-                }
-                let run = |a_bytes: &mut [u8]| {
-                    a_bytes.par_chunks_mut(per_worker * chunk_bytes).enumerate().try_for_each(
-                        |(w, worker)| {
-                            worker
-                                .chunks_mut(chunk_bytes)
-                                .enumerate()
-                                .try_for_each(|(i, c)| call(w * per_worker + i, c))
-                        },
-                    )
+                let mut rest = a_bytes;
+                let shares: Vec<(usize, &mut [u8])> = (0..nth.min(n_chunks))
+                    .map(|w| {
+                        let first = |w: usize| w * n_chunks / nth.min(n_chunks);
+                        let len = ((first(w + 1) - first(w)) * chunk_bytes).min(rest.len());
+                        let share = rest.split_off_mut(..len).unwrap_or_default();
+                        (first(w), share)
+                    })
+                    .collect();
+                let run = |(first, share): (usize, &mut [u8])| {
+                    share
+                        .chunks_mut(chunk_bytes)
+                        .enumerate()
+                        .try_for_each(|(i, chunk)| call(first + i, chunk))
                 };
                 return match executor {
-                    Executor::MultiThread(pool) => pool.install(|| run(a_bytes)),
-                    _ => run(a_bytes),
+                    Executor::Spin(pool) => pool.for_each_owned(shares, |_, share| run(share)),
+                    Executor::MultiThread(pool) => {
+                        pool.install(|| shares.into_par_iter().try_for_each(run))
+                    }
+                    _ => shares.into_par_iter().try_for_each(run),
                 };
             }
         }
@@ -764,22 +709,24 @@ mod chain_tests {
 
     /// Mixed Lockstep and PerBlock steps must produce the same bytes through
     /// `par_bin_chain` as through sequential `par_bin` calls, inline or on a
-    /// pool, including a gcd of periods that is not vector-aligned.
+    /// pool, including periods that are not vector-aligned.
     #[test]
     fn chain_matches_sequential_par_bin() {
         let add = add();
         let mul = mul();
         let add_per_block = add_per_block();
-        let len = 12288usize;
-        for periods in [
-            [768usize, 256, 256],
-            [768, 24, 768],
-            [96, 96, 12288],
-            [192, 192, 12288],
-            [192, 384, 128],
-            [768, 96, 24],
-            [12288, 384, 48],
-            [192, 3072, 6],
+        for (len, periods) in [
+            (12288usize, [768usize, 256, 256]),
+            (12288, [768, 24, 768]),
+            (12288, [96, 96, 12288]),
+            (12288, [192, 192, 12288]),
+            (12288, [192, 384, 128]),
+            (12288, [768, 96, 24]),
+            (12288, [12288, 384, 48]),
+            (12288, [192, 3072, 6]),
+            (3 * 101 * 101, [101 * 101, 101, 3 * 101 * 101]),
+            (3 * 101 * 101, [101, 303, 101]),
+            (5 * 7 * 1000 + 35, [35, 5, 7]),
         ] {
             let b0 = Tensor::from_shape(
                 &[1, 1, periods[0]],
