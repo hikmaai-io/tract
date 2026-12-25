@@ -584,6 +584,14 @@ impl TypedOp for Reduce {
         Ok(None)
     }
 
+    fn codegen(
+        &self,
+        model: &TypedModel,
+        node: &TypedNode,
+    ) -> TractResult<Option<TypedModelPatch>> {
+        super::OptByteSum::fuse(self, model, node)
+    }
+
     fn cost(&self, inputs: &[&TypedFact]) -> TractResult<TVec<(Cost, TDim)>> {
         let dt = inputs[0].datum_type;
         let count: TDim = inputs[0].shape.iter().product();
