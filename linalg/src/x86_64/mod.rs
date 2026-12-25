@@ -74,6 +74,7 @@ pub mod ln;
 pub mod max;
 pub mod min;
 pub mod panel_extract;
+pub mod quantize;
 pub mod rms_norm;
 pub mod softmax;
 
