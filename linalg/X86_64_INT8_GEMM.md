@@ -15,16 +15,17 @@ from CPUID + (for selection among ties) the einsum kernel scorer.
 | `avx2_mmm_i32_8x8` | AVX2 | 8×8 (ymm) | exact `vpmaddwd` on even/odd k | `PackedI8K4(8)` | `PackedI8K4(8)` | always |
 | `avx512vnni_mmm_i32_8x8` | AVX-512-VNNI | 8×8 (ymm) | `vpdpbusd` | `PackedI8K4(8)` | `PackedI8K4(8)` | always |
 | `avx512vnni_mmm_i32_16x16` | AVX-512-VNNI | 16×16 (zmm) | `vpdpbusd` ×16 rows | `PackedI8K4(16)` | `PackedI8K4(16)+128` | always* |
+| `avx512vnni_mmm_i32_32x12` | AVX-512-VNNI | 32×12 (zmm) | `vpdpbusd` ×24 | `PackedI8K4(32)` | `PackedI8K4(12)+128` | always* |
 | `avxvnni_mmm_i32_8x8` | AVX-VNNI (VEX) | 8×8 (ymm) | `{vex} vpdpbusd` | `PackedI8K4(8)` | `PackedI8K4(8)` | `tract_avxvnni` |
 | `avx512amx_mmm_i32_8x8` | AMX-INT8 | 8×8 | `tdpbssd` | `PackedAmxA(8)` | `PackedI8K4(8)/K64` | `tract_amx_int8` |
 | `avx512amx_mmm_i32_16x16` | AMX-INT8 | 16×16 | `tdpbssd` (16384 MACs) | `PackedAmxA(16)` | `PackedI8K4(16)/K64` | `tract_amx_int8` |
 | `avx512amx_mmm_f32_16x16` (f32) | AMX-BF16 | 16×16 | `tdpbf16ps` | `PackedAmxBf16A(16)` | `PackedBf16K2(16)` | `tract_amx_bf16` |
 
-The two AVX-512-VNNI kernels and the AVX2 one are always compiled (their
+The three AVX-512-VNNI kernels and the AVX2 one are always compiled (their
 mnemonics are in every supported binutils); the AMX and AVX-VNNI kernels are
 behind assembler-probe cfgs (see below).
 
-\* `avx512vnni_mmm_i32_16x16` is compiled whenever VNNI is, but only
+\* The zmm kernels are compiled whenever VNNI is, but only
 preferred at runtime on AMD and on cores with **two** 512-bit FMA units
 (`fma_width::wide_vnni_tile_pays()`). On single-512-FMA client cores (Ice
 Lake-U / Tiger Lake / Rocket Lake) the wide zmm tile has no throughput
@@ -49,6 +50,11 @@ vector.
   On a border tile with up to 12 live columns the VNNI kernel swaps the operands: the lanes
   hold the 16 rows, each live column has its accumulator, and their transpose is added to the
   row-major ones. It then issues one `vpdpbusd` per live column, plus one for the sums of A.
+- **32×12 (zmm)** accumulators are *column-major* (`zmm{2n}`, `zmm{2n+1}` = the two halves of
+  column n). B is offset when it is packed and its 4 K-bytes are broadcast once for the two
+  halves: a K=4 step has 14 loads for 26 `vpdpbusd`, where the 16×16 has 17 for 17. Some cores
+  sustain close to two 512-bit `vpdpbusd` a cycle but not two loads (Ice Lake-SP). The bias is
+  `128 * sum_k(A[m])`, in two more accumulators. A border tile computes its live columns only.
 
 AMX `tdpbssd` is **s8 × s8**, so the AMX int8 kernels need no `+128` trick; their
 i32 accumulators are bit-identical to the AVX2 / VNNI reference.
@@ -137,11 +143,12 @@ einsum kernel scorer), selection among equal-quality kernels uses
 | Kernel | boost |
 |---|---|
 | `avx512amx_mmm_i32_16x16`, `avx512amx_mmm_f32_16x16` | 100 |
+| `avx512vnni_mmm_i32_32x12` | 51 |
 | `avx512vnni_mmm_i32_16x16` | 50 |
 | all 8×8 kernels | 0 |
 
-So for unknown shapes: AMX 16×16 ≻ VNNI 16×16 ≻ {VNNI/AMX 8×8}. When AMX is
-absent, VNNI 16×16 is the int8 champion **on dual-FMA cores and on AMD** — on other single-FMA
+So for unknown shapes: AMX 16×16 ≻ VNNI 32×12 ≻ VNNI 16×16 ≻ {VNNI/AMX 8×8}. When AMX is
+absent, VNNI 32×12 is the int8 champion **on dual-FMA cores and on AMD** — on other single-FMA
 cores its boost is negative and the scorer falls back to the 8×8 kernel.
 
 ## Testing and a cautionary tale

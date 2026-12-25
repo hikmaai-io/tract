@@ -18,11 +18,13 @@ use super::amx_bf16::{PackedAmxBf16A, PackedBf16K2};
 use super::fma_width::wide_vnni_tile_pays;
 use super::maddubs::PackedI8K4Maddubs;
 
-/// The zmm 16x16 VNNI tile only out-throughputs the ymm 8x8 on AMD and on cores with two 512-bit
-/// FMA ports; elsewhere it is pure tile-padding overhead, so there it must lose every tie to the
-/// 8x8. It stays runnable on every VNNI core, so that its tests run there too.
+/// The zmm VNNI tiles only out-throughput the ymm 8x8 on AMD and on cores with two 512-bit FMA
+/// ports; elsewhere they are pure tile-padding overhead, so there they must lose every tie to the
+/// 8x8. They stay runnable on every VNNI core, so that their tests run there too.
 #[cfg(tract_avx512vnni)]
 const AVX512VNNI_WIDE_TILE: fn() -> isize = || if wide_vnni_tile_pays() { 50 } else { -1 };
+#[cfg(tract_avx512vnni)]
+const AVX512VNNI_WIDEST_TILE: fn() -> isize = || if wide_vnni_tile_pays() { 51 } else { -1 };
 
 /// The AMX bf16 kernel truncates its f32 operands to bf16 (~1/2^8 relative error per multiply),
 /// so it is opt-in through TRACT_AMX_BF16 and off by default even where the hardware has it.
@@ -271,7 +273,7 @@ MMMExternKernel! { x86_64; avx512vnni_mmm_i32_16x16<i32>(16,16)@(64,4) isa(X86_6
 MMMExternKernel! { x86_64; avx512vnni_mmm_i32_32x12<i32>(32,12)@(64,4) isa(X86_64Avx512f, X86_64Avx512Vnni)
     packing[1] = i8i8 => |k| k.with_live_columns().with_packing(PackedI8K4::new(32), PackedI8K4::new(12).offset_as_u8());
 
-    boost(|| -1)
+    boost(AVX512VNNI_WIDEST_TILE)
     store(i8)
 }
 
@@ -342,20 +344,18 @@ MMMExternKernel! { x86_64; avx512amx_mmm_f32_16x16<f32>(16,16)@(64,4) isa(X86_64
     boost(AMX_BF16_OPT_IN)
 }
 
-/// The zmm 16x16 kernel does 2x the work per inner iteration as the ymm 8x8, but that only
-/// becomes 2x the *throughput* on cores with two 512-bit FMA ports (Cascade Lake / Cooper Lake /
-/// Ice Lake-SP and later Xeons). On a single-512-FMA client core (Ice Lake-U / Tiger Lake /
-/// Rocket Lake) one 512-bit VPDPBUSD/cycle delivers the same MAC/s as two 256-bit
-/// VPDPBUSD/cycle, so the wider tile is pure overhead (extra A-packing, the 16-column +128 bias
-/// correction, a bigger epilogue) and regresses real matmuls. So this tier names the 16x16 only on AMD, where it is ahead at any
-/// width of the units, and on dual-FMA cores; the einsum scorer is held off it by
-/// `AVX512VNNI_WIDE_TILE` going negative elsewhere.
+/// The zmm kernels do more work per instruction than the ymm 8x8, but that only becomes
+/// *throughput* on cores with two 512-bit FMA ports (Cascade Lake / Cooper Lake / Ice Lake-SP and
+/// later Xeons) and on AMD, whatever the width of its units. On a single-512-FMA client core (Ice
+/// Lake-U / Tiger Lake / Rocket Lake) one 512-bit VPDPBUSD/cycle delivers the same MAC/s as two
+/// 256-bit VPDPBUSD/cycle, so the wider tile is pure overhead (extra A-packing, a bigger epilogue).
+/// There this tier names the 8x8 only, and `AVX512VNNI_WIDE_TILE` going negative holds the einsum
+/// scorer off the others.
 ///
-/// Where it does name the wide tile the dispatch is shape-adaptive, mirroring the AMX int8 path:
-/// the 16x16 is the throughput champion when each of M and N fills at least one tile, and the
-/// 8x8 has lower per-call setup and wins on small problems where tile padding dominates. Unknown
-/// dims default to the champion. (No K gate: one VPDPBUSD step is only 4 K-bytes, so any K is
-/// fine; the choice is about filling the 16-wide M/N tile.)
+/// Where the zmm kernels pay, the dispatch is shape-adaptive, mirroring the AMX int8 path: the
+/// 32x12, which loads the least per multiplication, then the 16x16 are named when M and N each fill
+/// a tile, and the 8x8, which has lower per-call setup, on smaller problems. Unknown dims fill any
+/// tile. There is no K gate: one VPDPBUSD step is only 4 K-bytes.
 #[cfg(tract_avx512vnni)]
 fn avx512vnni_preferred(
     _isa: &IsaSet,
@@ -368,7 +368,9 @@ fn avx512vnni_preferred(
         (DatumType::I32, _) if !wide_vnni_tile_pays() => Some(avx512vnni_mmm_i32_8x8.name.as_str()),
         (DatumType::I32, _) => {
             let big = |o: Option<usize>, t: usize| o.is_none_or(|v| v >= t);
-            Some(if big(query.m, 16) && big(query.n, 16) {
+            Some(if big(query.m, 32) && big(query.n, 12) {
+                avx512vnni_mmm_i32_32x12.name.as_str()
+            } else if big(query.m, 16) && big(query.n, 16) {
                 avx512vnni_mmm_i32_16x16.name.as_str()
             } else {
                 avx512vnni_mmm_i32_8x8.name.as_str()
