@@ -17,6 +17,7 @@ pub use fold_apply_rope_casts::fold_apply_rope_casts;
 pub use fuse_axis_op::{fuse_axis_op, fuse_move_axis};
 pub use fuse_gemm_bias::fuse_gemm_bias;
 pub use fuse_gemm_scale::{fuse_gemm_input_scale, fuse_gemm_output_scale};
+pub use fuse_silu_mul::fold_silu_mul_casts;
 pub use fuse_silu_mul::fuse_silu_mul;
 pub use fuse_sum_softmax::fuse_sum_softmax;
 pub use fuse_window_into_gemm::fuse_window_into_gemm;
