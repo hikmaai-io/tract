@@ -11,6 +11,7 @@ use ndarray::*;
 
 use crate::broadcast::multi_broadcast;
 use crate::internal::*;
+use tract_linalg::multithread::par_chunks_mut;
 
 bin_to_super_type!(and, And,
                    neutral_element: 1,
@@ -55,14 +56,46 @@ impl Iff {
         out: &mut Tensor,
         t: &Tensor,
         f: &Tensor,
-    ) {
-        unsafe {
-            Zip::from(out.to_array_view_mut_unchecked::<T>())
-                .and_broadcast(cond)
-                .and_broadcast(t.to_array_view_unchecked::<T>())
-                .and_broadcast(f.to_array_view_unchecked::<T>())
+    ) -> TractResult<()> {
+        fn select<T: Datum>(
+            out: ArrayViewMutD<T>,
+            cond: ArrayViewD<bool>,
+            t: ArrayViewD<T>,
+            f: ArrayViewD<T>,
+        ) {
+            Zip::from(out)
+                .and(cond)
+                .and(t)
+                .and(f)
                 .for_each(|r, c, t, f| *r = if *c { t.clone() } else { f.clone() })
         }
+        let shape: TVec<usize> = out.shape().into();
+        let mut out = unsafe { out.to_array_view_mut_unchecked::<T>() };
+        let t = unsafe { t.to_array_view_unchecked::<T>() };
+        let f = unsafe { f.to_array_view_unchecked::<T>() };
+        let cond = cond.broadcast(&*shape).context("Broadcasting the condition")?;
+        let t = t.broadcast(&*shape).context("Broadcasting the first branch")?;
+        let f = f.broadcast(&*shape).context("Broadcasting the second branch")?;
+        // Threads share the rows of the outermost axis that has several.
+        let Some(axis) = shape.iter().position(|&dim| dim > 1).filter(|_| !out.is_empty()) else {
+            select(out, cond, t, f);
+            return Ok(());
+        };
+        let row_len = shape[axis + 1..].iter().product();
+        let len = out.len();
+        let out = out.as_slice_mut().context("Output is contiguous")?;
+        par_chunks_mut(out, row_len, len, |first, chunk| {
+            let mut shape = shape.clone();
+            shape[axis] = chunk.len() / row_len;
+            let rows = Slice::from(first..first + shape[axis]);
+            select(
+                ArrayViewMutD::from_shape(&*shape, chunk)?,
+                cond.slice_axis(Axis(axis), rows),
+                t.slice_axis(Axis(axis), rows),
+                f.slice_axis(Axis(axis), rows),
+            );
+            Ok(())
+        })
     }
 }
 
@@ -83,7 +116,7 @@ impl EvalOp for Iff {
         unsafe {
             let mut result = Tensor::uninitialized_dt(t.datum_type(), &shape)?;
             let cond = cond.to_plain_array_view::<bool>()?;
-            dispatch_datum_by_size!(Self::eval_t(t.datum_type())(&cond, &mut result, &t, &f));
+            dispatch_datum_by_size!(Self::eval_t(t.datum_type())(&cond, &mut result, &t, &f))?;
             Ok(tvec!(result.into_tvalue()))
         }
     }
@@ -629,5 +662,34 @@ mod tests {
         ensure!(!decluttered.nodes().iter().any(|n| n.op_is::<AxisOp>()), "{decluttered}");
         let found = decluttered.into_runnable()?.run(inputs)?;
         found[0].close_enough(&reference[0], Approximation::Exact)
+    }
+
+    /// Shared between threads, over broadcasts of each of the inputs.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn iff_across_threads_matches_serial() -> TractResult<()> {
+        let cond = |shape: &[usize]| -> TractResult<TValue> {
+            let len = shape.iter().product::<usize>();
+            let cond: Vec<bool> = (0..len).map(|i| i * 7 % 3 == 0).collect();
+            Ok(Tensor::from_shape(shape, &cond)?.into_tvalue())
+        };
+        let data = |shape: &[usize], sign: f32| -> TractResult<TValue> {
+            let len = shape.iter().product::<usize>();
+            let data: Vec<f32> = (0..len).map(|i| i as f32 * sign).collect();
+            Ok(Tensor::from_shape(shape, &data)?.into_tvalue())
+        };
+        for (c, t, f) in [
+            ([1usize, 7, 200, 100], [1usize, 7, 200, 100], [1usize, 1, 1, 1]),
+            ([1, 1, 200, 1], [1, 7, 1, 100], [1, 7, 200, 100]),
+            ([1, 7, 1, 100], [1, 1, 1, 1], [1, 1, 200, 100]),
+        ] {
+            let inputs = tvec!(cond(&c)?, data(&t, 1.)?, data(&f, -1.)?);
+            let eval = || Iff.eval(&EvalContext::out_of_plan(), inputs.clone());
+            let expected = eval()?;
+            let pool = tract_linalg::multithread::Executor::multithread(4);
+            let found = tract_linalg::multithread::multithread_tract_scope(pool, eval)?;
+            assert_eq!(found, expected);
+        }
+        Ok(())
     }
 }
