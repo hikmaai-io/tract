@@ -155,15 +155,108 @@ impl TypedOp for GatherElements {
         let last = data.rank() - 1;
         rule_if!(self.axis == last && data[..last] == shape[..last]);
         rule_if!(indices.rank() == data.rank() && indices[last] == shape[last]);
+        let mut patch = TypedModelPatch::default();
+        let len = data[last].clone();
+        let indices = OptGatherIndices { len }.wire_once(model, &mut patch, copies.inputs[0])?;
+        let data = patch.tap_model(model, node.inputs[0])?;
         let op = OptGatherElements { shape, transposed: false };
-        TypedModelPatch::replace_single_op(model, node, &[node.inputs[0], copies.inputs[0]], op)
-            .map(Some)
+        let gathered = patch.wire_node(&node.name, op, &[data, indices])?[0];
+        patch.shunt_outside(model, node.id.into(), gathered)?;
+        Ok(Some(patch))
     }
 }
 
-/// A [`GatherElements`] on the last axis which reads its indices before the broadcast to `shape`
-/// that would copy them, for instance over the heads of an attention: they are 64-bit, so the
-/// copies can outweigh the data. The two last axes of the output are swapped if `transposed`.
+/// The indices of [`OptGatherElements`] on an axis of `len` elements, from those of
+/// [`GatherElements`]: in u32, counted from the start, checked. The second output is the range of
+/// the axis they are in, start and end.
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+pub struct OptGatherIndices {
+    pub len: TDim,
+}
+
+impl OptGatherIndices {
+    /// Taps the node that already computes this: the gathers of a model often read the same
+    /// indices.
+    fn wire_once(
+        self,
+        model: &TypedModel,
+        patch: &mut TypedModelPatch,
+        indices: OutletId,
+    ) -> TractResult<OutletId> {
+        let users = &model.node(indices.node).outputs[indices.slot].successors;
+        if let Some(same) = users.iter().find(|user| {
+            model.node(user.node).op_as::<OptGatherIndices>().is_some_and(|op| *op == self)
+        }) {
+            return patch.tap_model(model, same.node.into());
+        }
+        let name = format!("{}.{}.indices", model.node(indices.node).name, indices.slot);
+        let name = model.unique_name(name).into_owned();
+        let indices = patch.tap_model(model, indices)?;
+        Ok(patch.wire_node(name, self, &[indices])?[0])
+    }
+}
+
+impl Op for OptGatherIndices {
+    fn name(&self) -> StaticName {
+        "OptGatherIndices".into()
+    }
+
+    op_as_typed_op!();
+}
+
+impl EvalOp for OptGatherIndices {
+    op_out_of_plan!();
+
+    fn eval(&self, ctx: &EvalContext, inputs: TVec<TValue>) -> TractResult<TVec<TValue>> {
+        let input = args_1!(inputs);
+        let len = self.len.eval_to_i64(ctx.symbols)?;
+        ensure!(len <= u32::MAX as i64);
+        if len == 0 {
+            // The gathers fail, unless their output is empty too.
+            let output = Tensor::zero::<u32>(input.shape())?;
+            return Ok(tvec!(output.into_tvalue(), tensor1(&[0u32, 0]).into_tvalue()));
+        }
+        let indices = input.cast_to::<i64>()?;
+        let indices = indices.try_as_plain_ram()?.as_slice::<i64>()?;
+        let in_range = indices.iter().fold(true, |ok, &ix| ok & (ix >= -len) & (ix < len));
+        ensure!(in_range, "Invalid GatherElements index on axis of len {len}");
+        let mut output = Tensor::zero::<u32>(input.shape())?;
+        let (mut start, mut end) = (u32::MAX, 0);
+        for (out, &ix) in
+            output.try_as_plain_ram_mut()?.as_slice_mut::<u32>()?.iter_mut().zip(indices)
+        {
+            *out = if ix < 0 { ix + len } else { ix } as u32;
+            start = start.min(*out);
+            end = end.max(*out + 1);
+        }
+        let range = tensor1(&[start.min(end), end]);
+        Ok(tvec!(output.into_tvalue(), range.into_tvalue()))
+    }
+}
+
+impl TypedOp for OptGatherIndices {
+    as_op!();
+
+    fn output_facts(&self, inputs: &[&TypedFact]) -> TractResult<TVec<TypedFact>> {
+        Ok(tvec!(u32::fact(inputs[0].shape.clone()), u32::fact([2])))
+    }
+
+    fn set_symbols(
+        &self,
+        _source: &TypedModel,
+        node: &TypedNode,
+        target: &mut TypedModel,
+        mapping: &HashMap<OutletId, OutletId>,
+        subs: &HashMap<Symbol, TDim>,
+    ) -> TractResult<TVec<OutletId>> {
+        let op = Self { len: self.len.substitute_all(subs)? };
+        target.wire_node(&node.name, op, &[mapping[&node.inputs[0]]])
+    }
+}
+
+/// A [`GatherElements`] on the last axis which reads its indices, from [`OptGatherIndices`],
+/// before the broadcast to `shape` that would copy them, for instance over the heads of an
+/// attention. The two last axes of the output are swapped if `transposed`.
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub struct OptGatherElements {
     pub shape: ShapeFact,
@@ -201,16 +294,10 @@ impl OptGatherElements {
             return Ok(output);
         }
         let (data_len, row_len) = (data.shape()[last], shape[last]);
-        ensure!(data_len <= u32::MAX as usize);
-        let indices = indices.cast_to::<i64>()?;
+        ensure!(data_len > 0, "Invalid GatherElements index on axis of len 0");
         let index_shape = &indices.shape()[..last];
         let indices = indices.try_as_plain_ram()?;
-        let indices = indices.as_slice::<i64>()?;
-        let end = data_len as i64;
-        let in_range = indices.iter().fold(true, |ok, &ix| ok & (ix >= -end) & (ix < end));
-        ensure!(in_range, "Invalid GatherElements index on axis of len {data_len}");
-        let indices: Vec<u32> =
-            indices.iter().map(|&ix| if ix < 0 { ix + end } else { ix } as u32).collect();
+        let indices = indices.as_slice::<u32>()?;
         let index_rows = (0..index_shape.iter().product()).collect::<Vec<usize>>();
         let index_rows = ArrayView::from_shape(index_shape, &index_rows)?;
         let index_rows =
@@ -280,6 +367,7 @@ impl TypedOp for OptGatherElements {
     as_op!();
 
     fn output_facts(&self, inputs: &[&TypedFact]) -> TractResult<TVec<TypedFact>> {
+        ensure!(inputs[1].datum_type == u32::datum_type());
         let mut shape = self.shape.to_tvec();
         if self.transposed {
             let rank = shape.len();
@@ -554,6 +642,29 @@ mod tests {
         Ok(())
     }
 
+    /// Indices into an empty axis are wrong only if they are read.
+    #[test]
+    fn shared_indices_into_an_empty_axis() -> TractResult<()> {
+        let mut model = TypedModel::default();
+        let (b, d) = (model.symbols.sym("B"), model.symbols.sym("D"));
+        let data = model.add_source("data", f32::fact(dims!(b, 4, d)))?;
+        let ids = model.add_source("ids", i64::fact(dims!(1, 4, 20)))?;
+        let shape = dims!(b, 4, 20).into();
+        let ids = model.wire_node("expand", MultiBroadcastTo { shape }, &[ids])?[0];
+        let output = model.wire_node("gather", GatherElements::new(2), &[data, ids])?;
+        model.select_output_outlets(&output)?;
+        let optimized = model.into_optimized()?.into_runnable()?;
+        let run = |b: usize, d: usize| {
+            let data = Tensor::zero::<f32>(&[b, 4, d])?;
+            let ids = Tensor::zero::<i64>(&[1, 4, 20])?;
+            optimized.run(tvec!(data.into_tvalue(), ids.into_tvalue()))
+        };
+        assert_eq!(run(0, 0)?[0].shape(), [0, 4, 20]);
+        assert_eq!(run(2, 3)?[0].shape(), [2, 4, 20]);
+        assert!(run(2, 0).is_err());
+        Ok(())
+    }
+
     /// Indices that depend on the length only through a symbol are evaluated, then cast.
     #[test]
     fn a_symbolic_index_is_cast() -> TractResult<()> {
@@ -578,6 +689,9 @@ mod tests {
         let indices: Vec<i64> = (0..90 * 100).map(|i| i * 7 % 100 - 50).collect();
         let data = Tensor::from_shape(&[12, 90, 50], &data)?.into_tvalue();
         let indices = Tensor::from_shape(&[1, 90, 100], &indices)?.into_tvalue();
+        let indices = OptGatherIndices { len: 50.to_dim() }
+            .eval(&EvalContext::out_of_plan(), tvec!(indices))?
+            .remove(0);
         for transposed in [false, true] {
             let op = OptGatherElements { shape: [12usize, 90, 100].into(), transposed };
             let eval =
