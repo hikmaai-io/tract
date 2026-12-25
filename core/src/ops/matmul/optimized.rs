@@ -1002,6 +1002,27 @@ impl OptMatMul {
         Ok(Some(patch))
     }
 
+    /// How each matmul of the batch finds its row or column of an operand of that shape, or `None`
+    /// if the operand is not one vector along `axis` for each of them, or one for them all. The
+    /// kernels need the items of a vector side by side.
+    fn map_vector_operand(
+        &self,
+        operand: &ShapeFact,
+        axis: usize,
+        other_axis: Option<usize>,
+    ) -> Option<MapOutputAxisToInput> {
+        let c = &self.c_fact.shape;
+        let is_vector = operand.rank() == c.rank()
+            && operand[axis] == c[axis]
+            && other_axis.is_none_or(|ax| operand[ax].is_one())
+            && operand.iter().skip(axis + 1).all(|d| d.is_one())
+            && operand.iter().zip(c.iter()).all(|(o, c)| o.is_one() || o == c);
+        is_vector.then(|| {
+            let mapped = |ax: &usize| *ax == axis || !operand[*ax].is_one();
+            MapOutputAxisToInput((0..c.rank()).filter(mapped).map(|ax| (ax, ax)).collect())
+        })
+    }
+
     fn fuse_binary(
         &self,
         model: &TypedModel,
@@ -1031,37 +1052,97 @@ impl OptMatMul {
                 &additional_input,
             );
         }
-        let other_shape = fact.shape.to_owned();
-        if self.c_m_axis.is_some_and(|ax| {
-            other_shape[ax] == self.c_fact.shape[ax] && other_shape[ax] == other_shape.volume()
-        }) {
-            return self.fuse_op(
-                model,
-                node,
-                patch,
-                vec![ProtoFusedSpec::BinPerRow(
-                    value,
-                    binop,
-                    MapOutputAxisToInput(tvec!((self.c_m_axis.unwrap(), self.c_m_axis.unwrap()))),
-                )],
-                &additional_input,
-            );
-        }
-        if self.c_n_axis.is_some_and(|ax| {
-            other_shape[ax] == self.c_fact.shape[ax] && other_shape[ax] == other_shape.volume()
-        }) {
-            return self.fuse_op(
-                model,
-                node,
-                patch,
-                vec![ProtoFusedSpec::BinPerCol(
-                    value,
-                    binop,
-                    MapOutputAxisToInput(tvec!((self.c_n_axis.unwrap(), self.c_n_axis.unwrap()))),
-                )],
-                &additional_input,
-            );
+        for (axis, other_axis, fused) in [
+            (self.c_m_axis, self.c_n_axis, ProtoFusedSpec::BinPerRow as fn(_, _, _) -> _),
+            (self.c_n_axis, self.c_m_axis, ProtoFusedSpec::BinPerCol),
+        ] {
+            if let Some(map) =
+                axis.and_then(|ax| self.map_vector_operand(&fact.shape, ax, other_axis))
+            {
+                let fused = vec![fused(value, binop, map)];
+                return self.fuse_op(model, node, patch, fused, &additional_input);
+            }
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ops::einsum::EinSum;
+    use crate::ops::math::{add, sub};
+
+    /// A batch of products followed by one row, one column and one scalar to combine, as the zero
+    /// points of a quantized product are. Returns the number of operators left after the product.
+    fn check_batched_corrections(expr: &str, m: usize, n: usize) -> TractResult<usize> {
+        let (batch, k) = (3, 5);
+        let mut model = TypedModel::default();
+        let s = model.symbols.sym("S");
+        let (a_shape, b_shape) = if expr.starts_with("bmk") {
+            ([batch, m, k], [batch, k, n])
+        } else {
+            ([batch, k, m], [batch, n, k])
+        };
+        let symbolic = |shape: [usize; 3], at: usize| {
+            let mut shape: TVec<TDim> = shape.iter().map(|d| d.to_dim()).collect();
+            shape[at] = s.to_dim();
+            shape
+        };
+        let m_axis = 1 + expr.starts_with("bkm") as usize;
+        let a = model.add_source("a", i8::fact(symbolic(a_shape, m_axis)))?;
+        let b = model.add_source("b", i8::fact(b_shape))?;
+        let per_col = model.add_source("per_col", i32::fact([batch, 1, n]))?;
+        let per_row = model.add_source("per_row", i32::fact(symbolic([batch, m, 1], 1)))?;
+        let scalar = model.add_source("scalar", i32::fact([1, 1, 1]))?;
+        let op = EinSum::new(expr.parse()?, i32::datum_type());
+        let c = model.wire_node("product", op, &[a, b])?;
+        let c = model.wire_node("minus_col", sub(), &[c[0], per_col])?;
+        let c = model.wire_node("minus_row", sub(), &[c[0], per_row])?;
+        let c = model.wire_node("plus_scalar", add(), &[c[0], scalar])?;
+        model.select_output_outlets(&c)?;
+
+        let small = |shape: &[usize], seed: usize| -> TractResult<TValue> {
+            let len = shape.iter().product::<usize>();
+            let items: Vec<i8> = (0..len).map(|i| ((i * 37 + seed) % 255) as u8 as i8).collect();
+            Ok(Tensor::from_shape(shape, &items)?.into_tvalue())
+        };
+        let large = |shape: &[usize], seed: i32| -> TractResult<TValue> {
+            let len = shape.iter().product::<usize>() as i32;
+            let items: Vec<i32> = (0..len).map(|i| (i + seed) * 100_003).collect();
+            Ok(Tensor::from_shape(shape, &items)?.into_tvalue())
+        };
+        let inputs = tvec!(
+            small(&a_shape, 11)?,
+            small(&b_shape, 5)?,
+            large(&[batch, 1, n], 1)?,
+            large(&[batch, m, 1], 1000)?,
+            large(&[1, 1, 1], 77)?,
+        );
+        let expected = model.clone().into_runnable()?.run(inputs.clone())?;
+        let optimized = model.into_optimized()?;
+        let left = optimized
+            .nodes
+            .iter()
+            .filter(|n| {
+                n.op_is::<crate::ops::binary::TypedBinOp>() || n.op.name().starts_with("Opt")
+            })
+            .filter(|n| !n.op_is::<OptMatMul>() && !n.op.name().contains("Pack"))
+            .count();
+        let found = optimized.into_runnable()?.run(inputs)?;
+        expected[0].close_enough(&found[0], Approximation::Exact)?;
+        Ok(left)
+    }
+
+    #[test]
+    fn batched_corrections_are_fused() -> TractResult<()> {
+        for expr in ["bmk,bkn->bmn", "bkm,bnk->bmn"] {
+            for (m, n) in [(1, 1), (1, 16), (7, 9), (8, 8), (16, 1), (17, 33), (70, 65)] {
+                let left = check_batched_corrections(expr, m, n)
+                    .with_context(|| format!("{expr} m:{m} n:{n}"))?;
+                assert_eq!(left, 0, "{expr} m:{m} n:{n}");
+            }
+        }
+        Ok(())
     }
 }
