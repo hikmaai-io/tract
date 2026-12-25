@@ -153,14 +153,14 @@ impl Softmax {
         // dims), so every softmax region is one contiguous row. Rows split
         // across threads while each row's reduction stays serial, keeping the
         // result bit-identical.
-        let trailing = self.axes.iter().min().is_some_and(|&first| {
-            (first..output.rank()).all(|ax| self.axes.contains(&ax) || output.shape()[ax] == 1)
-        });
+        let first = self.axes.iter().copied().min().unwrap_or(output.rank());
+        let trailing = first < output.rank()
+            && (first..output.rank()).all(|ax| self.axes.contains(&ax) || output.shape()[ax] == 1);
         if trailing
             && matches!(T::datum_type(), DatumType::F32 | DatumType::F16)
             && output.strides() == &*Tensor::natural_strides(output.shape())
         {
-            let row_len: usize = self.axes.iter().map(|&a| output.shape()[a]).product();
+            let row_len: usize = output.shape()[first..].iter().product();
             if row_len > 0 {
                 let kind = self.kind;
                 let mut output_plain = output.try_as_plain_ram_mut()?;
