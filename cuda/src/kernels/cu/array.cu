@@ -410,6 +410,44 @@ INSTANTIATE_GATHER_Q4_0(f32, float)
 INSTANTIATE_GATHER_Q4_0(f16, __half)
 INSTANTIATE_GATHER_Q4_0(bf16, __nv_bfloat16)
 
+// GatherElements: output element i copies the element of data at the coordinates
+// of i in `dims`, the shape of the indices, with the gathered axis, which has a
+// stride of 0 there, at index i. Indices wrap and default to 0 as in gather above.
+#define INSTANTIATE_GATHER_ELEMENTS(name, T)                                   \
+    extern "C" __global__ void gather_elements_##name(                         \
+        const T *data, const int64_t *indices, T *output, const int64_t len,   \
+        const int64_t axis_len, const int64_t axis_stride, const int32_t dim0, \
+        const int32_t dim1, const int32_t dim2, const int32_t dim3,            \
+        const int32_t dim4, const int32_t dim5, const int64_t stride0,         \
+        const int64_t stride1, const int64_t stride2, const int64_t stride3,   \
+        const int64_t stride4, const int64_t stride5) {                        \
+        const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;      \
+        if (i >= len)                                                          \
+            return;                                                            \
+        int64_t k = indices[i];                                                \
+        if (k < 0)                                                             \
+            k += axis_len;                                                     \
+        if (k < 0 || k >= axis_len) {                                          \
+            output[i] = (T)0;                                                  \
+            return;                                                            \
+        }                                                                      \
+        const int32_t dims[6] = {dim0, dim1, dim2, dim3, dim4, dim5};          \
+        const int64_t strides[6] = {stride0, stride1, stride2,                 \
+                                    stride3, stride4, stride5};                \
+        int64_t src = k * axis_stride;                                         \
+        int64_t rest = i;                                                      \
+        for (int32_t ax = 5; ax >= 0; ax--) {                                  \
+            src += rest % dims[ax] * strides[ax];                              \
+            rest /= dims[ax];                                                  \
+        }                                                                      \
+        output[i] = data[src];                                                 \
+    }
+
+INSTANTIATE_GATHER_ELEMENTS(f32, float)
+INSTANTIATE_GATHER_ELEMENTS(f16, __half)
+INSTANTIATE_GATHER_ELEMENTS(bf16, __nv_bfloat16)
+INSTANTIATE_GATHER_ELEMENTS(i64, int64_t)
+
 // GatherNd with f32 coordinate rows: output element i copies the element of
 // slice `row = i / inner` at `i % inner`, the slice being picked in batch
 // `row / rows` by the n coordinates of that row. Negative coordinates wrap; a
