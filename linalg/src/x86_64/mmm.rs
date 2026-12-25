@@ -738,6 +738,35 @@ mod tests {
         Ok(())
     }
 
+    /// The products take their signs from A or from B, or are widened, according to where a chunk
+    /// of 256 k holds a -128: mix the three cases in one product.
+    #[test]
+    fn avx2_8x8_i8i8_lowest_value_on_either_side() -> TractResult<()> {
+        use crate::frame::mmm::tests::packed_packed::PackedPackedProblem;
+        // A goes by rows of k, B by columns.
+        let value = |i: usize, seed: usize| ((i * 7919 + seed * 104729 + i / 13) % 255) as f32;
+        let operand = |len: usize, seed: usize, lowest: &dyn Fn(usize) -> bool| -> Vec<f32> {
+            (0..len).map(|i| if lowest(i) { -128. } else { value(i, seed) - 127. }).collect()
+        };
+        for k in [1usize, 5, 255, 256, 257, 512, 1100] {
+            for (in_a, in_b) in [(0, 0), (1, 0), (0, 1), (1, 1), (2, 1), (1, 2), (3, 2)] {
+                // Never, once in every chunk, in the odd chunks, everywhere.
+                let lowest = |how: usize| {
+                    move |k: usize| match how {
+                        0 => false,
+                        1 => k % 256 == 77,
+                        2 => k / 256 % 2 == 1,
+                        _ => true,
+                    }
+                };
+                let a = operand(8 * k, 1, &|i| lowest(in_a)(i % k));
+                let b = operand(8 * k, 2, &|i| lowest(in_b)(i / 8));
+                PackedPackedProblem::kernel(&*avx2_mmm_i32_8x8, 1, a, b).check()?;
+            }
+        }
+        Ok(())
+    }
+
     /// With f16 weights a matrix-vector product must not pad a small `m` up to the 128x1 tile,
     /// while a large `m` gets it.
     #[test]
