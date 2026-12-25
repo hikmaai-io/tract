@@ -1,11 +1,13 @@
 use crate::axes::Axis;
 use crate::internal::*;
 use ndarray::*;
+use tract_itertools::izip;
 use tract_linalg::block_quant::{
     BlockQuantStorage, PackedBlockQuantFact, PackedBlockQuantFormat, block_quant_slice,
 };
 use tract_linalg::lazy_pack::LazyPackedInput;
 use tract_linalg::mmm::{EagerPackedInput, MMMInputFormat, MMMInputValue, PackedMatrixStorage};
+use tract_linalg::multithread::par_chunks_mut;
 use tract_linalg::pack::PackedFormat;
 
 use super::ModePicker;
@@ -59,20 +61,25 @@ impl EvalOp for OptMatMulPack {
         if ctx.session == SessionId::NONE || self.packs_lazily(&input) {
             return self.do_eval(ctx, input);
         }
-        KEPT_PACKS.with_borrow_mut(|kept| {
+        let mut kept = KEPT_PACKS.with_borrow_mut(|kept| {
             kept.reap_ended();
-            let session = kept.session(ctx.session);
-            if let Kept::Packed(previous) = session.slot(ctx.node_id)
-                && let Some(repacked) = self.repack(previous, &input)?
-            {
-                return Ok(tvec!(repacked));
-            }
-            let keep = !matches!(session.slot(ctx.node_id), Kept::Cold)
-                && self.packed_format(input.shape()).is_some();
-            let output = self.do_eval(ctx, input)?;
-            session.keep(ctx.node_id, output[0].as_arc_tensor().filter(|_| keep));
-            Ok(output)
-        })
+            kept.session(ctx.session).take(ctx.node_id)
+        });
+        // The packs are not borrowed from here on: while other threads pack, this one can be given
+        // another model to run.
+        let keep = !matches!(kept, Kept::Cold) && self.packed_format(input.shape()).is_some();
+        let repacked = match &mut kept {
+            Kept::Packed(previous) => self.repack(previous, &input)?,
+            _ => None,
+        };
+        drop(kept);
+        let output = match repacked {
+            Some(repacked) => tvec!(repacked),
+            None => self.do_eval(ctx, input)?,
+        };
+        let packed = output[0].as_arc_tensor().filter(|_| keep);
+        KEPT_PACKS.with_borrow_mut(|kept| kept.session(ctx.session).keep(ctx.node_id, packed));
+        Ok(output)
     }
 
     fn drop_session(&self, session: SessionId, _node_id: usize) {
@@ -175,12 +182,19 @@ impl KeptSession {
         &mut self.slots[node_id]
     }
 
+    /// What the node kept, leaving it warm.
+    fn take(&mut self, node_id: usize) -> Kept {
+        let kept = std::mem::replace(self.slot(node_id), Kept::Warm);
+        if let Kept::Packed(previous) = &kept {
+            self.bytes -= packed_len(previous);
+        }
+        kept
+    }
+
     /// Makes `packed` the node's kept pack, or leaves the node warm when there
     /// is none or it does not fit what the session's budget has left.
     fn keep(&mut self, node_id: usize, packed: Option<&Arc<Tensor>>) {
-        if let Kept::Packed(previous) = self.slot(node_id) {
-            self.bytes -= packed_len(previous);
-        }
+        self.take(node_id);
         let len = packed.map_or(0, |packed| packed_len(packed));
         self.slots[node_id] = match packed {
             Some(packed) if self.bytes + len <= self.budget => {
@@ -340,31 +354,34 @@ impl OptMatMulPack {
             PackedMatrixStorage::new_batched(&output_shape, tvec![packed])
                 .into_tensor(input.datum_type())
         } else {
-            let mut bc_shape: TVec<usize> = input.shape().into();
-            bc_shape[self.k_axis] = 1;
-            bc_shape[self.mn_axis] = 1;
-
-            let mut values: TVec<Box<dyn MMMInputValue>> =
-                TVec::with_capacity(output_shape.iter().product());
-            for coord in indices(&*bc_shape) {
-                let offset = coord
-                    .as_array_view()
-                    .iter()
-                    .zip(input.strides())
-                    .map(|(x, s)| *x as isize * s)
-                    .sum::<isize>()
-                    * input.datum_type().size_of() as isize;
-                let view = TensorView::from_bytes(
-                    &input,
-                    offset as usize,
-                    input.shape(),
-                    input.strides(),
-                )?;
-                values.push(packer.prepare_one_view(&view, self.k_axis, self.mn_axis)?);
-            }
+            let offsets = self.matrix_offsets(&input);
+            let mut values: Vec<Option<Box<dyn MMMInputValue>>> = vec![None; offsets.len()];
+            par_chunks_mut(&mut values, 1, input.len(), |first, values| {
+                for (value, offset) in izip!(values, &offsets[first..]) {
+                    let view =
+                        TensorView::from_bytes(&input, *offset, input.shape(), input.strides())?;
+                    *value = Some(packer.prepare_one_view(&view, self.k_axis, self.mn_axis)?);
+                }
+                Ok(())
+            })?;
+            let values = values.into_iter().map(|value| value.unwrap()).collect();
             PackedMatrixStorage::new_batched(&output_shape, values).into_tensor(input.datum_type())
         };
         Ok(tvec!(stores.into_tvalue()))
+    }
+
+    /// Where each matrix of `input` starts, in bytes.
+    fn matrix_offsets(&self, input: &Tensor) -> Vec<usize> {
+        let mut batch: TVec<usize> = input.shape().into();
+        batch[self.k_axis] = 1;
+        batch[self.mn_axis] = 1;
+        let start = |coord: &[usize]| -> isize {
+            izip!(coord, input.strides()).map(|(x, stride)| *x as isize * stride).sum()
+        };
+        indices(&*batch)
+            .into_iter()
+            .map(|coord| start(coord.slice()) as usize * input.datum_type().size_of())
+            .collect()
     }
 
     /// The plain packed format `input` of this shape is packed with, if any:
@@ -399,15 +416,15 @@ impl OptMatMulPack {
         if !storage.values_mut().iter_mut().all(fits) {
             return Ok(None);
         }
-        let mut bc_shape: TVec<usize> = input.shape().into();
-        bc_shape[self.k_axis] = 1;
-        bc_shape[self.mn_axis] = 1;
-        for (value, coord) in storage.values_mut().iter_mut().zip(indices(&*bc_shape)) {
-            // `coord` walks `bc_shape`, which is `input`'s shape with two axes at 1.
-            let view = unsafe { input.view_offsetting_unchecked(coord.slice()) };
-            let packed = value.downcast_mut::<EagerPackedInput>().unwrap();
-            format.repack_tensor_view(packed, &view, self.k_axis, self.mn_axis)?;
-        }
+        let mut items: Vec<_> = izip!(storage.values_mut(), self.matrix_offsets(input)).collect();
+        par_chunks_mut(&mut items, 1, input.len(), |_, items| {
+            for (value, offset) in items {
+                let view = TensorView::from_bytes(input, *offset, input.shape(), input.strides())?;
+                let packed = value.downcast_mut::<EagerPackedInput>().unwrap();
+                format.repack_tensor_view(packed, &view, self.k_axis, self.mn_axis)?;
+            }
+            Ok(())
+        })?;
         Ok(Some(previous.clone().into_tvalue()))
     }
 
