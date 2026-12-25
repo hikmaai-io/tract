@@ -407,10 +407,14 @@ fn convert_matmul_to_cuda(
     Ok(matmul_output)
 }
 
-/// Shapes `CudaFlashAttention` takes: three or four inputs, rank 3 or 4 Q/K/V, K and V alike,
-/// and a head dim the kernel is instantiated for (see `CudaFlashAttn::padded_head_dim`).
-/// Everything else is exploded into primitives by `flatten_unfused_sdpa` instead.
+/// Whether the card runs `CudaFlashAttention` and it takes these shapes: three or four inputs,
+/// rank 3 or 4 Q/K/V, K and V alike, and a head dim the kernel is instantiated for (see
+/// `CudaFlashAttn::padded_head_dim`). Everything else is exploded into primitives by
+/// `flatten_unfused_sdpa` instead.
 fn cuda_flash_attn_supported(facts: &[&TypedFact], op: &Sdpa) -> bool {
+    if !kernels::LibraryName::FlashAttn.compiles_for(cuda_context().properties().major) {
+        return false;
+    }
     if !matches!(facts.len(), 3 | 4) {
         return false;
     }
