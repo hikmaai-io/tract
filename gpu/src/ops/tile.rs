@@ -38,7 +38,7 @@ impl EvalOp for GpuTile {
             .multipliers
             .iter()
             .map(|m| m.eval(ctx.symbols).to_usize())
-            .collect::<TractResult<_>>()?;
+            .collect::<Result<_, _>>()?;
         let out_shape: TVec<usize> =
             input.shape().iter().zip(&multipliers).map(|(d, m)| d * m).collect();
         let output = crate::turn_handler::make_tensor_for_node(ctx, dt, &out_shape)?;
