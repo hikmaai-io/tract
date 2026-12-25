@@ -1232,6 +1232,57 @@ where
     }
 }
 
+/// Packs a view of bytes in panels of `r` lanes holding `G` consecutive K for each lane in turn:
+/// `packed[panel][(k/G)*r*G + lane*G + k%G]`. Missing lanes and K are zeros.
+fn pack_k_groups<const G: usize>(
+    t: &TensorView,
+    k_axis: usize,
+    mn_axis: usize,
+    r: usize,
+    packed: &mut [u8],
+) {
+    let (k, mn) = (t.shape()[k_axis], t.shape()[mn_axis]);
+    let (k_stride, mn_stride) = (t.strides()[k_axis], t.strides()[mn_axis]);
+    if k == 0 {
+        return;
+    }
+    for (ix, panel) in packed.chunks_exact_mut(k.next_multiple_of(G) * r).enumerate() {
+        let lanes = r.min(mn - ix * r);
+        if lanes < r || !k.is_multiple_of(G) {
+            panel.fill(0);
+        }
+        for (g, group) in panel.chunks_exact_mut(r * G).enumerate() {
+            let len = G.min(k - g * G);
+            unsafe {
+                let src = t
+                    .as_ptr_unchecked::<u8>()
+                    .offset((ix * r) as isize * mn_stride + (g * G) as isize * k_stride);
+                if len == G && k_stride == 1 {
+                    for (lane, out) in group.chunks_exact_mut(G).take(lanes).enumerate() {
+                        out.copy_from_slice(
+                            &*(src.offset(lane as isize * mn_stride) as *const [u8; G]),
+                        );
+                    }
+                } else if len == G && mn_stride == 1 && lanes == 8 {
+                    let rows: [[u8; 8]; G] =
+                        std::array::from_fn(|kk| *(src.offset(kk as isize * k_stride) as *const _));
+                    for (lane, out) in group.chunks_exact_mut(G).take(8).enumerate() {
+                        for (out, row) in out.iter_mut().zip(&rows) {
+                            *out = row[lane];
+                        }
+                    }
+                } else {
+                    for (lane, out) in group.chunks_exact_mut(G).take(lanes).enumerate() {
+                        for (kk, out) in out.iter_mut().take(len).enumerate() {
+                            *out = *src.offset(lane as isize * mn_stride + kk as isize * k_stride);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 // K=4-inner packing for SDOT/relaxed-dot int8 matmul: 4 contiguous K per mn-lane.
 // Layout: out[(k/4)*r*4 + m*4 + (k%4)] = src[m,k]. k_alignment=4. Matmul path uses
 // pack_view; the conv im2col patchers feed write_with_k_outer in K-outer order.
@@ -1275,36 +1326,9 @@ impl PackedI8K4 {
         ensure!(k_axis != mn_axis, "k_axis and mn_axis must differ (both are {k_axis})");
         let k = t.shape()[k_axis];
         let mn = t.shape()[mn_axis];
-        let kp = k.div_ceil(4) * 4;
-        let pl = kp * self.r;
-        let panels = mn.div_ceil(self.r);
-        let st = t.strides();
-        let mut blob = unsafe { Blob::new_for_size_and_align(panels * pl, self.align) };
-        blob.as_bytes_mut().fill(0);
-        let (ks, ms) = (st[k_axis], st[mn_axis]);
-        let kblocks = kp / 4;
-        unsafe {
-            let src = t.as_ptr_unchecked::<i8>();
-            let dst = blob.as_mut_ptr() as *mut i8;
-            for p in 0..panels {
-                let pw = self.r.min(mn - p * self.r);
-                let panel = dst.add(p * pl);
-                let mn0 = (p * self.r) as isize;
-                for kb in 0..kblocks {
-                    for kr in 0..4 {
-                        let kk = kb * 4 + kr;
-                        if kk >= k {
-                            break;
-                        }
-                        let srow = src.offset(kk as isize * ks + mn0 * ms);
-                        let dcol = panel.add(kb * self.r * 4 + kr);
-                        for lm in 0..pw {
-                            *dcol.add(lm * 4) = *srow.offset(lm as isize * ms);
-                        }
-                    }
-                }
-            }
-        }
+        let pl = self.panel(k);
+        let mut blob = unsafe { Blob::new_for_size_and_align(self.len(k, mn), self.align) };
+        pack_k_groups::<4>(t, k_axis, mn_axis, self.r, blob.as_bytes_mut());
         Ok(Box::new(EagerPackedInput {
             fact: PackedExoticFact { format: Box::new(self.clone()), mn: mn.to_dim(), k },
             packed: blob.into(),
