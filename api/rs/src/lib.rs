@@ -500,7 +500,7 @@ impl RuntimeInterface for Runtime {
         }
         let options = tract_core::runtime::RunOptions {
             memory_sizing_hints: (!options.memory_sizing_hints.is_empty()).then_some(hints),
-            executor: options.threads.map(executor).transpose()?,
+            executor: options.threads.map(|n| executor(n, options.spin_pool)).transpose()?,
             ..Default::default()
         };
         let prepare = || self.0.prepare_with_options(model.0, &options);
@@ -515,10 +515,13 @@ impl RuntimeInterface for Runtime {
     }
 }
 
-fn executor(threads: usize) -> Result<Executor> {
+fn executor(threads: usize, spin_pool: bool) -> Result<Executor> {
+    let _ = spin_pool;
     match threads {
         0 => anyhow::bail!("RunOptions::threads must be at least 1"),
         1 => Ok(Executor::SingleThread),
+        #[cfg(feature = "multithread")]
+        _ if spin_pool => Ok(Executor::spin(threads)),
         #[cfg(feature = "multithread")]
         _ => Executor::try_multithread_with_name(threads, "tract-model"),
         #[cfg(not(feature = "multithread"))]

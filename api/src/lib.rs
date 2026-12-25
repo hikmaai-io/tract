@@ -238,6 +238,13 @@ pub struct RunOptions {
     /// on the CPU.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub threads: Option<usize>,
+
+    /// Keep the threads of `threads` spinning for a short while after each
+    /// operator instead of parking them at once. A run alone on the model goes
+    /// faster, at the price of more CPU time. When several runs overlap, one
+    /// uses the threads and the others stay on their calling thread.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub spin_pool: bool,
 }
 
 impl RunOptions {
@@ -260,6 +267,12 @@ impl RunOptions {
     /// Let a run of the model use `threads` CPU threads.
     pub fn threads(mut self, threads: usize) -> Self {
         self.threads = Some(threads);
+        self
+    }
+
+    /// Keep the threads of [`RunOptions::threads`] spinning between operators.
+    pub fn spin_pool(mut self, spin_pool: bool) -> Self {
+        self.spin_pool = spin_pool;
         self
     }
 
