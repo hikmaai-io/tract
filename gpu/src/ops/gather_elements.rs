@@ -24,9 +24,12 @@ pub struct GpuGatherElements {
 }
 
 impl GpuGatherElements {
-    /// Whether the storage and the rank of `data` fit the kernels. Its type is up to the backend.
-    pub fn is_supported_data(data: &TypedFact) -> bool {
-        data.is_plain() && data.rank() <= MAX_RANK
+    /// Whether the kernels can read these inputs. The type of the data is up to the backend.
+    pub fn is_supported(facts: &[&TypedFact]) -> bool {
+        facts[0].is_plain()
+            && facts[0].rank() <= MAX_RANK
+            && facts[1].is_plain()
+            && facts[1].datum_type == i64::datum_type()
     }
 }
 
