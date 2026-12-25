@@ -358,10 +358,14 @@ impl TypedOp for TypedBinOp {
     ) -> TractResult<Option<TypedModelPatch>> {
         if let Some(linalg_bin_op) = self.0.as_linalg_binop() {
             let input_facts = model.node_input_facts(node.id)?;
+            // The larger operand comes first, to be computed in place. When a size depends on a
+            // symbol, the larger is the one with the shape of the output.
+            let c_shape = crate::broadcast::multi_broadcast(&[
+                &*input_facts[0].shape,
+                &*input_facts[1].shape,
+            ])?;
             let must_swap_inputs =
-                input_facts.iter().collect_tuple().is_some_and(|(a_fact, b_fact)| {
-                    (a_fact.shape.volume() - b_fact.shape.volume()).prove_strict_negative()
-                });
+                *c_shape != *input_facts[0].shape && *c_shape == *input_facts[1].shape;
             let (operand_1, operand_2) = if must_swap_inputs {
                 (input_facts[1], input_facts[0])
             } else {
@@ -379,12 +383,7 @@ impl TypedOp for TypedBinOp {
 
             // Check if it can be evaluated in a
             let c_dt = self.output_datum_type(operand_1.datum_type, operand_2.datum_type)?;
-            let c_shape = crate::broadcast::multi_broadcast(&[
-                operand_1.shape.clone(),
-                operand_2.shape.clone(),
-            ])?;
-            let can_eval_in_a =
-                (c_shape.to_vec() == operand_1.shape.to_vec()) && (c_dt == operand_1.datum_type);
+            let can_eval_in_a = *c_shape == *operand_1.shape && c_dt == operand_1.datum_type;
 
             // Swap input if required
             let inputs = if must_swap_inputs {
@@ -1663,6 +1662,31 @@ mod tests {
             let found = optimized.run(inputs)?;
             for (expected, found) in expected.iter().zip(found.iter()) {
                 expected.close_enough(found, Approximation::Exact)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The bias of a product often comes first, and its size only is known.
+    #[test]
+    fn a_first_operand_smaller_than_a_symbolic_one_is_swapped() -> TractResult<()> {
+        use crate::ops::math::{add, sub};
+        for op in [add(), sub()] {
+            let mut model = TypedModel::default();
+            let s = model.symbols.sym("S");
+            let bias: Vec<f32> = (0..64).map(|i| i as f32 / 7.).collect();
+            let bias = model.add_const("bias", Tensor::from_shape(&[1, 1, 64], &bias)?)?;
+            let x = model.add_source("x", f32::fact(dims!(1, s, 64)))?;
+            let out = model.wire_node("biased", op, &[bias, x])?;
+            model.select_output_outlets(&out)?;
+            let optimized = model.clone().into_optimized()?;
+            assert!(optimized.nodes.iter().any(|n| n.op_is::<OptBinUnicast>()), "{optimized}");
+            let (model, optimized) = (model.into_runnable()?, optimized.into_runnable()?);
+            for s in [0, 1, 2, 33] {
+                let x: Vec<f32> = (0..s * 64).map(|i| (i * i) as f32 / 3.).collect();
+                let x = tvec!(Tensor::from_shape(&[1, s, 64], &x)?.into_tvalue());
+                let expected = model.run(x.clone())?;
+                expected[0].close_enough(&optimized.run(x)?[0], Approximation::Exact)?;
             }
         }
         Ok(())
