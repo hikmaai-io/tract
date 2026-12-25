@@ -7,6 +7,7 @@ use crate::ops::identity::Identity;
 use AxisOp::*;
 use tract_itertools::Itertools;
 use tract_linalg::block_quant::{BlockQuantFact, BlockQuantStorage};
+use tract_linalg::multithread::par_chunks_mut;
 use tract_ndarray::{ArrayViewD, ArrayViewMutD};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -444,7 +445,13 @@ impl AxisOp {
                     self.change_shape_array(&mut shape, false)?;
                     return tensor.set_shape(&shape);
                 }
-                *tensor = tensor.moved_axis(*from, *to)?;
+                let len = tensor.len();
+                *tensor = tensor.moved_axis_with(*from, *to, |output, block, fill| {
+                    par_chunks_mut(output, block, len, |first, output| {
+                        fill(first, output);
+                        Ok(())
+                    })
+                })?;
                 Ok(())
             }
             Reshape(at, from, to) => {
