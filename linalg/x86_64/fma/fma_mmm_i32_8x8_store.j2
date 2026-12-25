@@ -11,13 +11,13 @@
     {% for col in range(0, 8) %}
         mov r10, r8
         {% for row in range(0, 4) %}
-            extractps   ebx, xmm{{col}}, {{row}}
+            vextractps  ebx, xmm{{col}}, {{row}}
             mov         byte ptr [r10], bl
             add         r10, rsi
         {% endfor %}
         vperm2f128  ymm{{col}},   ymm{{col}},   ymm{{col}},  1
         {% for row in range(0, 4) %}
-            extractps   ebx, xmm{{col}}, {{row}}
+            vextractps  ebx, xmm{{col}}, {{row}}
             mov         byte ptr [r10], bl
             add         r10, rsi
         {% endfor %}
@@ -35,13 +35,13 @@
     {% for col in range(0, 8) %}
         mov r10,    r8
         {% for row in range(0, 4) %}
-            extractps   ebx, xmm{{col}}, {{row}}
+            vextractps  ebx, xmm{{col}}, {{row}}
             mov         dword ptr [r10], ebx
             add         r10, rsi
         {% endfor %}
         vperm2f128  ymm{{col}},   ymm{{col}},   ymm{{col}},  1
         {% for row in range(0, 4) %}
-            extractps   ebx, xmm{{col}}, {{row}}
+            vextractps  ebx, xmm{{col}}, {{row}}
             mov         dword ptr [r10], ebx
             add         r10, rsi
         {% endfor %}
