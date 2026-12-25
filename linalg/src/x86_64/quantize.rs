@@ -9,7 +9,13 @@ pub fn avx2_range_with_zero_f32(xs: &[f32]) -> (f32, f32) {
 #[cfg(target_arch = "x86_64")]
 pub fn avx2_quantize_u8_f32(xs: &[f32], ys: &mut [u8], scale: f32, zero_point: u8, mask: u8) {
     assert_eq!(xs.len(), ys.len());
-    unsafe { quantize(xs, ys, scale, zero_point, mask) }
+    unsafe { quantize_avx2(xs, ys, scale, zero_point, mask) }
+}
+
+#[cfg(target_arch = "x86_64")]
+pub fn avx512_quantize_u8_f32(xs: &[f32], ys: &mut [u8], scale: f32, zero_point: u8, mask: u8) {
+    assert_eq!(xs.len(), ys.len());
+    unsafe { quantize_avx512(xs, ys, scale, zero_point, mask) }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -38,74 +44,101 @@ fn range_with_zero(xs: &[f32]) -> (f32, f32) {
     (mins.into_iter().fold(least, f32::min) + 0., maxs.into_iter().fold(most, f32::max) + 0.)
 }
 
+/// Next to this value, 1.5 * 2^23, an f32 has no fraction: adding a number to it rounds the number
+/// to an integer, which is in the low bits of the sum. The bits of a sum out of the range where this
+/// holds are above or below those of any u8.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-fn quantize(xs: &[f32], ys: &mut [u8], scale: f32, zero_point: u8, mask: u8) {
+const SHIFT: f32 = 12_582_912.;
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+fn quantize_avx2(xs: &[f32], ys: &mut [u8], scale: f32, zero_point: u8, mask: u8) {
+    let Some((reciprocals, far)) = crate::generic::quantize::reciprocal(scale) else {
+        return crate::generic::quantize::quantize_u8_f32(xs, ys, scale, zero_point, mask);
+    };
     let (xs, last_xs) = xs.as_chunks::<32>();
     let (ys, last_ys) = ys.as_chunks_mut::<32>();
-    let reciprocal = crate::generic::quantize::reciprocal(scale);
-    let scales = _mm256_set1_ps(scale);
+    let reciprocals = _mm256_set1_ps(reciprocals);
+    let far = _mm256_castps_si256(_mm256_set1_ps(far));
+    let shift = _mm256_set1_ps(SHIFT + zero_point as f32);
+    let no_sign = _mm256_set1_epi32(i32::MAX);
+    let masks = _mm256_set1_epi8(mask as i8);
+    // The packs work by half: this puts the groups of four bytes back in order.
+    let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
     for (xs, ys) in xs.iter().zip(ys) {
-        let x: [__m256; 4] =
-            std::array::from_fn(|i| unsafe { _mm256_loadu_ps(xs.as_ptr().add(8 * i)) });
-        let near_tie = match reciprocal {
-            Some((reciprocal, far)) => {
-                let (reciprocal, far) = (_mm256_set1_ps(reciprocal), _mm256_set1_ps(far));
-                let sign = _mm256_set1_ps(-0.);
-                let mut near = _mm256_setzero_ps();
-                let mut quotients = x;
-                for quotient in &mut quotients {
-                    *quotient = _mm256_mul_ps(*quotient, reciprocal);
-                    let rounded = _mm256_round_ps::<NEAREST>(*quotient);
-                    let fraction = _mm256_andnot_ps(sign, _mm256_sub_ps(*quotient, rounded));
-                    near = _mm256_or_ps(near, _mm256_cmp_ps::<_CMP_GT_OQ>(fraction, far));
-                }
-                quantize_32(quotients, ys, zero_point, mask);
-                _mm256_movemask_ps(near) != 0
-            }
-            None => true,
-        };
+        let mut fractions = _mm256_setzero_si256();
+        let [a, b, c, d] = std::array::from_fn(|i| {
+            let x = unsafe { _mm256_loadu_ps(xs.as_ptr().add(8 * i)) };
+            let sum = _mm256_fmadd_ps(x, reciprocals, shift);
+            let sum = _mm256_max_ps(sum, _mm256_setzero_ps());
+            let fraction = _mm256_fmsub_ps(x, reciprocals, _mm256_sub_ps(sum, shift));
+            // Compared as integers, a NaN is above any number.
+            let fraction = _mm256_and_si256(_mm256_castps_si256(fraction), no_sign);
+            fractions = _mm256_max_epi32(fractions, fraction);
+            _mm256_sub_epi32(_mm256_castps_si256(sum), _mm256_set1_epi32(SHIFT.to_bits() as i32))
+        });
+        let near_tie = _mm256_movemask_epi8(_mm256_cmpgt_epi32(fractions, far)) != 0;
         if near_tie {
-            let mut quotients = x;
-            for quotient in &mut quotients {
-                *quotient = _mm256_div_ps(*quotient, scales);
-            }
-            quantize_32(quotients, ys, zero_point, mask);
+            crate::generic::quantize::quantize_u8_f32(xs, ys, scale, zero_point, mask);
+        } else {
+            let y = _mm256_packus_epi16(_mm256_packs_epi32(a, b), _mm256_packs_epi32(c, d));
+            let y = _mm256_xor_si256(_mm256_permutevar8x32_epi32(y, order), masks);
+            unsafe { _mm256_storeu_si256(ys.as_mut_ptr() as *mut __m256i, y) }
         }
     }
     crate::generic::quantize::quantize_u8_f32(last_xs, last_ys, scale, zero_point, mask);
 }
 
 #[cfg(target_arch = "x86_64")]
-const NEAREST: i32 = _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC;
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[inline]
-fn quantize_32(quotients: [__m256; 4], ys: &mut [u8; 32], zero_point: u8, mask: u8) {
-    // The conversion gives i32::MIN out of the range of i32, which is right for the low side only.
-    let most = _mm256_set1_ps(512.);
-    let [a, b, c, d] = quotients.map(|quotient| {
-        let quotient = _mm256_and_ps(quotient, _mm256_cmp_ps::<_CMP_ORD_Q>(quotient, quotient));
-        _mm256_cvtps_epi32(_mm256_min_ps(quotient, most))
-    });
-    let zero_point = _mm256_set1_epi16(zero_point as i16);
-    let low = _mm256_adds_epi16(_mm256_packs_epi32(a, b), zero_point);
-    let high = _mm256_adds_epi16(_mm256_packs_epi32(c, d), zero_point);
-    // The packs work by half: this puts the groups of four bytes back in order.
-    let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
-    let y = _mm256_permutevar8x32_epi32(_mm256_packus_epi16(low, high), order);
-    let y = _mm256_xor_si256(y, _mm256_set1_epi8(mask as i8));
-    unsafe { _mm256_storeu_si256(ys.as_mut_ptr() as *mut __m256i, y) }
+#[target_feature(enable = "avx512f,avx512bw")]
+fn quantize_avx512(xs: &[f32], ys: &mut [u8], scale: f32, zero_point: u8, mask: u8) {
+    let Some((reciprocals, far)) = crate::generic::quantize::reciprocal(scale) else {
+        return crate::generic::quantize::quantize_u8_f32(xs, ys, scale, zero_point, mask);
+    };
+    let (xs, last_xs) = xs.as_chunks::<64>();
+    let (ys, last_ys) = ys.as_chunks_mut::<64>();
+    let reciprocals = _mm512_set1_ps(reciprocals);
+    let far = _mm512_castps_si512(_mm512_set1_ps(far));
+    let shift = _mm512_set1_ps(SHIFT + zero_point as f32);
+    let no_sign = _mm512_set1_epi32(i32::MAX);
+    let masks = _mm512_set1_epi8(mask as i8);
+    // The packs work by quarter: this puts the groups of four bytes back in order.
+    let order = _mm512_setr_epi32(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+    for (xs, ys) in xs.iter().zip(ys) {
+        let mut fractions = _mm512_setzero_si512();
+        let [a, b, c, d] = std::array::from_fn(|i| {
+            let x = unsafe { _mm512_loadu_ps(xs.as_ptr().add(16 * i)) };
+            let sum = _mm512_fmadd_ps(x, reciprocals, shift);
+            let sum = _mm512_max_ps(sum, _mm512_setzero_ps());
+            let fraction = _mm512_fmsub_ps(x, reciprocals, _mm512_sub_ps(sum, shift));
+            // Compared as integers, a NaN is above any number.
+            let fraction = _mm512_and_si512(_mm512_castps_si512(fraction), no_sign);
+            fractions = _mm512_max_epi32(fractions, fraction);
+            _mm512_sub_epi32(_mm512_castps_si512(sum), _mm512_set1_epi32(SHIFT.to_bits() as i32))
+        });
+        let near_tie = _mm512_cmpgt_epi32_mask(fractions, far) != 0;
+        if near_tie {
+            crate::generic::quantize::quantize_u8_f32(xs, ys, scale, zero_point, mask);
+        } else {
+            let y = _mm512_packus_epi16(_mm512_packs_epi32(a, b), _mm512_packs_epi32(c, d));
+            let y = _mm512_xor_si512(_mm512_permutexvar_epi32(order, y), masks);
+            unsafe { _mm512_storeu_si512(ys.as_mut_ptr() as *mut __m512i, y) }
+        }
+    }
+    crate::generic::quantize::quantize_u8_f32(last_xs, last_ys, scale, zero_point, mask);
 }
 
 bail_stub!(x86_64; pub fn avx2_range_with_zero_f32(&[f32]) -> (f32, f32));
 bail_stub!(x86_64; pub fn avx2_quantize_u8_f32(&[f32], &mut [u8], f32, u8, u8));
+bail_stub!(x86_64; pub fn avx512_quantize_u8_f32(&[f32], &mut [u8], f32, u8, u8));
 
 submit_routine!(x86_64; RangeWithZeroF32, RangeWithZero, "avx2_range_with_zero_f32",
                 avx2_range_with_zero_f32, isa(X86_64Avx2));
 submit_routine!(x86_64; QuantizeU8F32, QuantizeU8, "avx2_quantize_u8_f32",
-                avx2_quantize_u8_f32, isa(X86_64Avx2));
+                avx2_quantize_u8_f32, isa(X86_64Avx2, X86_64Fma));
+// Every core with AVX512_VNNI has the AVX512BW this kernel needs.
+submit_routine!(x86_64; QuantizeU8F32, QuantizeU8, "avx512_quantize_u8_f32",
+                avx512_quantize_u8_f32, isa(X86_64Avx512Vnni));
 
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
@@ -120,8 +153,11 @@ mod tests {
 
     #[test]
     fn quantize() {
-        if is_x86_feature_detected!("avx2") {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
             tests::check_quantize(super::avx2_quantize_u8_f32);
+        }
+        if is_x86_feature_detected!("avx512bw") {
+            tests::check_quantize(super::avx512_quantize_u8_f32);
         }
     }
 }
