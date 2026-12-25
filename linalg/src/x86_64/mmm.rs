@@ -218,7 +218,7 @@ MMMExternKernel! { x86_64; avx_mmm_i32_8x4<i32>(8,4)@(256,4) isa(X86_64Avx)
 }
 
 MMMExternKernel! { x86_64; avx2_mmm_i32_8x8<i32>(8,8)@(256,4) isa(X86_64Avx2)
-    packing[1] = i8i8 => |k| k.with_packing(PackedI8K4Maddubs, PackedI8K4::new(8));
+    packing[1] = i8i8 => |k| k.with_packing(PackedI8K4Maddubs, PackedI8K4::new(8).offset_as_u8());
 
     store(i8)
 }
@@ -739,29 +739,36 @@ mod tests {
         Ok(())
     }
 
-    /// Pairs of k values summing up to the bounds under which a block offsets the other operand,
-    /// and over them, in runs of blocks which make the kernel go from one of its loops to another.
+    /// Values of A at the bounds of each kind of block, alone and in runs, against the extreme
+    /// values of B.
     #[test]
-    fn avx2_8x8_i8i8_bounded_on_either_side() -> TractResult<()> {
+    fn avx2_8x8_i8i8_kinds_of_blocks() -> TractResult<()> {
         use crate::frame::mmm::tests::packed_packed::PackedPackedProblem;
-        let bounded = [64f32, 64., -64., -63., 127., 1., -128., 127., -127., 0., 33., -7.];
-        let unbounded = [65f32, 64., -64., -64., 127., 127., -128., -128., -128., -1., 2., 127.];
-        for k in [1usize, 5, 255, 256, 257, 512, 1100] {
-            for (in_a, in_b) in [(0, 0), (1, 0), (0, 1), (1, 1), (2, 1), (1, 2), (3, 2), (3, 3)] {
-                let value = |how: usize, k: usize, seed: usize| {
-                    let over = match how {
-                        0 => false,
-                        1 => k % 256 == 77,
-                        2 => k / 24 % 2 == 1,
-                        _ => true,
-                    };
-                    let pair = (k / 2 * 5 + seed) % 6;
-                    if over { unbounded[pair * 2 + k % 2] } else { bounded[pair * 2 + k % 2] }
-                };
-                // A goes by rows of k, B by columns.
-                let a: Vec<f32> = (0..8 * k).map(|i| value(in_a, i % k, i / k)).collect();
-                let b: Vec<f32> = (0..8 * k).map(|i| value(in_b, i / 8, i % 8 * 3)).collect();
-                PackedPackedProblem::kernel(&*avx2_mmm_i32_8x8, 1, a, b).check()?;
+        let joined = [64f32, -64.];
+        let alone = [64f32, 64., -64., -64., 127., 1., -128., 127., -127., 0., 33., -7.];
+        let wide = [65f32, 64., -64., -65., 127., 127., -128., -128., -128., -1., 2., 127.];
+        let b_values = [127f32, 127., -128., -128., 127., -128., -128., 127., 0., 1., -1., -37.];
+        for k in [1usize, 5, 8, 12, 255, 256, 257, 512, 1100] {
+            for others in [&alone, &wide] {
+                for (every, run) in
+                    [(usize::MAX, 0), (256, 1), (256, 4), (200, 8), (48, 24), (1, 1)]
+                {
+                    for seed in 0..3 {
+                        let a = |row: usize, k: usize| {
+                            let k = k + seed * 4;
+                            if k % every < run {
+                                others[(k / 2 * 5 + row) % 6 * 2 + k % 2]
+                            } else {
+                                joined[k % 2]
+                            }
+                        };
+                        let b = |col: usize, k: usize| b_values[(k * 7 + col * 5 + k / 12) % 12];
+                        // A goes by rows of k, B by columns.
+                        let a: Vec<f32> = (0..8 * k).map(|i| a(i / k, i % k)).collect();
+                        let b: Vec<f32> = (0..8 * k).map(|i| b(i % 8, i / 8)).collect();
+                        PackedPackedProblem::kernel(&*avx2_mmm_i32_8x8, 1, a, b).check()?;
+                    }
+                }
             }
         }
         Ok(())

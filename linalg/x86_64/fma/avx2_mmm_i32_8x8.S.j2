@@ -109,41 +109,52 @@ avx2_mmm_i32_8x8_{{suffix}} proc
 
 {{L}}main_loop_packed_packed_i8i8:
     // A is PackedI8K4Maddubs: by block of 4 K, 32 bytes, lane m = A[m, 4kb..4kb+3], then the
-    // biases of its rows and the wide flags of its blocks. B is PackedI8K4: by block, 32 bytes,
-    // lane n = B[n, 4kb..4kb+3].
+    // biases of its rows and the kinds of its blocks. B is PackedI8K4, offset as u8: by block, 32
+    // bytes, lane n = B[n, 4kb..4kb+3] + 128.
     //
-    // VPMADDUBSW sums pairs of products of an unsigned and a signed byte in an i16. With one
-    // operand offset by +128 to be the unsigned one, a pair can not overflow if the two values
-    // of the other sum to -127..=128: 255 * 128 fits. Each block offsets B if A is so bounded,
-    // or else A if B is, or else widens its products. The bias of the offsets, 128 * sum_k of
-    // the signed operand, is removed after the loop.
+    // VPMADDUBSW sums pairs of products of an unsigned and a signed byte in an i16. The kind of a
+    // block tells if these sums fit, and if they still do once added to the ones of the next block,
+    // which saves a VPMADDWD out of two.
 
     add             rcx,    3
     shr             rcx,    2                      // rcx <- ceil(k/4) K=4 blocks
     mov             r8,     rcx
     shl             r8,     5
-    lea             r8,     [rax + r8 + 32]        // r8 <- wide flags
+    lea             r8,     [rax + r8 + 32]        // r8 <- kinds of the blocks
 
     vpcmpeqd        ymm15,  ymm15,  ymm15
-    vpabsb          ymm11,  ymm15                  // 1 in every byte
     vpsrlw          ymm10,  ymm15,  15             // 1 in every i16
-    vpsrlw          ymm8,   ymm15,  9              // 127 in every i16
-    vpsllw          ymm15,  ymm11,  7              // 128 in every byte
-    vpxor           ymm14,  ymm14,  ymm14          // sum_k B[n] over the blocks offsetting A
+    vpsrlw          ymm11,  ymm15,  8              // 255 in every i16
 
 {{L}}loop_i8i8:
-    cmp             byte ptr [r8], 0
-    jne             {{L}}wide_a_i8i8
+    cmp             byte ptr [r8], 1
+    jae             {{L}}not_joined_i8i8
+    vmovdqu         ymm8,   ymmword ptr [rax]
+    vmovdqu         ymm9,   ymmword ptr [rax + 32]
+    {% for n in range(0, 8) %}
+    vpbroadcastd    ymm12,  dword ptr [rbx + {{n * 4}}]
+    vpbroadcastd    ymm13,  dword ptr [rbx + {{n * 4 + 32}}]
+    vpmaddubsw      ymm12,  ymm12,  ymm8
+    vpmaddubsw      ymm13,  ymm13,  ymm9
+    vpaddw          ymm12,  ymm12,  ymm13
+    vpmaddwd        ymm12,  ymm12,  ymm10
+    vpaddd          ymm{{n}}, ymm{{n}}, ymm12
+    {% endfor %}
+    add             rax,    64
+    add             rbx,    64
+    add             r8,     2
+    sub             rcx,    2
+    jnz             {{L}}loop_i8i8
+    jmp             {{L}}unbias_i8i8
+
+{{L}}not_joined_i8i8:
     vmovdqu         ymm9,   ymmword ptr [rax]
-    {% for half in range(0, 2) %}
-    vbroadcasti128  ymm13,  xmmword ptr [rbx + {{half}} * 16]
-    vpxor           ymm13,  ymm13,  ymm15
-    {% for n in range(0, 4) %}
-    vpshufd         ymm12,  ymm13,  {{n * 85}}
+    jne             {{L}}wide_i8i8
+    {% for n in range(0, 8) %}
+    vpbroadcastd    ymm12,  dword ptr [rbx + {{n * 4}}]
     vpmaddubsw      ymm12,  ymm12,  ymm9
     vpmaddwd        ymm12,  ymm12,  ymm10
-    vpaddd          ymm{{half * 4 + n}}, ymm{{half * 4 + n}}, ymm12
-    {% endfor %}
+    vpaddd          ymm{{n}}, ymm{{n}}, ymm12
     {% endfor %}
 
 {{L}}next_i8i8:
@@ -153,61 +164,32 @@ avx2_mmm_i32_8x8_{{suffix}} proc
     dec             rcx
     jnz             {{L}}loop_i8i8
 
+{{L}}unbias_i8i8:
     // rax is on the biases of the rows of A
-    vpslld          ymm14,  ymm14,  7
-    vpermq          ymm13,  ymm14,  68
-    vpermq          ymm14,  ymm14,  238
     vmovdqu         ymm9,   ymmword ptr [rax]
     {% for n in range(0, 8) %}
-    vpshufd         ymm12,  ymm{{13 + n // 4}}, {{n % 4 * 85}}
-    vpaddd          ymm12,  ymm12,  ymm9
-    vpsubd          ymm{{n}}, ymm{{n}}, ymm12
+    vpsubd          ymm{{n}}, ymm{{n}}, ymm9
     {% endfor %}
     jmp             {{L}}non_linear_loop
 
-{{L}}wide_a_i8i8:
-    vpmaddubsw      ymm12,  ymm11,  ymmword ptr [rbx]
-    vpaddw          ymm9,   ymm12,  ymm8
-    vpsrlw          ymm9,   ymm9,   8
-    vptest          ymm9,   ymm9
-    jnz             {{L}}wide_a_and_b_i8i8
-    vpmaddwd        ymm12,  ymm12,  ymm10
-    vpaddd          ymm14,  ymm14,  ymm12
-    vpxor           ymm9,   ymm15,  ymmword ptr [rax]
-    {% for half in range(0, 2) %}
-    vbroadcasti128  ymm13,  xmmword ptr [rbx + {{half}} * 16]
-    {% for n in range(0, 4) %}
-    vpshufd         ymm12,  ymm13,  {{n * 85}}
-    vpmaddubsw      ymm12,  ymm9,   ymm12
-    vpmaddwd        ymm12,  ymm12,  ymm10
-    vpaddd          ymm{{half * 4 + n}}, ymm{{half * 4 + n}}, ymm12
-    {% endfor %}
-    {% endfor %}
-    jmp             {{L}}next_i8i8
-
-{{L}}wide_a_and_b_i8i8:
-    // The even and odd k bytes are sign-extended to i16.
-    vmovdqu         ymm9,   ymmword ptr [rax]
+{{L}}wide_i8i8:
+    // The even and odd k bytes are extended to i16.
     vpsllw          ymm8,   ymm9,   8
     vpsraw          ymm8,   ymm8,   8              // A[m], k = 0, 2
     vpsraw          ymm9,   ymm9,   8              // A[m], k = 1, 3
     {% for half in range(0, 2) %}
-    vbroadcasti128  ymm11,  xmmword ptr [rbx + {{half}} * 16]
-    vpsllw          ymm13,  ymm11,  8
-    vpsraw          ymm13,  ymm13,  8              // B[n], k = 0, 2
-    vpsraw          ymm11,  ymm11,  8              // B[n], k = 1, 3
+    vbroadcasti128  ymm14,  xmmword ptr [rbx + {{half}} * 16]
+    vpand           ymm13,  ymm14,  ymm11          // B[n] + 128, k = 0, 2
+    vpsrlw          ymm14,  ymm14,  8              // B[n] + 128, k = 1, 3
     {% for n in range(0, 4) %}
     vpshufd         ymm12,  ymm13,  {{n * 85}}
     vpmaddwd        ymm12,  ymm12,  ymm8
     vpaddd          ymm{{half * 4 + n}}, ymm{{half * 4 + n}}, ymm12
-    vpshufd         ymm12,  ymm11,  {{n * 85}}
+    vpshufd         ymm12,  ymm14,  {{n * 85}}
     vpmaddwd        ymm12,  ymm12,  ymm9
     vpaddd          ymm{{half * 4 + n}}, ymm{{half * 4 + n}}, ymm12
     {% endfor %}
     {% endfor %}
-    vpsrlw          ymm11,  ymm15,  7              // 1 in every byte
-    vpsllw          ymm8,   ymm10,  7
-    vpsubw          ymm8,   ymm8,   ymm10          // 127 in every i16
     jmp             {{L}}next_i8i8
 
 {% set from = 0 %}{% set to = 7 %}{% include "fma_mmm_i32_scalars.j2" %}
