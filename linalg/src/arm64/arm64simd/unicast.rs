@@ -2,7 +2,7 @@ routine_unicast_rust!(aarch64;
     f32,
     arm64simd_unicast_mul_f32_16n,
     16,
-    4,
+    1,
     #[inline(never)]
     fn run(a: &mut [f32], b: &[f32]) {
         assert!(a.len() == b.len());
@@ -40,7 +40,7 @@ routine_unicast_rust!(aarch64;
     f32,
     arm64simd_unicast_add_f32_16n,
     16,
-    4,
+    1,
     #[inline(never)]
     fn run(a: &mut [f32], b: &[f32]) {
         assert!(a.len() == b.len());
@@ -78,7 +78,7 @@ routine_unicast_rust!(aarch64;
     f32,
     arm64simd_unicast_sub_f32_16n,
     16,
-    4,
+    1,
     #[inline(never)]
     fn run(a: &mut [f32], b: &[f32]) {
         assert!(a.len() == b.len());
@@ -116,7 +116,7 @@ routine_unicast_rust!(aarch64;
     f32,
     arm64simd_unicast_subf_f32_16n,
     16,
-    4,
+    1,
     #[inline(never)]
     fn run(a: &mut [f32], b: &[f32]) {
         assert!(a.len() == b.len());
@@ -154,7 +154,7 @@ routine_unicast_rust!(aarch64;
     f32,
     arm64simd_unicast_max_f32_16n,
     16,
-    4,
+    1,
     #[inline(never)]
     fn run(a: &mut [f32], b: &[f32]) {
         assert!(a.len() == b.len());
@@ -192,7 +192,7 @@ routine_unicast_rust!(aarch64;
     f32,
     arm64simd_unicast_min_f32_16n,
     16,
-    4,
+    1,
     #[inline(never)]
     fn run(a: &mut [f32], b: &[f32]) {
         assert!(a.len() == b.len());

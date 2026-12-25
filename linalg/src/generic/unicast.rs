@@ -3,7 +3,7 @@ routine_unicast_rust!(generic;
     f32,
     SUnicastMul4,
     4,
-    4,
+    1,
     fn run(a: &mut [f32], b: &[f32]) {
         debug_assert!(a.len() == b.len());
         debug_assert!(a.len() % Self::nr() == 0);
@@ -18,7 +18,7 @@ routine_unicast_rust!(generic;
     f32,
     SUnicastAdd4,
     4,
-    4,
+    1,
     fn run(a: &mut [f32], b: &[f32]) {
         debug_assert!(a.len() == b.len());
         debug_assert!(a.len() % Self::nr() == 0);
@@ -33,7 +33,7 @@ routine_unicast_rust!(generic;
     f32,
     SUnicastSub4,
     4,
-    4,
+    1,
     fn run(a: &mut [f32], b: &[f32]) {
         debug_assert!(a.len() == b.len());
         debug_assert!(a.len() % Self::nr() == 0);
@@ -48,7 +48,7 @@ routine_unicast_rust!(generic;
     f32,
     SUnicastSubF4,
     4,
-    4,
+    1,
     fn run(a: &mut [f32], b: &[f32]) {
         debug_assert!(a.len() == b.len());
         debug_assert!(a.len() % Self::nr() == 0);
@@ -63,7 +63,7 @@ routine_unicast_rust!(generic;
     f32,
     SUnicastDiv4,
     4,
-    4,
+    1,
     fn run(a: &mut [f32], b: &[f32]) {
         debug_assert!(a.len() == b.len());
         debug_assert!(a.len() % Self::nr() == 0);
@@ -78,7 +78,7 @@ routine_unicast_rust!(generic;
     f32,
     SUnicastDivF4,
     4,
-    4,
+    1,
     fn run(a: &mut [f32], b: &[f32]) {
         debug_assert!(a.len() == b.len());
         debug_assert!(a.len() % Self::nr() == 0);
@@ -93,7 +93,7 @@ routine_unicast_rust!(generic;
     f32,
     SUnicastMin4,
     4,
-    4,
+    1,
     fn run(a: &mut [f32], b: &[f32]) {
         debug_assert!(a.len() == b.len());
         debug_assert!(a.len() % Self::nr() == 0);
@@ -108,7 +108,7 @@ routine_unicast_rust!(generic;
     f32,
     SUnicastMax4,
     4,
-    4,
+    1,
     fn run(a: &mut [f32], b: &[f32]) {
         debug_assert!(a.len() == b.len());
         debug_assert!(a.len() % Self::nr() == 0);
