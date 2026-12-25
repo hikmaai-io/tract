@@ -112,9 +112,8 @@ FMA ports — Cascade Lake / Cooper Lake / Ice Lake-SP and later Xeons. On a
 single-512-FMA client core, one 512-bit `vpdpbusd`/cycle equals two 256-bit
 `vpdpbusd`/cycle in MAC/s, so the wider tile is pure overhead and *regresses*
 real matmuls (measured: int8 LLM/TDNN prefill −4…−11% on an i9-11900KB). So
-`plug_avx512vnni` registers the 16×16 kernel — in both the `qmmm_i32` picker and
-`mmm_impls` (hence the einsum scorer) — only when `wide_vnni_tile_pays()` is
-true. On AMD it is, whatever the width of the units: the zmm kernel spends half the
+the `qmmm_i32` picker names the 16×16 kernel, and the einsum scorer prefers it to
+the 8×8, only when `wide_vnni_tile_pays()` is true. On AMD it is, whatever the width of the units: the zmm kernel spends half the
 instructions on the same MACs. The other single-FMA cores keep `main`'s always-8×8 behaviour.
 
 Off AMD, `wide_vnni_tile_pays()` **measures** rather than guessing from a CPU model table:
@@ -142,9 +141,8 @@ einsum kernel scorer), selection among equal-quality kernels uses
 | all 8×8 kernels | 0 |
 
 So for unknown shapes: AMX 16×16 ≻ VNNI 16×16 ≻ {VNNI/AMX 8×8}. When AMX is
-absent, VNNI 16×16 is the int8 champion **on dual-FMA cores** — on single-FMA
-cores it is not pushed into `mmm_impls`, so its boost never applies and the
-scorer falls back to the 8×8 kernel.
+absent, VNNI 16×16 is the int8 champion **on dual-FMA cores and on AMD** — on other single-FMA
+cores its boost is negative and the scorer falls back to the 8×8 kernel.
 
 ## Testing and a cautionary tale
 

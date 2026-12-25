@@ -246,8 +246,8 @@ MMMExternKernel! { x86_64; avx512vnni_mmm_i32_8x8<i32>(8,8)@(256,4) isa(X86_64Av
 // iteration. B is packed as u8, offset by 128, so that A is read as an embedded
 // broadcast; a per-row correction removes the offset. This is the int8
 // throughput tier of qmmm_i32 for cores with AVX-512-VNNI but no AMX *and two
-// 512-bit FMA ports* (Cascade Lake / Cooper Lake / Ice Lake-SP servers), and for AMD. The
-// 2x work/iteration only turns into 2x throughput when the core has two
+// 512-bit FMA ports* (Cascade Lake / Cooper Lake / Ice Lake-SP servers), and for AMD. On Intel
+// the 2x work/iteration only turns into 2x throughput when the core has two
 // 512-bit FMA units to retire two VPDPBUSD/zmm per cycle; single-512-FMA
 // client cores (Ice Lake-U / Tiger Lake / Rocket Lake) get no gain and stay on
 // the 8x8 ymm kernel -- see `wide_vnni_tile_pays()` in `fma_width.rs`.
@@ -336,8 +336,7 @@ MMMExternKernel! { x86_64; avx512amx_mmm_f32_16x16<f32>(16,16)@(64,4) isa(X86_64
 /// Ice Lake-SP and later Xeons). On a single-512-FMA client core (Ice Lake-U / Tiger Lake /
 /// Rocket Lake) one 512-bit VPDPBUSD/cycle delivers the same MAC/s as two 256-bit
 /// VPDPBUSD/cycle, so the wider tile is pure overhead (extra A-packing, the 16-column +128 bias
-/// correction, a bigger epilogue) and regresses real matmuls -- e.g. -4..-11% on int8 LLM/TDNN
-/// prefill on an i9-11900KB. So this tier names the 16x16 only on AMD, where it is ahead at any
+/// correction, a bigger epilogue) and regresses real matmuls. So this tier names the 16x16 only on AMD, where it is ahead at any
 /// width of the units, and on dual-FMA cores; the einsum scorer is held off it by
 /// `AVX512VNNI_WIDE_TILE` going negative elsewhere.
 ///

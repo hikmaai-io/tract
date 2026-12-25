@@ -46,22 +46,28 @@ pub fn avx512_fma_units() -> u8 {
     *UNITS.get_or_init(detect_fma_units)
 }
 
-/// Whether the zmm 16x16 VNNI kernel out-runs the ymm 8x8 one on this core: on AMD, and
-/// elsewhere with two 512-bit FMA ports. `TRACT_AVX512_FMA_UNITS` decides for both.
+/// Whether the zmm 16x16 VNNI kernel out-runs the ymm 8x8 one on this core, which must have
+/// AVX-512-VNNI: on AMD, and elsewhere with two 512-bit FMA ports. A valid
+/// `TRACT_AVX512_FMA_UNITS` decides for both.
 pub fn wide_vnni_tile_pays() -> bool {
-    let forced = crate::knobs::TRACT_AVX512_FMA_UNITS.get().is_some();
-    (super::vendor() == super::Vendor::Amd && !forced) || avx512_fma_units() >= 2
+    let amd = super::vendor() == super::Vendor::Amd && forced_fma_units().is_none();
+    amd || avx512_fma_units() >= 2
+}
+
+fn forced_fma_units() -> Option<u8> {
+    match crate::knobs::TRACT_AVX512_FMA_UNITS.get()?.trim() {
+        "1" => Some(1),
+        "2" => Some(2),
+        _ => None,
+    }
 }
 
 fn detect_fma_units() -> u8 {
-    if let Some(v) = crate::knobs::TRACT_AVX512_FMA_UNITS.get() {
-        match v.trim() {
-            "1" => return 1,
-            "2" => return 2,
-            other => log::warn!(
-                "TRACT_AVX512_FMA_UNITS={other:?} not understood (expected 1 or 2); probing"
-            ),
-        }
+    if let Some(units) = forced_fma_units() {
+        return units;
+    }
+    if let Some(other) = crate::knobs::TRACT_AVX512_FMA_UNITS.get() {
+        log::warn!("TRACT_AVX512_FMA_UNITS={other:?} not understood (expected 1 or 2); probing");
     }
     // VPDPBUSD (and the zmm 16x16 kernel) require AVX-512-VNNI; without it the
     // wide kernel is never selected, so the safe single-FMA answer is correct.
