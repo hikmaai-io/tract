@@ -60,6 +60,7 @@ pub fn is_supported(mini_op: &dyn ElementWiseMiniOp, dt: DatumType) -> bool {
         && match name.as_str() {
             "bitnot" => dt.is_integer() || dt.is::<bool>(),
             "not" => dt.is::<bool>(),
+            "neg" | "abs" | "sign" if dt.is::<i64>() => true,
             _ => matches!(dt, DatumType::F32 | DatumType::F16 | DatumType::BF16),
         }
 }
@@ -183,6 +184,26 @@ mod tests {
                 out.as_plain_ram().unwrap().as_slice::<bool>()?,
                 &[false, true, false, false]
             );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn test_element_wise_i64() -> TractResult<()> {
+        with_cuda_stream(|stream| {
+            let input = tensor1(&[-3i64, 0, 5, -(1 << 40), 1 << 40]);
+            let device_input = input.clone().into_device()?;
+            let ops: [&dyn ElementWiseMiniOp; 3] = [&math::Neg {}, &math::Abs {}, &math::Sign {}];
+            for op in ops {
+                assert!(is_supported(op, DatumType::I64));
+                let output =
+                    unsafe { DeviceTensor::uninitialized_dt(DatumType::I64, input.shape())? };
+                dispatch_eval(stream, op, &device_input, &output)?;
+                stream.synchronize()?;
+                let mut expected = input.clone();
+                op.eval_in_place(&mut expected, None)?;
+                expected.close_enough(&output.to_host()?.into_tensor(), Approximation::Exact)?;
+            }
             Ok(())
         })
     }
