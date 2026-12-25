@@ -1236,43 +1236,58 @@ pub(crate) fn pack_k_groups<const G: usize>(
     r: usize,
     panel_bytes: usize,
     packed: &mut [u8],
+) -> TractResult<()> {
+    if t.shape()[k_axis] == 0 {
+        return Ok(());
+    }
+    let len = packed.len();
+    crate::multithread::par_chunks_mut(packed, panel_bytes, len, |first, packed| {
+        for (ix, panel) in packed.chunks_exact_mut(panel_bytes).enumerate() {
+            pack_k_groups_panel::<G>(t, k_axis, mn_axis, r, first + ix, panel);
+        }
+        Ok(())
+    })
+}
+
+fn pack_k_groups_panel<const G: usize>(
+    t: &TensorView,
+    k_axis: usize,
+    mn_axis: usize,
+    r: usize,
+    ix: usize,
+    panel: &mut [u8],
 ) {
     let (k, mn) = (t.shape()[k_axis], t.shape()[mn_axis]);
     let (k_stride, mn_stride) = (t.strides()[k_axis], t.strides()[mn_axis]);
-    if k == 0 {
-        return;
+    let panel = &mut panel[..k.next_multiple_of(G) * r];
+    let lanes = r.min(mn - ix * r);
+    if lanes < r || !k.is_multiple_of(G) {
+        panel.fill(0);
     }
-    for (ix, panel) in packed.chunks_exact_mut(panel_bytes).enumerate() {
-        let panel = &mut panel[..k.next_multiple_of(G) * r];
-        let lanes = r.min(mn - ix * r);
-        if lanes < r || !k.is_multiple_of(G) {
-            panel.fill(0);
-        }
-        for (g, group) in panel.chunks_exact_mut(r * G).enumerate() {
-            let len = G.min(k - g * G);
-            unsafe {
-                let src = t
-                    .as_ptr_unchecked::<u8>()
-                    .offset((ix * r) as isize * mn_stride + (g * G) as isize * k_stride);
-                if len == G && k_stride == 1 {
-                    for (lane, out) in group.chunks_exact_mut(G).take(lanes).enumerate() {
-                        out.copy_from_slice(
-                            &*(src.offset(lane as isize * mn_stride) as *const [u8; G]),
-                        );
+    for (g, group) in panel.chunks_exact_mut(r * G).enumerate() {
+        let len = G.min(k - g * G);
+        unsafe {
+            let src = t
+                .as_ptr_unchecked::<u8>()
+                .offset((ix * r) as isize * mn_stride + (g * G) as isize * k_stride);
+            if len == G && k_stride == 1 {
+                for (lane, out) in group.chunks_exact_mut(G).take(lanes).enumerate() {
+                    out.copy_from_slice(
+                        &*(src.offset(lane as isize * mn_stride) as *const [u8; G]),
+                    );
+                }
+            } else if len == G && mn_stride == 1 && lanes == 8 {
+                let rows: [[u8; 8]; G] =
+                    std::array::from_fn(|kk| *(src.offset(kk as isize * k_stride) as *const _));
+                for (lane, out) in group.chunks_exact_mut(G).take(8).enumerate() {
+                    for (out, row) in out.iter_mut().zip(&rows) {
+                        *out = row[lane];
                     }
-                } else if len == G && mn_stride == 1 && lanes == 8 {
-                    let rows: [[u8; 8]; G] =
-                        std::array::from_fn(|kk| *(src.offset(kk as isize * k_stride) as *const _));
-                    for (lane, out) in group.chunks_exact_mut(G).take(8).enumerate() {
-                        for (out, row) in out.iter_mut().zip(&rows) {
-                            *out = row[lane];
-                        }
-                    }
-                } else {
-                    for (lane, out) in group.chunks_exact_mut(G).take(lanes).enumerate() {
-                        for (kk, out) in out.iter_mut().take(len).enumerate() {
-                            *out = *src.offset(lane as isize * mn_stride + kk as isize * k_stride);
-                        }
+                }
+            } else {
+                for (lane, out) in group.chunks_exact_mut(G).take(lanes).enumerate() {
+                    for (kk, out) in out.iter_mut().take(len).enumerate() {
+                        *out = *src.offset(lane as isize * mn_stride + kk as isize * k_stride);
                     }
                 }
             }
@@ -1325,7 +1340,7 @@ impl PackedI8K4 {
         let mn = t.shape()[mn_axis];
         let pl = self.panel(k);
         let mut blob = unsafe { Blob::new_for_size_and_align(self.len(k, mn), self.align) };
-        pack_k_groups::<4>(t, k_axis, mn_axis, self.r, pl, blob.as_bytes_mut());
+        pack_k_groups::<4>(t, k_axis, mn_axis, self.r, pl, blob.as_bytes_mut())?;
         Ok(Box::new(EagerPackedInput {
             fact: PackedExoticFact { format: Box::new(self.clone()), mn: mn.to_dim(), k },
             packed: blob.into(),
@@ -2297,6 +2312,17 @@ mod test {
         k4(4, 4, 4, false).check();
         k4(8, 32, 32, false).check();
         k4(8, 32, 32, true).check();
+    }
+
+    #[cfg(feature = "multithread-mm")]
+    #[test]
+    fn i8k4_large_enough_for_several_threads() {
+        use crate::multithread::Executor;
+        use crate::multithread::multithread_tract_scope;
+        multithread_tract_scope(Executor::multithread(3), || {
+            k4(1021, 517, 8, false).check();
+            k4(1021, 517, 8, true).check();
+        });
     }
 
     #[test]
