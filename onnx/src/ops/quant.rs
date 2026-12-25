@@ -1,6 +1,7 @@
 use crate::model::{OnnxOpRegister, ParsingContext};
 use crate::pb::NodeProto;
 use tract_core::ops::cast::cast;
+use tract_core::ops::element_wise::ElementWiseOp;
 use tract_hir::internal::*;
 use tract_hir::ops::quant::*;
 use tract_hir::tract_core::tract_linalg::multithread::par_chunks_mut;
@@ -274,7 +275,7 @@ impl Expansion for DynamicQuantizeLinear {
         target: &mut TypedModel,
         inputs: &[OutletId],
     ) -> TractResult<TVec<OutletId>> {
-        let op: Box<dyn TypedOp> = Box::new(DynamicQuantizeLinearU8::new());
+        let op: Box<dyn TypedOp> = Box::new(DynamicQuantizeLinearU8::default());
         target.wire_node(format!("{prefix}.dynamic_quantize"), op, &[inputs[0]])
     }
 }
@@ -291,16 +292,18 @@ fn dynamic_quantize_linear_f32_u8(x: f32, scale: f32, zero_point: u8) -> u8 {
     (rounded + zero_point as i32).clamp(u8::MIN as i32, u8::MAX as i32) as u8
 }
 
+/// Writes the exclusive or of each quantized value and `mask`.
 fn dynamic_quantize_linear_u8(
     scale: f32,
     zero_point: u8,
+    mask: u8,
     xs: &[f32],
     ys: &mut [u8],
 ) -> TractResult<()> {
     par_chunks_mut(ys, 1, xs.len(), |first, ys| {
         ys.iter_mut()
             .zip(&xs[first..])
-            .for_each(|(y, x)| *y = dynamic_quantize_linear_f32_u8(*x, scale, zero_point));
+            .for_each(|(y, x)| *y = dynamic_quantize_linear_f32_u8(*x, scale, zero_point) ^ mask);
         Ok(())
     })
 }
@@ -362,8 +365,13 @@ fn scale_and_zero_point(xs: &[f32]) -> TractResult<(f32, u8)> {
     Ok((scale, zero_point))
 }
 
-#[derive(Clone, Debug, new, Hash, PartialEq, Eq)]
-pub struct DynamicQuantizeLinearU8;
+/// Quantizes its input to u8, for the range of values it has. The outputs are the quantized
+/// values, the scale and the zero point.
+#[derive(Clone, Debug, Default, Hash, PartialEq, Eq)]
+pub struct DynamicQuantizeLinearU8 {
+    /// The values, but not the zero point, are offset by -128 to be i8.
+    pub offset_as_i8: bool,
+}
 
 impl Op for DynamicQuantizeLinearU8 {
     fn name(&self) -> StaticName {
@@ -371,7 +379,7 @@ impl Op for DynamicQuantizeLinearU8 {
     }
 
     fn info(&self) -> TractResult<Vec<String>> {
-        Ok(vec![])
+        Ok(if self.offset_as_i8 { vec!["values offset as i8".to_string()] } else { vec![] })
     }
 
     fn validation(&self) -> Validation {
@@ -379,6 +387,12 @@ impl Op for DynamicQuantizeLinearU8 {
     }
 
     op_as_typed_op!();
+}
+
+impl DynamicQuantizeLinearU8 {
+    fn values_dt(&self) -> DatumType {
+        if self.offset_as_i8 { i8::datum_type() } else { u8::datum_type() }
+    }
 }
 
 impl EvalOp for DynamicQuantizeLinearU8 {
@@ -389,14 +403,15 @@ impl EvalOp for DynamicQuantizeLinearU8 {
         let (scale, zero_point) =
             scale_and_zero_point(input.try_as_plain_ram()?.as_slice::<f32>()?)?;
 
-        let mut dst = unsafe { Tensor::uninitialized_dt(u8::datum_type(), input.shape())? };
+        let mut dst = unsafe { Tensor::uninitialized_dt(self.values_dt(), input.shape())? };
         // We cannot use quantize_linear_u8 here because it does `x * scale.recip()`
         // instead of `x / scale`. This change some number enough to be rounded to another integer.
         dynamic_quantize_linear_u8(
             scale,
             zero_point,
+            if self.offset_as_i8 { 0x80 } else { 0 },
             input.try_as_plain_ram()?.as_slice::<f32>()?,
-            dst.try_as_plain_ram_mut()?.as_slice_mut::<u8>()?,
+            dst.try_as_plain_ram_mut()?.as_bytes_mut(),
         )?;
 
         let quantized_tensor = dst.into_tvalue();
@@ -410,10 +425,35 @@ impl EvalOp for DynamicQuantizeLinearU8 {
 impl TypedOp for DynamicQuantizeLinearU8 {
     fn output_facts(&self, inputs: &[&TypedFact]) -> TractResult<TVec<TypedFact>> {
         let mut quantized_fact = inputs[0].clone();
-        quantized_fact.datum_type = u8::datum_type();
+        quantized_fact.datum_type = self.values_dt();
         let scale_fact = f32::fact([0; 0]);
         let zero_fact = u8::fact([0; 0]);
         Ok(tvec!(quantized_fact, scale_fact, zero_fact))
+    }
+
+    /// Absorbs the offset to i8 that the kernels of a matrix product need.
+    fn fuse(&self, model: &TypedModel, node: &TypedNode) -> TractResult<Option<TypedModelPatch>> {
+        let values = OutletId::new(node.id, 0);
+        let successors = &node.outputs[0].successors;
+        let is_offset = |inlet: &InletId| {
+            model
+                .node(inlet.node)
+                .op_as::<ElementWiseOp>()
+                .is_some_and(|op| op.1.is_none() && op.0.downcast_ref::<OffsetU8asI8>().is_some())
+        };
+        rule_if!(!self.offset_as_i8);
+        rule_if!(!successors.is_empty() && successors.iter().all(is_offset));
+        rule_if!(!model.output_outlets()?.contains(&values));
+        let mut patch = TypedModelPatch::default();
+        let input = patch.tap_model(model, node.inputs[0])?;
+        let outputs = patch.wire_node(&node.name, Self { offset_as_i8: true }, &[input])?;
+        for successor in successors {
+            patch.shunt_outside(model, successor.node.into(), outputs[0])?;
+        }
+        for ix in 1..3 {
+            patch.shunt_outside(model, OutletId::new(node.id, ix), outputs[ix])?;
+        }
+        Ok(Some(patch))
     }
 
     as_op!();
@@ -462,6 +502,7 @@ mod tests {
             dynamic_quantize_linear_u8(
                 scale,
                 zero_point,
+                0,
                 v.as_slice().unwrap(),
                 quantized.as_slice_mut().unwrap(),
             )
@@ -531,6 +572,7 @@ mod tests {
         dynamic_quantize_linear_u8(
             scale,
             zero_point,
+            0,
             v.as_slice().unwrap(),
             quantized.as_slice_mut().unwrap(),
         )
@@ -548,6 +590,7 @@ mod tests {
         dynamic_quantize_linear_u8(
             scale,
             zero_point,
+            0,
             v.as_slice().unwrap(),
             quantized.as_slice_mut().unwrap(),
         )
@@ -570,5 +613,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn values_offset_as_i8_are_quantized_once() -> TractResult<()> {
+        let mut model = TypedModel::default();
+        let s = model.symbols.sym("S");
+        let x = model.add_source("x", f32::fact(dims!(s, 7)))?;
+        let quantized = model.wire_node("quantize", DynamicQuantizeLinearU8::default(), &[x])?;
+        let offset = model.wire_node("offset", offset_u8_as_i8(), &quantized[..1])?;
+        model.select_output_outlets(&[offset[0], quantized[1], quantized[2]])?;
+        let optimized = model.clone().into_optimized()?;
+        assert!(!optimized.nodes.iter().any(|n| n.op_is::<ElementWiseOp>()), "{optimized}");
+        let (model, optimized) = (model.into_runnable()?, optimized.into_runnable()?);
+        for s in [1, 5] {
+            let x: Vec<f32> = (0..s * 7).map(|i| (i * i) as f32 / 9. - 3.).collect();
+            let x = tvec!(Tensor::from_shape(&[s, 7], &x)?.into_tvalue());
+            for (expected, found) in model.run(x.clone())?.iter().zip(optimized.run(x)?) {
+                expected.close_enough(&found, Approximation::Exact)?;
+            }
+        }
+        Ok(())
     }
 }
