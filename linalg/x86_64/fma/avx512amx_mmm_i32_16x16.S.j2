@@ -16,8 +16,8 @@
 // `tdpbssd` is signed-signed, so no +128 trick is needed; the i32 accumulators
 // are bit-identical to the AVX2 / VNNI / 8x8-AMX reference paths.
 //
-// A is packed via PackedAmxA(16): per panel of 16 M-rows, row-major within the
-// panel, K-bytes contiguous along the row, K_padded = ceil(K/64)*64.
+// A is packed via PackedAmxA(16): per panel of 16 M-rows, one tile of 1024 bytes per
+// 64 K-bytes, its rows one after the other.
 // B reuses PackedI8K4(16): per K=4 block, 16 N-cols * 4 K-bytes = 64 bytes;
 // 16 such K-blocks per B tile = 1024 bytes = one tileloadd.
 //
@@ -145,8 +145,7 @@ avx512amx_mmm_i32_16x16_{{suffix}} proc
 
 {{L}}main_loop_packed_packed_i8i8:
     // AMX i8 layout:
-    //   A panel: 16 M-rows x K_padded K-bytes ROW-major within the panel
-    //            (PackedAmxA, K_padded = ceil(K/64)*64).
+    //   A panel: PackedAmxA(16) -- one tileloadd of 16 M-rows x 64 K-bytes after the other.
     //   B panel: PackedI8K4(16) -- 16 N-cols x 4 K-bytes per K=4 block, with
     //            16 K-blocks per tileloadd (16 K-pair-rows x 64 colsb).
     //
@@ -155,17 +154,12 @@ avx512amx_mmm_i32_16x16_{{suffix}} proc
     // after the loop: a tdpbssd starts every 16 cycles but its result takes 52, so a single tile
     // would have each wait for the one before.
 
-    // r8 <- K_padded = ceil(k/64) * 64 = byte-stride between A's M-rows.
-    mov             r8,     rcx
-    add             r8,     63
-    and             r8,     -64
-
     // rcx, r11 <- ceil(k/64) = number of K=64 AMX inner iterations.
     add             rcx,    63
     shr             rcx,    6
     mov             r11,    rcx
 
-    // r9 <- 64 = byte-stride between B's K-pair-rows (each row = 16 N-cols * 4 K).
+    // r9 <- 64 = byte-stride between A's M-rows and B's K-pair-rows (16 N-cols * 4 K).
     mov             r9,     64
 
     {% set accumulators = [0, 3, 4] %}
@@ -177,18 +171,17 @@ avx512amx_mmm_i32_16x16_{{suffix}} proc
 
 {{L}}loop_64k_amx_i8i8_16x16:
     // Both panels are read again for other tiles of the output: `tileloadd` keeps them in L1,
-    // and unlike `tileloaddt1` keeps up with `tdpbssd`. A advances one cache line per chunk and
-    // B 16, of which the next 6 are prefetched to L2, then left to the hardware prefetcher:
-    // each prefetch in flight takes one of the 16 L1 fill buffers.
+    // and unlike `tileloaddt1` keeps up with `tdpbssd`. Both advance 16 cache lines per chunk. Of
+    // B the next 6 are prefetched to L2, then left to the hardware prefetcher: each prefetch in
+    // flight takes one of the 16 L1 fill buffers.
     {% for chunk in range(0, 3) %}
-    prefetcht0      [rax + 64]
     {% for line in range(16, 22) %}
     prefetcht1      [rbx + {{line * 64}}]
     {% endfor %}
-    tileloadd       tmm{{a_tiles[chunk]}},   [rax + r8 * 1]
+    tileloadd       tmm{{a_tiles[chunk]}},   [rax + r9 * 1]
     tileloadd       tmm{{b_tiles[chunk]}},   [rbx + r9 * 1]
     tdpbssd         tmm{{accumulators[chunk]}},   tmm{{a_tiles[chunk]}},   tmm{{b_tiles[chunk]}}
-    add             rax,    64
+    add             rax,    1024
     add             rbx,    1024
     dec             rcx
     jz              {{L}}sum_accumulators_i8i8_16x16

@@ -139,8 +139,8 @@ avx512amx_mmm_i32_8x8_{{suffix}} proc
     jmp             {{L}}non_linear_loop
 
 {{L}}main_loop_packed_packed_i8i8:
-    // AMX i8 layout: A panel is 8 M-rows x K_padded K-bytes ROW-major within
-    // each 8-row panel (PackedAmxA8); B panel reuses the existing VNNI K=4-
+    // AMX i8 layout: A panel is one tile of 8 M-rows x 64 K-bytes after the
+    // other (PackedAmxA8); B panel reuses the existing VNNI K=4-
     // inner format (8 N-cols x 4 K-bytes per K-block, 16 such blocks per
     // K=64 AMX tile).  K is padded to a multiple of 64 by the packer.
     //
@@ -150,10 +150,8 @@ avx512amx_mmm_i32_8x8_{{suffix}} proc
     // Per tdpbssd: tmm0[m, n] += sum_{k=0..63} A[m, k] * B[k, n]
     //   (16 M-rows x 16 N-i32-lanes x 64 K = 16384 mul-acc per instruction)
 
-    // r8 <- K_padded = ceil(k/64) * 64 = byte-stride between A's M-rows.
-    mov             r8,     rcx
-    add             r8,     63
-    and             r8,     -64
+    // r8 <- 64 = byte-stride between A's M-rows.
+    mov             r8,     64
 
     // rcx <- ceil(k/64) = number of K=64 AMX inner iterations.
     add             rcx,    63
@@ -168,11 +166,11 @@ avx512amx_mmm_i32_8x8_{{suffix}} proc
     // Prefetch the data we'll need ONE iteration ahead. tileloadd brings
     // the active tile data into L1 on demand; the prefetcht0 hints below
     // ask the hardware prefetcher to start the L2->L1 fill for the next
-    // iter's A row (64 B further along the K axis) and the next iter's
+    // iter's A row 0 (512 B = 8 rows further) and the next iter's
     // B panel (512 B = 8 cache lines further). For the long K loops
     // (K>=256) the B-side prefetch matters most since each iter consumes
     // 8 cache lines of B vs 1 cache line of A row 0.
-    prefetcht0      [rax + 64]
+    prefetcht0      [rax + 512]
     prefetcht0      [rbx + 512]
     prefetcht0      [rbx + 576]
     prefetcht0      [rbx + 640]
@@ -181,10 +179,10 @@ avx512amx_mmm_i32_8x8_{{suffix}} proc
     prefetcht0      [rbx + 832]
     prefetcht0      [rbx + 896]
     prefetcht0      [rbx + 960]
-    tileloadd       tmm1,   [rax + r8 * 1]         // A tile: stride r8 = K_padded
+    tileloadd       tmm1,   [rax + r8 * 1]         // A tile: stride r8 = 64
     tileloadd       tmm2,   [rbx + r9 * 1]         // B tile: stride r9 = 32
     tdpbssd         tmm0,   tmm1,   tmm2
-    add             rax,    64                     // +64 K-bytes in A row 0
+    add             rax,    512                    // +8 M-rows * 64 = 512 A bytes
     add             rbx,    512                    // +16 K-pairs * 32 = 512 B bytes
     dec             rcx
     jnz             {{L}}loop_64k_amx_i8i8

@@ -65,9 +65,9 @@ i32 accumulators are bit-identical to the AVX2 / VNNI reference.
   bytes); element `e` sits at byte offset `e*4` holding `[e, 4kb..4kb+3]`. K is
   zero-padded to a multiple of 4, so kernels read `ceil(k/4)` full blocks safely.
   `/K64` pads it to a multiple of 64, what an AMX tile load reads.
-- **`PackedAmxA(r)`** — AMX A layout: per panel of `r` M-rows, row-major within
-  the panel, K-bytes contiguous, K padded to a multiple of 64 (one `tdpbssd` step
-  consumes 64 K-bytes).
+- **`PackedAmxA(r)`** — AMX A layout: per panel of `r` M-rows, one tile after the
+  other, each 64 contiguous K-bytes of every row, K padded to a multiple of 64 (one
+  `tdpbssd` step consumes 64 K-bytes). Tile loads read the weights in sequence.
 - **`PackedAmxBf16A` / `PackedBf16K2`** — f32 inputs truncated to bf16 at pack
   time (round-to-nearest-even, matching `VCVTNEPS2BF16`) for the AMX-BF16 f32 path,
   K padded to a multiple of 32.

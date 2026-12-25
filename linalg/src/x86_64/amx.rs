@@ -188,10 +188,10 @@ pub fn has_amx_int8() -> bool {
     *GATE.get_or_init(|| cpu_has_amx_int8() && request_amx_tile_xcomp_perm())
 }
 
-/// AMX-friendly A packing: per `r`-row panel, M-rows are laid out row-major
-/// across `K_padded = ceil(K / 64) * 64` contiguous bytes per row. AMX's
-/// `tileloadd` with stride = K_padded reads exactly 8 contiguous M-rows of
-/// 64 K-bytes each per call.
+/// AMX-friendly A packing: a panel of `r` M-rows is one block, or several of the 16 rows a tile
+/// holds. A block is a sequence of tiles, one per 64 K-bytes, and a tile holds its rows one after
+/// the other, 64 bytes each. `tileloadd` with a stride of 64 thus reads a block, and the next, from
+/// the first byte to the last. K is padded to a multiple of 64.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct PackedAmxA {
     pub r: usize,
@@ -200,6 +200,7 @@ pub struct PackedAmxA {
 
 impl PackedAmxA {
     pub fn new(r: usize) -> Self {
+        assert!(r <= 16 || r % 16 == 0);
         PackedAmxA { r, align: 64 }
     }
     fn k_padded(&self, k: usize) -> usize {
@@ -226,8 +227,7 @@ impl PackedAmxA {
     ) -> TractResult<Box<dyn MMMInputValue>> {
         let k = t.shape()[k_axis];
         let mn = t.shape()[mn_axis];
-        let kp = self.k_padded(k);
-        let pl = kp * self.r;
+        let pl = self.panel(k);
         let panels = mn.div_ceil(self.r);
         let st = t.strides();
         let (ks, ms) = (st[k_axis], st[mn_axis]);
@@ -236,15 +236,23 @@ impl PackedAmxA {
         unsafe {
             let src = t.as_ptr_unchecked::<i8>();
             let dst = blob.as_mut_ptr() as *mut i8;
-            for p in 0..panels {
-                let pw = self.r.min(mn - p * self.r);
-                let panel = dst.add(p * pl);
-                let mn0 = (p * self.r) as isize;
-                for lm in 0..pw {
-                    let drow = panel.add(lm * kp);
-                    let srow_base = src.offset((mn0 + lm as isize) * ms);
-                    for kk in 0..k {
-                        *drow.add(kk) = *srow_base.offset(kk as isize * ks);
+            let rows = self.r.min(16);
+            for block in 0..mn.div_ceil(rows) {
+                let dst = dst.add(block * rows * self.k_padded(k));
+                let src = src.wrapping_offset((block * rows) as isize * ms);
+                let live_rows = rows.min(mn - block * rows);
+                for tile in 0..k.div_ceil(64) {
+                    let len = 64.min(k - tile * 64);
+                    for row in 0..live_rows {
+                        let dst = dst.add((tile * rows + row) * 64);
+                        let src = src.offset(row as isize * ms + (tile * 64) as isize * ks);
+                        if ks == 1 {
+                            dst.copy_from_nonoverlapping(src, len);
+                        } else {
+                            for kk in 0..len {
+                                *dst.add(kk) = *src.offset(kk as isize * ks);
+                            }
+                        }
                     }
                 }
             }
@@ -310,6 +318,34 @@ impl MMMInputFormat for PackedAmxA {
 mod test {
     use super::*;
     use crate::frame::mmm::input_store::view_check::view_matches_tensor;
+
+    #[test]
+    fn packed_amx_a_reads_in_sequence() -> TractResult<()> {
+        let (m, k) = (52, 70);
+        let value = |row: usize, k: usize| (row * 71 + k) as i8;
+        let by_row = Tensor::from_shape(
+            &[m, k],
+            &(0..m * k).map(|i| value(i / k, i % k)).collect::<Vec<_>>(),
+        )?;
+        let by_column = by_row.clone().permute_axes(&[1, 0])?;
+        for (r, rows) in [(8, 8), (16, 16), (32, 16)] {
+            for (tensor, k_axis, mn_axis) in [(&by_row, 1, 0), (&by_column, 0, 1)] {
+                let packed = PackedAmxA::new(r).prepare_one(tensor, k_axis, mn_axis)?;
+                let packed = packed.downcast_ref::<EagerPackedInput>().unwrap();
+                let mut bytes = packed.packed.as_bytes().iter();
+                let blocks = m.div_ceil(r) * r / rows;
+                for (block, tile, row, col) in
+                    tract_data::itertools::iproduct!(0..blocks, 0..2, 0..rows, 0..64)
+                {
+                    let (row, col) = (block * rows + row, tile * 64 + col);
+                    let expected = if row < m && col < k { value(row, col) } else { 0 };
+                    assert_eq!(*bytes.next().unwrap() as i8, expected, "r {r} row {row} k {col}");
+                }
+                assert!(bytes.next().is_none());
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn packed_amx_a_view() -> TractResult<()> {
