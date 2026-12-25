@@ -251,7 +251,9 @@ pub fn check_i8_columns<K: MatMatMulKer>(ker: &K, packing: usize) -> TractResult
                 let a: Vec<f32> = (0..m * k).map(a).collect();
                 let b = |i: usize| ((i * 57 + i / 5) % 256) as f32 - 128.;
                 let b: Vec<f32> = (0..n * k).map(b).collect();
-                PackedPackedProblem::frame(ker, packing, m, n, a, b).check()?;
+                let problem = PackedPackedProblem::frame(ker, packing, m, n, a, b);
+                problem.check()?;
+                problem.with_products(2).check()?;
             }
         }
     }

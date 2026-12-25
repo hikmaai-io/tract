@@ -46,6 +46,9 @@ vector.
   the 16 lanes). B is offset when it is packed, so that the loop is one `vpdpbusd`
   per row, which reads the 4 K-bytes of A as an embedded broadcast. The bias is
   `128 * sum_k(A[m])`, one value per row.
+  On a border tile with up to 12 live columns the VNNI kernel swaps the operands: the lanes
+  hold the 16 rows, each live column has its accumulator, and their transpose is added to the
+  row-major ones. It then issues one `vpdpbusd` per live column, plus one for the sums of A.
 
 AMX `tdpbssd` is **s8 × s8**, so the AMX int8 kernels need no `+128` trick; their
 i32 accumulators are bit-identical to the AVX2 / VNNI reference.

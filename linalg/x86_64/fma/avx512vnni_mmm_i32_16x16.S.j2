@@ -105,7 +105,7 @@ avx512vnni_mmm_i32_16x16_{{suffix}} proc
     test    rcx,    rcx
     jz      {{L}}non_linear_loop
 
-    cmp     r12, 1
+    cmp     r12b, 1
     je      {{L}}main_loop_packed_packed_i8i8
 
 {{L}}main_loop_packed_packed:
@@ -143,6 +143,12 @@ avx512vnni_mmm_i32_16x16_{{suffix}} proc
     mov             r8d,    0x01010101
     vmovd           xmm17,  r8d
     vpbroadcastd    zmm17,  xmm17                  // zmm17 <- u8 ones
+
+    shr             r12,    16                     // r12 <- live columns, 0 for all
+    {% for columns in range(1, 13) %}
+    cmp             r12,    {{columns}}
+    je              {{L}}columns_{{columns}}_i8i8_16x16
+    {% endfor %}
     vpxorq          zmm19,  zmm19,  zmm19          // zmm19 <- sum_k A[m]
 
 {{L}}loop_4k_i8i8_16x16:
@@ -169,6 +175,70 @@ avx512vnni_mmm_i32_16x16_{{suffix}} proc
     vpshufd         zmm20,  zmm18,  {{row * 85}}
     vpbroadcastd    zmm20,  xmm20                  // 128 * sum_k A[m]
     vpsubd          zmm{{quarter * 4 + row}}, zmm{{quarter * 4 + row}}, zmm20
+    {% endfor %}
+    {% endfor %}
+
+    jmp             {{L}}non_linear_loop
+
+    // With up to 12 live columns the operands swap roles, to compute only those:
+    //   lane m of the accumulator of n += sum_t (B[n,t] + 128) * A[m,t],
+    // and one more accumulator takes the sums of A, for the bias. With few of them, they are
+    // kept in several sets that take the K=4 blocks in turn: a vpdpbusd waits 5 cycles for
+    // the one before it on the same accumulator.
+    {% for columns in range(1, 13) %}
+    {% set width = columns + 1 %}
+    {% set sets = [4, 4, 3, 2, 2, 1, 1, 1, 1, 1, 1, 1][columns - 1] %}
+{{L}}columns_{{columns}}_i8i8_16x16:
+    {% for acc in range(19, 19 + sets * width) %}
+    vpxorq          zmm{{acc}}, zmm{{acc}}, zmm{{acc}}
+    {% endfor %}
+{{L}}loop_columns_{{columns}}_i8i8_16x16:
+    {% for set in range(0, sets) %}
+    prefetcht1      [rax + r9]                     // the next panel of A
+    vmovdqu32       zmm16,  [rax]                  // lane m = A[m, 4kb..]
+    {% for column in range(0, columns) %}
+    vpbroadcastd    zmm18,  dword ptr [rbx + {{column * 4}}]
+    vpdpbusd        zmm{{19 + set * width + column}}, zmm18, zmm16
+    {% endfor %}
+    vpdpbusd        zmm{{19 + set * width + columns}}, zmm17, zmm16
+    add             rax,    64
+    add             rbx,    64
+    dec             rcx
+    jz              {{L}}sum_columns_{{columns}}_i8i8_16x16
+    {% endfor %}
+    jmp             {{L}}loop_columns_{{columns}}_i8i8_16x16
+{{L}}sum_columns_{{columns}}_i8i8_16x16:
+    {% for acc in range(19 + width, 19 + sets * width) %}
+    vpaddd          zmm{{19 + (acc - 19) % width}}, zmm{{19 + (acc - 19) % width}}, zmm{{acc}}
+    {% endfor %}
+    vpslld          zmm{{19 + columns}}, zmm{{19 + columns}}, 7
+    {% for column in range(0, columns) %}
+    vpsubd          zmm{{19 + column}}, zmm{{19 + column}}, zmm{{19 + columns}}
+    {% endfor %}
+    {% for column in range(columns, (columns + 3) // 4 * 4) %}
+    vpxorq          zmm{{19 + column}}, zmm{{19 + column}}, zmm{{19 + column}}
+    {% endfor %}
+    jmp             {{L}}add_{{(columns + 3) // 4}}_quads_i8i8_16x16
+    {% endfor %}
+
+    // Four columns at a time: transpose them in each 128-bit lane, which then holds 4 elements
+    // of a row, and add it at their place in the accumulator of the row.
+    {% for quad in [2, 1, 0] %}
+    {% set a = 19 + quad * 4 %}
+{{L}}add_{{quad + 1}}_quads_i8i8_16x16:
+    mov             r8d,    {{[15, 240, 3840][quad]}}
+    kmovw           k1,     r8d
+    vpunpckldq      zmm16,  zmm{{a}}, zmm{{a + 1}}
+    vpunpckhdq      zmm17,  zmm{{a}}, zmm{{a + 1}}
+    vpunpckldq      zmm18,  zmm{{a + 2}}, zmm{{a + 3}}
+    vpunpckhdq      zmm31,  zmm{{a + 2}}, zmm{{a + 3}}
+    vpunpcklqdq     zmm{{a}}, zmm16, zmm18
+    vpunpckhqdq     zmm{{a + 1}}, zmm16, zmm18
+    vpunpcklqdq     zmm{{a + 2}}, zmm17, zmm31
+    vpunpckhqdq     zmm{{a + 3}}, zmm17, zmm31
+    {% for row in range(0, 16) %}
+    vshufi32x4      zmm16{k1}{z}, zmm{{a + row % 4}}, zmm{{a + row % 4}}, {{row // 4 * 85}}
+    vpaddd          zmm{{row}}, zmm{{row}}, zmm16
     {% endfor %}
     {% endfor %}
 

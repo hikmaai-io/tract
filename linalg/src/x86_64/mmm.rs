@@ -258,7 +258,7 @@ MMMExternKernel! { x86_64; avx512vnni_mmm_i32_8x8<i32>(8,8)@(256,4) isa(X86_64Av
 // it goes negative so the 8x8 wins instead.
 #[cfg(tract_avx512vnni)]
 MMMExternKernel! { x86_64; avx512vnni_mmm_i32_16x16<i32>(16,16)@(64,4) isa(X86_64Avx512f, X86_64Avx512Vnni)
-    packing[1] = i8i8 => |k| k.with_packing(PackedI8K4::new(16), PackedI8K4::new(16).offset_as_u8());
+    packing[1] = i8i8 => |k| k.with_live_columns().with_packing(PackedI8K4::new(16), PackedI8K4::new(16).offset_as_u8());
 
     boost(AVX512VNNI_WIDE_TILE)
     store(i8)
@@ -778,6 +778,12 @@ mod tests {
     #[test]
     fn avx2_8x8_i8i8_live_columns() -> TractResult<()> {
         crate::frame::mmm::tests::packed_packed::check_i8_columns(&*avx2_mmm_i32_8x8, 1)
+    }
+
+    #[cfg(tract_avx512vnni)]
+    #[test]
+    fn avx512vnni_16x16_i8i8_live_columns() -> TractResult<()> {
+        crate::frame::mmm::tests::packed_packed::check_i8_columns(&*avx512vnni_mmm_i32_16x16, 1)
     }
 
     /// With f16 weights a matrix-vector product must not pad a small `m` up to the 128x1 tile,
