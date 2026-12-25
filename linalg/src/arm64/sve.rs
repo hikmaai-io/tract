@@ -106,6 +106,18 @@ MMMRustKernel!(aarch64; sve_sys::sve_mmv_f32_bf16_64x1_kernel => sve_bf16_mmv_f3
     store(bf16)
 );
 
+/// Ranks the i32 kernels just under the SDOT one where FEAT_DotProd is there: they widen one K at a
+/// time. This is what decides when the number of columns is not known.
+#[cfg(tract_sve)]
+fn below_sdot() -> isize {
+    use crate::isa::{Isa, peer_of};
+    if cfg!(tract_arm64_dotprod) && super::has_dotprod() {
+        peer_of(Isa::Aarch64Sve2, Isa::Aarch64DotProd) - 1
+    } else {
+        0
+    }
+}
+
 // The VLA SVE int8 -> int32 GEMM kernel (arm64/sve/sve_mmm_i32.c). Consumes
 // tract's native i8i8 K-major packing via the widening rank-1 update (svld1sb +
 // svmla), and supports the i32 quantization fuse ops.
@@ -117,7 +129,7 @@ MMMRustKernel!(aarch64; sve_sys::sve_mmm_i32_kernel => sve_mmm_i32_8x8<i32>(8, 8
         PackedFormat::new(DatumType::I8, 8, 16),
         PackedFormat::new(DatumType::I8, 8, 16),
     );
-
+    boost(below_sdot)
     store(i8)
 );
 
@@ -132,7 +144,7 @@ MMMRustKernel!(aarch64; sve_sys::sve_mmm_i32_64x1_kernel => sve_mmm_i32_64x1<i32
         PackedFormat::new(DatumType::I8, 64, 16),
         PackedFormat::new(DatumType::I8, 1, 1),
     );
-
+    boost(below_sdot)
     store(i8)
 );
 
@@ -433,11 +445,11 @@ mod tests {
 #[cfg(all(test, tract_sve, tract_arm64_dotprod))]
 mod int8_tests {
     use crate::isa::{Arch, Isa, IsaSet};
-    use crate::mmm::Query;
+    use crate::mmm::{Query, retain_best};
     use tract_data::internal::*;
 
-    /// int8 products of several columns run on the SDOT kernel on SVE2 hosts with FEAT_DotProd and
-    /// no SME2.
+    /// int8 products of several columns, or of a number not known yet, run on the SDOT kernel on
+    /// SVE2 hosts with FEAT_DotProd and no SME2. One column still goes to the SVE GEMV.
     #[test]
     fn sve2_int8_dispatch() -> TractResult<()> {
         let native = crate::isa::native();
@@ -445,19 +457,22 @@ mod int8_tests {
             return Ok(());
         }
         let isa = IsaSet::of_arch(Arch::Aarch64).with(Isa::Aarch64Sve2).with(Isa::Aarch64DotProd);
-        let query = Query {
-            weight: DatumType::I8.into(),
-            activation: DatumType::I8,
-            accumulators: tvec!(DatumType::I32),
-            store: Some(DatumType::I32),
-            allow_extractor: true,
-            m: Some(384),
-            k: Some(384),
-            n: Some(8),
-        };
-        let (mmm, _, _) =
-            crate::MmmDispatch::for_isa(isa).pick(&query).context("no int8 kernel")?;
-        assert_eq!(mmm.name(), "arm64simd_mmm_i32_8x8_dot");
+        let dispatch = crate::MmmDispatch::for_isa(isa);
+        for (n, expected) in [
+            (Some(8), "arm64simd_mmm_i32_8x8_dot"),
+            (None, "arm64simd_mmm_i32_8x8_dot"),
+            (Some(1), "sve_mmm_i32_64x1"),
+        ] {
+            let query = Query::plain(DatumType::I32, Some(384), Some(384), n);
+            let mut suitable = dispatch.suitable(&query);
+            if n.is_some() {
+                let (mmm, _, _) = dispatch.preferred(&query, &suitable).context("no kernel")?;
+                assert_eq!(mmm.name(), expected);
+            } else {
+                retain_best(&mut suitable);
+                assert!(suitable.iter().all(|(mmm, _, _)| mmm.name() == expected));
+            }
+        }
         Ok(())
     }
 }
