@@ -346,10 +346,10 @@ pub type DepthwiseCF16 = unsafe fn(
     isize,
 );
 
-/// Softmax in place over each `row_len` row of a row-major buffer, `row_len` a non-zero
-/// multiple of 4: per row, the row max, `exp(x - max)` summed, then a multiply by `1 / sum`,
-/// with the same arithmetic and summation order as the per-row [`Func::ReduceMax`],
-/// [`Func::Softmax2`] and [`Func::MulByScalar`] kernels of the same host.
+/// Softmax in place over each `row_len` row of a row-major buffer, `row_len` non-zero: per row,
+/// the row max, `exp(x - max)` summed, then a multiply by `1 / sum`, with the same arithmetic as
+/// the per-row [`Func::ReduceMax`], [`Func::Softmax2`] and [`Func::MulByScalar`] kernels of the
+/// same host, in a summation order of its own.
 pub type SoftmaxRowsF32 = fn(&mut [f32], usize);
 
 /// The least and the greatest of zero and the values, NaN aside. Zero is never negative.
@@ -775,11 +775,16 @@ pub fn conv_w4_f32() -> Option<ConvW4F32> {
     }
 }
 
-/// The whole-buffer row softmax this host runs, `None` where none is written. Optional like
-/// [`depthwise_w_f32`]: the softmax op keeps its per-row kernels for the machines without one.
+/// The whole-buffer row softmax this host runs, `None` where none is written, or where the per-row
+/// kernels are written for a more capable instruction set. Optional like [`depthwise_w_f32`]: the
+/// softmax op keeps its per-row kernels for these machines.
 pub fn softmax_rows_f32() -> Option<SoftmaxRowsF32> {
-    match native_best(Func::SoftmaxRows, DatumType::F32)?.factory {
-        RoutineFactory::SoftmaxRowsF32 { run, .. } => Some(run),
+    let rows = native_best(Func::SoftmaxRows, DatumType::F32)?;
+    let per_row = native_best(Func::Softmax2, DatumType::F32)?;
+    match rows.factory {
+        RoutineFactory::SoftmaxRowsF32 { run, .. } if rows.preference() >= per_row.preference() => {
+            Some(run)
+        }
         _ => None,
     }
 }
