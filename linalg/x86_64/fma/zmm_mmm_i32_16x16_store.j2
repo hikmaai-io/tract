@@ -1,0 +1,127 @@
+{{L}}store:
+    mov     r8,     [rdi + 8]               // c ptr
+    mov     rsi,    [rdi + 16]              // row stride
+    mov     rdx,    [rdi + 24]              // col stride
+    mov     rcx,    [rdi + 32]              // item size
+
+    cmp     rcx, 4
+    je      {{L}}store_strides_i32
+    // else: i8 fallthrough
+
+    cmp     rdx, 1
+    je      {{L}}store_strides_i8_row_contig
+
+    // Generic i8 strided store: per row, per lane scalar byte stores
+    {% for m in range(0, 16) %}
+    mov     r10, r8
+    // Extract from each 128-bit slice of zmm{{m}}
+    vextracti32x4   xmm20, zmm{{m}}, 0
+    {% for n in range(0, 4) %}
+    vpextrd     ebx, xmm20, {{n}}
+    mov         byte ptr [r10], bl
+    add         r10, rdx
+    {% endfor %}
+    vextracti32x4   xmm20, zmm{{m}}, 1
+    {% for n in range(0, 4) %}
+    vpextrd     ebx, xmm20, {{n}}
+    mov         byte ptr [r10], bl
+    add         r10, rdx
+    {% endfor %}
+    vextracti32x4   xmm20, zmm{{m}}, 2
+    {% for n in range(0, 4) %}
+    vpextrd     ebx, xmm20, {{n}}
+    mov         byte ptr [r10], bl
+    add         r10, rdx
+    {% endfor %}
+    vextracti32x4   xmm20, zmm{{m}}, 3
+    {% for n in range(0, 4) %}
+    vpextrd     ebx, xmm20, {{n}}
+    mov         byte ptr [r10], bl
+    add         r10, rdx
+    {% endfor %}
+    add     r8, rsi
+    {% endfor %}
+    jmp     {{L}}non_linear_loop
+
+{{L}}store_strides_i8_row_contig:
+    // Each row is 16 i8 contiguous; one vpmovdb per row.
+    {% for m in range(0, 16) %}
+    vpmovdb     [r8], zmm{{m}}
+    add         r8, rsi
+    {% endfor %}
+    jmp     {{L}}non_linear_loop
+
+{{L}}store_strides_i32:
+    cmp     rdx, 4
+    je      {{L}}store_strides_i32_row_contig
+    cmp     rsi, 4
+    je      {{L}}store_strides_i32_col_contig
+
+    // Generic i32 strided store
+    {% for m in range(0, 16) %}
+    mov     r10, r8
+    vextracti32x4   xmm20, zmm{{m}}, 0
+    {% for n in range(0, 4) %}
+    vpextrd     ebx, xmm20, {{n}}
+    mov         dword ptr [r10], ebx
+    add         r10, rdx
+    {% endfor %}
+    vextracti32x4   xmm20, zmm{{m}}, 1
+    {% for n in range(0, 4) %}
+    vpextrd     ebx, xmm20, {{n}}
+    mov         dword ptr [r10], ebx
+    add         r10, rdx
+    {% endfor %}
+    vextracti32x4   xmm20, zmm{{m}}, 2
+    {% for n in range(0, 4) %}
+    vpextrd     ebx, xmm20, {{n}}
+    mov         dword ptr [r10], ebx
+    add         r10, rdx
+    {% endfor %}
+    vextracti32x4   xmm20, zmm{{m}}, 3
+    {% for n in range(0, 4) %}
+    vpextrd     ebx, xmm20, {{n}}
+    mov         dword ptr [r10], ebx
+    add         r10, rdx
+    {% endfor %}
+    add     r8, rsi
+    {% endfor %}
+    jmp     {{L}}non_linear_loop
+
+{{L}}store_strides_i32_row_contig:
+    // C is row-major in memory: each row's 16 i32 are contiguous; one
+    // 64-byte aligned-or-unaligned store per row.
+    {% for m in range(0, 16) %}
+    vmovdqu32   [r8], zmm{{m}}
+    add         r8, rsi
+    {% endfor %}
+    jmp     {{L}}non_linear_loop
+
+{{L}}store_strides_i32_col_contig:
+    // zmm0..15 <- rows interleaved by fours: the 128-bit lane l of zmm{i + c}, for i in 0, 4, 8
+    // and 12, holds rows i to i + 3 of column 4 * l + c
+    {% for i in range(0, 16, 4) %}
+    vpunpckldq  zmm{{16 + i}}, zmm{{i}},      zmm{{i + 1}}
+    vpunpckhdq  zmm{{17 + i}}, zmm{{i}},      zmm{{i + 1}}
+    vpunpckldq  zmm{{18 + i}}, zmm{{i + 2}},  zmm{{i + 3}}
+    vpunpckhdq  zmm{{19 + i}}, zmm{{i + 2}},  zmm{{i + 3}}
+    vpunpcklqdq zmm{{i}},      zmm{{16 + i}}, zmm{{18 + i}}
+    vpunpckhqdq zmm{{i + 1}},  zmm{{16 + i}}, zmm{{18 + i}}
+    vpunpcklqdq zmm{{i + 2}},  zmm{{17 + i}}, zmm{{19 + i}}
+    vpunpckhqdq zmm{{i + 3}},  zmm{{17 + i}}, zmm{{19 + i}}
+    {% endfor %}
+    // zmm16..31 <- lanes of the rows 0 to 7, then 8 to 15, those of even l first
+    {% for c in range(0, 4) %}
+    vshufi32x4  zmm{{16 + c}}, zmm{{c}},      zmm{{c + 4}},   136
+    vshufi32x4  zmm{{20 + c}}, zmm{{c}},      zmm{{c + 4}},   221
+    vshufi32x4  zmm{{24 + c}}, zmm{{c + 8}},  zmm{{c + 12}},  136
+    vshufi32x4  zmm{{28 + c}}, zmm{{c + 8}},  zmm{{c + 12}},  221
+    {% endfor %}
+    {% for lanes in [136, 221] %}
+    {% for c in range(0, 8) %}
+    vshufi32x4  zmm0, zmm{{16 + c}}, zmm{{24 + c}}, {{lanes}}
+    vmovdqu32   [r8], zmm0
+    add         r8, rdx
+    {% endfor %}
+    {% endfor %}
+    jmp     {{L}}non_linear_loop
