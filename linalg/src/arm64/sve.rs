@@ -72,6 +72,15 @@ fn boost() -> isize {
     if is_neon_sized() { crate::isa::NEVER_PREFERRED } else { 0 }
 }
 
+/// The bf16 kernels are never preferred for their plain f32 packing, those of NEON neither: with
+/// vectors of the same length these ones rank below.
+#[cfg(tract_sve_bf16)]
+fn bf16_boost() -> isize {
+    use crate::isa::{Isa, NEVER_PREFERRED, peer_of};
+    NEVER_PREFERRED
+        + if is_neon_sized() { peer_of(Isa::Aarch64Sve2, Isa::Aarch64Bf16) - 1 } else { 0 }
+}
+
 /// Public Rust wrapper for the VLA SVE2 RmsNorm kernel. Matches the
 /// `fn(&mut [f32], f32)` shape the RmsNorm routine declares.
 #[cfg(tract_sve)]
@@ -105,7 +114,7 @@ MMMRustKernel!(aarch64; sve_sys::sve_mmm_f32_bf16_kernel => sve_bf16_mmm_f32_8x8
     isa(Aarch64Sve2, Aarch64Bf16)
     can_fuse(CAN_FUSE)
     packing[1] = bf16bf16 => |k| k.with_packing(crate::pack::PackedHalfPairs::bf16(8), crate::pack::PackedHalfPairs::bf16(8));
-    boost(|| crate::isa::NEVER_PREFERRED)
+    boost(bf16_boost)
     store(bf16)
 );
 
@@ -114,7 +123,7 @@ MMMRustKernel!(aarch64; sve_sys::sve_mmv_f32_bf16_64x1_kernel => sve_bf16_mmv_f3
     isa(Aarch64Sve2, Aarch64Bf16)
     can_fuse(CAN_FUSE)
     packing[1] = bf16bf16 => |k| k.with_packing(crate::pack::PackedHalfPairs::bf16(64), crate::pack::PackedHalfPairs::bf16(1));
-    boost(|| crate::isa::NEVER_PREFERRED)
+    boost(bf16_boost)
     store(bf16)
 );
 
@@ -519,13 +528,9 @@ mod dispatch_tests {
                 let mut query = Query::plain(accumulator, Some(150), Some(45), n);
                 query.weight = item.into();
                 query.activation = item;
-                let mut chosen = Vec::from_iter(dispatch.pick(&query));
-                // The bf16 kernels all tie at the bottom.
-                if item != DatumType::BF16 {
-                    let mut best = dispatch.suitable(&query);
-                    retain_best(&mut best);
-                    chosen.extend(best);
-                }
+                let mut chosen = dispatch.suitable(&query);
+                retain_best(&mut chosen);
+                chosen.extend(dispatch.pick(&query));
                 for (mmm, _, _) in chosen {
                     assert!(!mmm.name().starts_with("sve_"), "{item:?} n={n:?}: {mmm:?}");
                 }
