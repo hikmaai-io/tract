@@ -292,6 +292,9 @@ pub fn par_ranges(
                     return pool.install(run);
                 }
                 Executor::RayonGlobal => return run(),
+                Executor::Spin(pool) if pool.threads() > 1 => {
+                    return pool.run(groups, |g| f(g * len..((g + 1) * len).min(n)));
+                }
                 _ => (),
             }
         }
