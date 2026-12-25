@@ -23,6 +23,49 @@ use crate::frame::mmm::{
     EagerPackedInput, MMMInputFormat, MMMInputValue, PackedExoticFact, PackedMatrixStorage,
 };
 
+/// The tile configuration of `avx512amx_mmm_i32_16x16`, loaded once for a walk over a product.
+#[cfg(tract_amx_int8)]
+pub(crate) mod tiles_16x16 {
+    use crate::frame::mmm::ThreadSetup;
+
+    #[repr(C, align(64))]
+    struct TileConfig([u8; 64]);
+
+    /// Palette 1 and the 8 tiles with 16 rows of 64 bytes, what `avx512amx_mmm_i32_16x16` expects.
+    static CONFIG: TileConfig = {
+        let mut config = [0; 64];
+        config[0] = 1;
+        let mut tile = 0;
+        while tile < 8 {
+            config[16 + 2 * tile] = 64;
+            config[48 + tile] = 16;
+            tile += 1;
+        }
+        TileConfig(config)
+    };
+
+    pub(crate) const SETUP: ThreadSetup = ThreadSetup { load, release };
+
+    unsafe fn load() {
+        unsafe {
+            std::arch::asm!(
+                ".byte 0xc4,0xe2,0x78,0x49,0x07", // ldtilecfg [rdi]
+                in("rdi") CONFIG.0.as_ptr(),
+                options(nostack, readonly)
+            );
+        }
+    }
+
+    unsafe fn release() {
+        unsafe {
+            std::arch::asm!(
+                ".byte 0xc4,0xe2,0x78,0x49,0xc0", // tilerelease
+                options(nostack, nomem)
+            );
+        }
+    }
+}
+
 /// Per-cache geometry from CPUID leaf 4 deterministic cache parameters
 /// (the mechanism oneDNN's `platform::get_per_core_cache_size` ultimately
 /// reads). Used here for runtime adaptive choices that depend on the

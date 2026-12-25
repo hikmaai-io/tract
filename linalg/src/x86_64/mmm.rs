@@ -304,7 +304,7 @@ MMMExternKernel! { x86_64; avx512amx_mmm_i32_8x8<i32>(8,8)@(64,4) isa(X86_64Avx5
 // unknown-shape matmuls.
 #[cfg(tract_amx_int8)]
 MMMExternKernel! { x86_64; avx512amx_mmm_i32_16x16<i32>(16,16)@(64,4) isa(X86_64Avx512f, X86_64AmxInt8)
-    packing[1] = i8i8 => |k| k.with_packing(PackedAmxA::new(16), PackedI8K4::new(16));
+    packing[1] = i8i8 => |k| k.with_thread_setup(super::amx::tiles_16x16::SETUP).with_packing(PackedAmxA::new(16), PackedI8K4::new(16));
 
     boost(|| 100)
     store(i8)

@@ -88,21 +88,18 @@ avx512amx_mmm_i32_16x16_{{suffix}} proc
     mov         [rsp], eax
     ldmxcsr     [rsp]
 
-    // Reserve 64 bytes for the AMX tile-config block, zero it, populate
-    // palette + dims (all the tiles are 16 rows x 64 colsb, the maximum
-    // i8 tile geometry on Sapphire Rapids / Emerald Rapids / Granite Rapids).
+    // The caller may have loaded the tile configuration for a whole walk of tiles, for it takes
+    // about as long as a product. Load it if it is not there: [rsp] says if it is to be released.
     sub         rsp, 64
-    vpxor       xmm15, xmm15, xmm15
-    vmovdqu     [rsp     ], xmm15
-    vmovdqu     [rsp + 16], xmm15
-    vmovdqu     [rsp + 32], xmm15
-    vmovdqu     [rsp + 48], xmm15
-    mov         byte ptr  [rsp + 0 ], 1    // palette = 1
-    {% for tile in range(0, 8) %}
-    mov         word ptr  [rsp + {{16 + 2 * tile}}], 64   // colsb
-    mov         byte ptr  [rsp + {{48 + tile}}], 16   // rows
-    {% endfor %}
-    ldtilecfg   [rsp]
+    sttilecfg   [rsp]
+    vmovdqu32   zmm16, [rsp]
+    vpcmpeqd    k1, zmm16, [rip + {{L}}tile_config]
+    kortestw    k1, k1
+    mov         dword ptr [rsp], 0
+    jc          {{L}}configured
+    ldtilecfg   [rip + {{L}}tile_config]
+    mov         dword ptr [rsp], 1
+{{L}}configured:
 
 {% include "dispatcher.j2" %}
 
@@ -776,7 +773,10 @@ avx512amx_mmm_i32_16x16_{{suffix}} proc
 {% include "zmm_mmm_i32_16x16_store.j2" %}
 
 {{L}}return:
+    cmp         dword ptr [rsp], 0
+    je          {{L}}keep_configuration
     tilerelease
+{{L}}keep_configuration:
     add         rsp, 64
 
     vzeroupper
@@ -810,6 +810,13 @@ avx512amx_mmm_i32_16x16_{{suffix}} proc
     ret
 
 // ---- Read-only data (RIP-relative) ---------------------------------------
+
+// Palette 1, then the 8 tiles: colsb = 64, rows = 16. The same as `amx::tiles_16x16`.
+.p2align 6
+{{L}}tile_config:
+    .byte   1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    .short  64, 64, 64, 64, 64, 64, 64, 64, 0, 0, 0, 0, 0, 0, 0, 0
+    .byte   16, 16, 16, 16, 16, 16, 16, 16, 0, 0, 0, 0, 0, 0, 0, 0
 
 .p2align 6
 {{L}}lane_offsets_64:

@@ -607,6 +607,7 @@ unsafe fn run_blocked<K: MatMatMulKer>(
             let blk_outer = outer_block_edge(mr, nr, k, elem, blk, m_panels, n_panels, llc_share);
             (blk, blk_outer, col_outer)
         };
+        let _setup = ker.thread_setup().map(|setup| LoadedThreadSetup::new(setup));
         scratch.run_in_tls_scope(|scratch, tls| {
             for_each_blocked_tile(m, n, blk, blk_outer, col_outer, |ia, ib| {
                 scratch.run_one_tile(ker, non_linear, tls, ia, ib)

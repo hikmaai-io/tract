@@ -79,6 +79,38 @@ pub trait MatMatMulKer: Clone + Debug + Send + Sync + 'static {
     fn reads_live_columns(&self) -> bool {
         false
     }
+
+    /// What a walk over the tiles of a product may set up once on its thread, rather than the
+    /// kernel at each tile.
+    fn thread_setup(&self) -> Option<ThreadSetup> {
+        None
+    }
+}
+
+/// State of the thread, such as a configuration of AMX tiles, that a kernel sets up for each tile
+/// when it does not find it.
+#[derive(Clone, Copy, Debug)]
+pub struct ThreadSetup {
+    /// Safe to call where the kernel is runnable, as is `release`.
+    pub load: unsafe fn(),
+    pub release: unsafe fn(),
+}
+
+/// A [`ThreadSetup`] loaded on the current thread, released when dropped.
+pub(super) struct LoadedThreadSetup(ThreadSetup);
+
+impl LoadedThreadSetup {
+    /// The kernel that declares `setup` must be runnable.
+    pub(super) unsafe fn new(setup: ThreadSetup) -> Self {
+        unsafe { (setup.load)() };
+        LoadedThreadSetup(setup)
+    }
+}
+
+impl Drop for LoadedThreadSetup {
+    fn drop(&mut self) {
+        unsafe { (self.0.release)() }
+    }
 }
 
 type Kernel<Acc> = unsafe fn(&[FusedKerSpec<Acc>]) -> isize;
@@ -105,6 +137,7 @@ pub struct DynKernel<const MR: usize, const NR: usize, Acc: LADatum> {
     pub can_fuse: fn(&FusedSpec) -> bool,
     pub row_major_store: bool,
     pub reads_live_columns: bool,
+    pub thread_setup: Option<ThreadSetup>,
 }
 
 impl<const MR: usize, const NR: usize, Acc: LADatum> DynKernel<MR, NR, Acc> {
@@ -127,6 +160,7 @@ impl<const MR: usize, const NR: usize, Acc: LADatum> DynKernel<MR, NR, Acc> {
             can_fuse: |_| true,
             row_major_store: false,
             reads_live_columns: false,
+            thread_setup: None,
         };
         kernel.with_packing(packing_a, packing_b)
     }
@@ -176,6 +210,11 @@ impl<const MR: usize, const NR: usize, Acc: LADatum> DynKernel<MR, NR, Acc> {
     /// Declares [`MatMatMulKer::reads_live_columns`].
     pub fn with_live_columns(self) -> Self {
         Self { reads_live_columns: true, ..self }
+    }
+
+    /// Declares [`MatMatMulKer::thread_setup`].
+    pub fn with_thread_setup(self, setup: ThreadSetup) -> Self {
+        Self { thread_setup: Some(setup), ..self }
     }
 
     pub fn mmm(&self) -> Box<dyn MatMatMul> {
@@ -246,5 +285,9 @@ impl<const MR: usize, const NR: usize, Acc: LADatum> MatMatMulKer for DynKernel<
 
     fn reads_live_columns(&self) -> bool {
         self.reads_live_columns
+    }
+
+    fn thread_setup(&self) -> Option<ThreadSetup> {
+        self.thread_setup
     }
 }
