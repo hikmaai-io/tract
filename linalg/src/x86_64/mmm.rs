@@ -16,6 +16,7 @@ use super::amx::PackedAmxA;
 use super::amx_bf16::{PackedAmxBf16A, PackedBf16K2};
 #[cfg(tract_avx512vnni)]
 use super::fma_width::has_dual_avx512_fma;
+use super::maddubs::PackedI8K4Maddubs;
 
 /// The zmm 16x16 VNNI tile only out-throughputs the ymm 8x8 on cores with two 512-bit FMA
 /// ports; elsewhere it is pure tile-padding overhead, so there it must lose every tie to the
@@ -217,7 +218,7 @@ MMMExternKernel! { x86_64; avx_mmm_i32_8x4<i32>(8,4)@(256,4) isa(X86_64Avx)
 }
 
 MMMExternKernel! { x86_64; avx2_mmm_i32_8x8<i32>(8,8)@(256,4) isa(X86_64Avx2)
-    packing[1] = i8i8 => |k| k.with_packing(PackedI8K4::new(8), PackedI8K4::new(8));
+    packing[1] = i8i8 => |k| k.with_packing(PackedI8K4Maddubs, PackedI8K4::new(8));
 
     store(i8)
 }
@@ -738,29 +739,28 @@ mod tests {
         Ok(())
     }
 
-    /// The products take their signs from A or from B, or are widened, according to where a chunk
-    /// of 256 k holds a -128: mix the three cases in one product.
+    /// Pairs of k values summing up to the bounds under which a block offsets the other operand,
+    /// and over them, in runs of blocks which make the kernel go from one of its loops to another.
     #[test]
-    fn avx2_8x8_i8i8_lowest_value_on_either_side() -> TractResult<()> {
+    fn avx2_8x8_i8i8_bounded_on_either_side() -> TractResult<()> {
         use crate::frame::mmm::tests::packed_packed::PackedPackedProblem;
-        // A goes by rows of k, B by columns.
-        let value = |i: usize, seed: usize| ((i * 7919 + seed * 104729 + i / 13) % 255) as f32;
-        let operand = |len: usize, seed: usize, lowest: &dyn Fn(usize) -> bool| -> Vec<f32> {
-            (0..len).map(|i| if lowest(i) { -128. } else { value(i, seed) - 127. }).collect()
-        };
+        let bounded = [64f32, 64., -64., -63., 127., 1., -128., 127., -127., 0., 33., -7.];
+        let unbounded = [65f32, 64., -64., -64., 127., 127., -128., -128., -128., -1., 2., 127.];
         for k in [1usize, 5, 255, 256, 257, 512, 1100] {
-            for (in_a, in_b) in [(0, 0), (1, 0), (0, 1), (1, 1), (2, 1), (1, 2), (3, 2)] {
-                // Never, once in every chunk, in the odd chunks, everywhere.
-                let lowest = |how: usize| {
-                    move |k: usize| match how {
+            for (in_a, in_b) in [(0, 0), (1, 0), (0, 1), (1, 1), (2, 1), (1, 2), (3, 2), (3, 3)] {
+                let value = |how: usize, k: usize, seed: usize| {
+                    let over = match how {
                         0 => false,
                         1 => k % 256 == 77,
-                        2 => k / 256 % 2 == 1,
+                        2 => k / 24 % 2 == 1,
                         _ => true,
-                    }
+                    };
+                    let pair = (k / 2 * 5 + seed) % 6;
+                    if over { unbounded[pair * 2 + k % 2] } else { bounded[pair * 2 + k % 2] }
                 };
-                let a = operand(8 * k, 1, &|i| lowest(in_a)(i % k));
-                let b = operand(8 * k, 2, &|i| lowest(in_b)(i / 8));
+                // A goes by rows of k, B by columns.
+                let a: Vec<f32> = (0..8 * k).map(|i| value(in_a, i % k, i / k)).collect();
+                let b: Vec<f32> = (0..8 * k).map(|i| value(in_b, i / 8, i % 8 * 3)).collect();
                 PackedPackedProblem::kernel(&*avx2_mmm_i32_8x8, 1, a, b).check()?;
             }
         }
