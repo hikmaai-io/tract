@@ -79,6 +79,11 @@ pub(crate) fn combine_scales(
     Ok(abc_scale)
 }
 
+/// Turn the product of the stored values, `A.B`, into the one of the values less their zero points:
+/// `(A - a0).(B - b0) = A.B - a0 * sum(B) + b0 * (a0 * k - sum(A))`.
+///
+/// Each term is a scalar, a row, a column, or for a `b0` per channel the product of a row and a
+/// column: all of them fuse into `OptMatMul`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compensate_zero_points(
     model: &mut TypedModel,
@@ -110,38 +115,35 @@ pub(crate) fn compensate_zero_points(
         &[a0, sum_b],
     )?[0];
 
-    let b0_sum_a = wire_with_rank_broadcast(
-        format!("{name}.b0_sum_a"),
-        model,
-        ops::math::mul(),
-        &[b0, sum_a],
-    )?[0];
-
     let a0_k =
         wire_with_rank_broadcast(format!("{name}.a0_k"), model, ops::math::mul(), &[a0, k])?[0];
 
-    let a0_k_b0 =
-        wire_with_rank_broadcast(format!("{name}.a0_k_b0"), model, ops::math::mul(), &[a0_k, b0])?
-            [0];
+    let a0_k_minus_a = wire_with_rank_broadcast(
+        format!("{name}.a0_k_minus_A"),
+        model,
+        ops::math::sub(),
+        &[a0_k, sum_a],
+    )?[0];
+
+    let b0_a = wire_with_rank_broadcast(
+        format!("{name}.b0_A"),
+        model,
+        ops::math::mul(),
+        &[b0, a0_k_minus_a],
+    )?[0];
 
     let result = wire_with_rank_broadcast(
-        format!("{}.minus_a0_B", name),
+        format!("{name}.minus_a0_B"),
         model,
         ops::math::sub(),
         &[result, a0_sum_b],
     )?[0];
-    let result = wire_with_rank_broadcast(
-        format!("{}.minus_b0_A", name),
-        model,
-        ops::math::sub(),
-        &[result, b0_sum_a],
-    )?[0];
 
     let result = wire_with_rank_broadcast(
-        format!("{}.plus_a0_k_b0", name),
+        format!("{name}.minus_b0_A"),
         model,
         ops::math::add(),
-        &[result, a0_k_b0],
+        &[result, b0_a],
     )?[0];
 
     Ok(result)
