@@ -922,6 +922,24 @@ impl Tensor {
     /// plain storage. Data is copied once. Falls back to a clone plus the
     /// ndarray path when the tensor is not plainly and contiguously laid out.
     pub fn moved_axis(&self, from: usize, to: usize) -> TractResult<Tensor> {
+        self.moved_axis_with(from, to, |output, _, fill| {
+            fill(0, output);
+            Ok(())
+        })
+    }
+
+    /// As [`moved_axis`](Self::moved_axis), leaving to `run` how the output is filled, by several
+    /// threads for instance.
+    ///
+    /// `run` gets the bytes of the output, the size of the blocks they can be cut in, and a
+    /// function to fill consecutive blocks, given the index of the first one. It must fill them
+    /// all. It is not called when the tensor is not plainly and contiguously laid out.
+    pub fn moved_axis_with(
+        &self,
+        from: usize,
+        to: usize,
+        run: impl FnOnce(&mut [u8], usize, &(dyn Fn(usize, &mut [u8]) + Sync)) -> TractResult<()>,
+    ) -> TractResult<Tensor> {
         ensure!(from < self.rank());
         ensure!(to < self.rank());
         let mut new_shape: TVec<usize> = self.shape.clone();
@@ -934,7 +952,7 @@ impl Tensor {
             return self.clone().permute_axes(&permutation);
         }
         let shape = &*self.shape;
-        let (outer, p, q, inner) = if from < to {
+        let (outer, p, q, inner): (usize, usize, usize, usize) = if from < to {
             (
                 shape[..from].iter().product(),
                 shape[from],
@@ -950,15 +968,17 @@ impl Tensor {
             )
         };
         let mut output = Tensor::zero_dt(self.dt, &new_shape)?;
-        move_axis_blocks(
-            self.as_bytes(),
-            output.as_bytes_mut(),
-            outer,
-            p,
-            q,
-            inner,
-            self.dt.size_of(),
-        );
+        let elem_size = self.dt.size_of();
+        let block = p * q * inner * elem_size;
+        if outer == 0 || block == 0 {
+            return Ok(output);
+        }
+        let input = self.as_bytes();
+        run(output.as_bytes_mut(), block, &|first, output| {
+            assert!(output.len().is_multiple_of(block));
+            let input = &input[first * block..][..output.len()];
+            move_axis_blocks(input, output, output.len() / block, p, q, inner, elem_size)
+        })?;
         Ok(output)
     }
 
@@ -2814,9 +2834,14 @@ mod tests {
         let reference = unsafe {
             t.clone().into_array_unchecked::<T>().permuted_axes(&*permutation).into_tensor()
         };
-        let got = t.moved_axis(from, to).unwrap();
-        assert_eq!(got.shape(), reference.shape(), "{shape:?} {from}->{to}");
-        assert_eq!(got.as_bytes(), reference.as_bytes(), "{shape:?} {from}->{to}");
+        let by_blocks = t.moved_axis_with(from, to, |output, block, fill| {
+            output.chunks_mut(block).enumerate().rev().for_each(|(ix, output)| fill(ix, output));
+            Ok(())
+        });
+        for got in [t.moved_axis(from, to).unwrap(), by_blocks.unwrap()] {
+            assert_eq!(got.shape(), reference.shape(), "{shape:?} {from}->{to}");
+            assert_eq!(got.as_bytes(), reference.as_bytes(), "{shape:?} {from}->{to}");
+        }
     }
 
     #[test]
