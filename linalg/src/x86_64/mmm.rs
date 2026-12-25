@@ -243,8 +243,8 @@ MMMExternKernel! { x86_64; avx512vnni_mmm_i32_8x8<i32>(8,8)@(256,4) isa(X86_64Av
 // Accumulators are ROW-MAJOR (zmm{m} = row m of C, 16 columns per zmm), so one
 // VPDPBUSD covers 16 columns x 4 K and the K=4 inner step issues 16 of them
 // (one per row) = 1024 mul-adds/block, 2x the 8x8 ymm kernel's work per
-// iteration. Same +128 A-bias / per-column correction as the 8x8 kernel, and
-// the same PackedI8K4 layout (r=16 for both A and B). This is the int8
+// iteration. B is packed as u8, offset by 128, so that A is read as an embedded
+// broadcast; a per-row correction removes the offset. This is the int8
 // throughput tier of qmmm_i32 for cores with AVX-512-VNNI but no AMX *and two
 // 512-bit FMA ports* (Cascade Lake / Cooper Lake / Ice Lake-SP servers). The
 // 2x work/iteration only turns into 2x throughput when the core has two
@@ -258,7 +258,7 @@ MMMExternKernel! { x86_64; avx512vnni_mmm_i32_8x8<i32>(8,8)@(256,4) isa(X86_64Av
 // it goes negative so the 8x8 wins instead.
 #[cfg(tract_avx512vnni)]
 MMMExternKernel! { x86_64; avx512vnni_mmm_i32_16x16<i32>(16,16)@(64,4) isa(X86_64Avx512f, X86_64Avx512Vnni)
-    packing[1] = i8i8 => |k| k.with_packing(PackedI8K4::new(16), PackedI8K4::new(16));
+    packing[1] = i8i8 => |k| k.with_packing(PackedI8K4::new(16), PackedI8K4::new(16).offset_as_u8());
 
     boost(AVX512VNNI_WIDE_TILE)
     store(i8)

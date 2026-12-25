@@ -14,7 +14,7 @@ from CPUID + (for selection among ties) the einsum kernel scorer.
 |---|---|---|---|---|---|---|
 | `avx2_mmm_i32_8x8` | AVX2 | 8×8 (ymm) | exact `vpmaddwd` on even/odd k | `PackedI8K4(8)` | `PackedI8K4(8)` | always |
 | `avx512vnni_mmm_i32_8x8` | AVX-512-VNNI | 8×8 (ymm) | `vpdpbusd` | `PackedI8K4(8)` | `PackedI8K4(8)` | always |
-| `avx512vnni_mmm_i32_16x16` | AVX-512-VNNI | 16×16 (zmm) | `vpdpbusd` ×16 rows | `PackedI8K4(16)` | `PackedI8K4(16)` | always* |
+| `avx512vnni_mmm_i32_16x16` | AVX-512-VNNI | 16×16 (zmm) | `vpdpbusd` ×16 rows | `PackedI8K4(16)` | `PackedI8K4(16)+128` | always* |
 | `avxvnni_mmm_i32_8x8` | AVX-VNNI (VEX) | 8×8 (ymm) | `{vex} vpdpbusd` | `PackedI8K4(8)` | `PackedI8K4(8)` | `tract_avxvnni` |
 | `avx512amx_mmm_i32_8x8` | AMX-INT8 | 8×8 | `tdpbssd` | `PackedAmxA(8)` | `PackedI8K4(8)` | `tract_amx_int8` |
 | `avx512amx_mmm_i32_16x16` | AMX-INT8 | 16×16 | `tdpbssd` (16384 MACs) | `PackedAmxA(16)` | `PackedI8K4(16)` | `tract_amx_int8` |
@@ -34,16 +34,18 @@ the 8×8 kernel exclusively. See **Dispatch** below.
 ## The u8×s8 `+128` bias trick (VNNI / AVX-VNNI)
 
 `vpdpbusd` is **u8 × s8** (unsigned first operand). To compute the s8×s8 product
-we need, the kernel offsets the A bytes by `+128` (modular `vpaddb`, making them
-u8 in `[0,255]`) and then removes the resulting per-column bias
-`128 * sum_k(B[n])` after the K loop. The bias is accumulated cheaply during the
-loop with a `vpdpbusd` against an all-`0x01` u8 vector.
+we need, one operand is offset by `+128`, which makes it u8 in `[0,255]`, and the
+resulting bias, `128 *` the sums of the other operand, is removed after the K loop.
+The sums are accumulated during the loop with a `vpdpbusd` against an all-`0x01` u8
+vector.
 
-- **8×8 (ymm)** accumulators are *column-major* (`ymm{n}` = column n), so the
-  bias is computed per column and splatted back with `vpermd`.
+- **8×8 (ymm)** accumulators are *column-major* (`ymm{n}` = column n). The kernel
+  offsets A itself (modular `vpaddb`), and the per-column bias
+  `128 * sum_k(B[n])` is splatted back with `vpermd`.
 - **16×16 (zmm)** accumulators are *row-major* (`zmm{m}` = row m, 16 columns in
-  the 16 lanes). The per-column bias is then a single lane-aligned vector, so the
-  correction is one `vpsubd` per row — cleaner and cheaper than the 8×8 path.
+  the 16 lanes). B is offset when it is packed, so that the loop is one `vpdpbusd`
+  per row, which reads the 4 K-bytes of A as an embedded broadcast. The bias is
+  `128 * sum_k(A[m])`, one value per row.
 
 AMX `tdpbssd` is **s8 × s8**, so the AMX int8 kernels need no `+128` trick; their
 i32 accumulators are bit-identical to the AVX2 / VNNI reference.
