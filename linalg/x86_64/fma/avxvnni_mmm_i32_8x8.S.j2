@@ -595,6 +595,7 @@ i128_shuffle dd              0, 4
 {% include "fma_mmm_i32_8x8_store.j2" %}
 
 {{L}}return:
+    vzeroupper
     ldmxcsr     [rsp + 4]
     add         rsp, 8
 
