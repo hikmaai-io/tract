@@ -83,7 +83,7 @@ impl TypedOp for CudaRingGemm {
         tract_gpu::utils::facts_to_device_facts(inputs, |facts| {
             ensure!(facts.len() == 2);
             let window = self.window_fact(facts[1])?;
-            CudaGgmlGemm.resolve_output_facts(&[facts[0], &window])
+            CudaGgmlGemm::default().resolve_output_facts(&[facts[0], &window])
         })
         .with_context(|| format!("Error while computing output facts for {}", self.name()))
     }
@@ -91,7 +91,7 @@ impl TypedOp for CudaRingGemm {
     fn cost(&self, inputs: &[&TypedFact]) -> TractResult<TVec<(Cost, TDim)>> {
         tract_gpu::utils::get_device_facts(inputs, |facts| {
             let window = self.window_fact(facts[1])?;
-            let mut cost = CudaGgmlGemm.cost(&[facts[0], &window])?;
+            let mut cost = CudaGgmlGemm::default().cost(&[facts[0], &window])?;
             cost.extend(self.delay.cost(&[facts[1]])?);
             Ok(cost)
         })

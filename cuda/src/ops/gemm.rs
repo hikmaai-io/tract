@@ -8,17 +8,34 @@ use tract_core::internal::*;
 use tract_gpu::tensor::DeviceTensorExt;
 
 #[derive(Debug, new, Default, Clone, PartialEq, Eq)]
-pub struct CudaGgmlGemm;
+pub struct CudaGgmlGemm {
+    /// Multiplies the product, before the bias if there is one.
+    pub scale: Option<Arc<Tensor>>,
+}
 
 impl Op for CudaGgmlGemm {
     fn name(&self) -> StaticName {
         "CudaGgmlGemm".into()
     }
 
+    fn info(&self) -> TractResult<Vec<String>> {
+        Ok(self.scale.iter().map(|scale| format!("scale: {scale:?}")).collect())
+    }
+
     op_as_typed_op!();
 }
 
 impl CudaGgmlGemm {
+    /// This product, with its output multiplied by `factor`.
+    pub fn scaled(self, factor: f32) -> CudaGgmlGemm {
+        CudaGgmlGemm { scale: Some(rctensor0(self.alpha() * factor)) }
+    }
+
+    /// The factor of the product.
+    pub fn alpha(&self) -> f32 {
+        self.scale.as_ref().map_or(1., |s| s.cast_to_scalar::<f32>().unwrap())
+    }
+
     pub(crate) fn resolve_output_facts(
         &self,
         inputs: &[&TypedFact],
@@ -81,7 +98,7 @@ impl EvalOp for CudaGgmlGemm {
         let out = tract_gpu::turn_handler::make_tensor_for_node(ctx, out_dt, &out_shape)?;
 
         crate::with_cuda_stream(|stream| {
-            GgmlGemm.dispatch_eval(stream, activs, weights, bias, &out)
+            GgmlGemm.dispatch_eval(stream, activs, weights, self.alpha(), bias, &out)
         })?;
 
         Ok(tvec![out.into_tensor().into_tvalue()])

@@ -186,6 +186,10 @@ impl CudaTransform {
         }
 
         Rewriter::default()
+            .with_rule_for("fuse_gemm_output_scale", rewrite_rules::fuse_gemm_output_scale)
+            .with_rule_for("fuse_gemm_input_scale", rewrite_rules::fuse_gemm_input_scale)
+            .rewrite(&(), model)?;
+        Rewriter::default()
             .with_rule_for("fuse_gemm_bias", rewrite_rules::fuse_gemm_bias)
             .with_rule_for("fuse_silu_mul", rewrite_rules::fuse_silu_mul)
             .with_rule_for("fold_apply_rope_casts", rewrite_rules::fold_apply_rope_casts)
@@ -839,6 +843,92 @@ mod tests {
         for model in [model, concrete] {
             let found = model.into_runnable()?.run(inputs.clone())?;
             found[0].close_enough(&expected[0], Approximation::Exact)?;
+        }
+        Ok(())
+    }
+
+    /// The scores of the relative positions of an attention: a scaled product read at the
+    /// positions, transposed, and added to other scores. All of it but the product and the sum
+    /// happens in the gather and in the alpha of the product.
+    #[test]
+    fn relative_position_scores_fuse() -> TractResult<()> {
+        use tract_core::ops::einsum::EinSum;
+        let (batch, heads, seq, dim, span) = (2, 3, 20, 8, 11);
+        let mut model = TypedModel::default();
+        let (b, s) = (model.symbols.sym("B"), model.symbols.sym("S"));
+        let keys = model.add_source("keys", f32::fact(dims!(b, heads, s, dim)))?;
+        let positions = model.add_source("positions", i64::fact(dims!(b, heads, s, s)))?;
+        let scores = model.add_source("scores", f32::fact(dims!(b, heads, s, s)))?;
+        let value = |i: usize| (i * 37 % 101) as f32 / 101. - 0.5;
+        let tensor = |shape: &[usize]| {
+            let len = shape.iter().product();
+            Tensor::from_shape(shape, &(0..len).map(value).collect::<Vec<f32>>())
+        };
+        let table = model.add_const("table", tensor(&[1, heads, span, dim])?)?;
+        let product = EinSum::new("bhsd,bhpd->bhsp".parse()?, f32::datum_type());
+        let product = model.wire_node("product", product, &[keys, table])?[0];
+        let read = model.wire_node("read", GatherElements::new(3), &[product, positions])?[0];
+        let factor = tensor0(0.125f32).broadcast_into_rank(4)?;
+        let factor = model.add_const("factor", factor)?;
+        let scaled = model.wire_node("scaled", tract_core::ops::math::mul(), &[read, factor])?;
+        let transposed = model.wire_node("transposed", AxisOp::Move(2, 3), &scaled)?[0];
+        let sum = model.wire_node("sum", tract_core::ops::math::add(), &[scores, transposed])?;
+        model.select_output_outlets(&sum)?;
+        let positions: Vec<i64> =
+            (0..batch * heads * seq * seq).map(|i| (i * 5 + i / 7) as i64 % 11).collect();
+        let inputs = tvec!(
+            tensor(&[batch, heads, seq, dim])?.into_tvalue(),
+            Tensor::from_shape(&[batch, heads, seq, seq], &positions)?.into_tvalue(),
+            tensor(&[batch, heads, seq, seq])?.into_tvalue(),
+        );
+        let expected = model.clone().into_decluttered()?.into_runnable()?.run(inputs.clone())?;
+        let mut model = model.into_decluttered()?;
+        CudaTransform.transform(&mut model)?;
+        let left = |op: &str| model.nodes.iter().filter(|n| n.op.name() == op).count();
+        assert_eq!((left("CudaMul"), left("CudaGatherElements")), (0, 1), "{model}");
+        // No copy is left, and the sum does not read across the rows either.
+        assert_eq!(left("GpuMoveAxis"), 0, "{model}");
+        assert!(model.node_by_name("sum")?.op_is::<tract_gpu::ops::binary::GpuBinOp>(), "{model}");
+        let found = model.into_runnable()?.run(inputs)?;
+        found[0].close_enough(&expected[0], Approximation::Close)
+    }
+
+    /// A factor that is null, or that the type of the product cannot hold, is not an alpha.
+    #[test]
+    fn scales_a_gemm_cannot_take_are_left() -> TractResult<()> {
+        use tract_core::ops::einsum::EinSum;
+        let dt = f16::datum_type();
+        for (groups, scales, left) in
+            [(1, [0.125, 1.0], 0), (4, [0.125, 1.0], 0), (1, [0.0, 1.0], 1), (1, [300.0, 300.0], 1)]
+        {
+            let mut model = TypedModel::default();
+            let queries = model.add_source("queries", dt.fact([2, groups, 1, 64]))?;
+            let keys = model.add_source("keys", dt.fact([2, 1, 32, 64]))?;
+            let mut wire = tvec!(queries);
+            for (ix, scale) in scales.into_iter().enumerate() {
+                if ix == 1 {
+                    let product = EinSum::new("bgmk,bgnk->bgmn".parse()?, dt);
+                    wire = model.wire_node("product", product, &[wire[0], keys])?;
+                }
+                let factor = tensor0(scale).cast_to_dt(dt)?.into_owned().broadcast_into_rank(4)?;
+                let factor = model.add_const(format!("factor.{ix}"), factor)?;
+                let mul = tract_core::ops::math::mul();
+                wire = model.wire_node(format!("scaled.{ix}"), mul, &[wire[0], factor])?;
+            }
+            model.select_output_outlets(&wire)?;
+            let tensor = |shape: &[usize]| -> TractResult<TValue> {
+                let values: Vec<f32> = (0..shape.iter().product())
+                    .map(|i| ((i * 37 % 101) as f32 / 101. - 0.5) / 256.)
+                    .collect();
+                Ok(Tensor::from_shape(shape, &values)?.cast_to_dt(dt)?.into_owned().into_tvalue())
+            };
+            let inputs = tvec!(tensor(&[2, groups, 1, 64])?, tensor(&[2, 1, 32, 64])?);
+            let expected = model.clone().into_runnable()?.run(inputs.clone())?;
+            CudaTransform.transform(&mut model)?;
+            let muls = model.nodes.iter().filter(|n| n.op.name() == "CudaMul").count();
+            assert_eq!(muls, left, "{groups} {scales:?} {model}");
+            let found = model.into_runnable()?.run(inputs)?;
+            found[0].close_enough(&expected[0], Approximation::VeryApproximate)?;
         }
         Ok(())
     }
