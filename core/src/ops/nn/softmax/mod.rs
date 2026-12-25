@@ -148,21 +148,19 @@ impl Softmax {
         let mut output = input.into_tensor();
 
         // Fast path: when the softmax axes are the trailing axes of a
-        // C-contiguous tensor, the buffer is [n_rows, row_len] row-major
-        // (row_len = product of the softmax dims), so every softmax region is
-        // one contiguous row. Rows split across threads while each row's
-        // reduction stays serial, keeping the result bit-identical.
-        let rank = output.rank();
-        let mut sm_axes: TVec<usize> = self.axes.clone();
-        sm_axes.sort_unstable();
-        let trailing = !sm_axes.is_empty()
-            && sm_axes.len() <= rank
-            && sm_axes.iter().enumerate().all(|(i, &a)| a == rank - sm_axes.len() + i);
+        // C-contiguous tensor, not counting the ones of one element, the buffer
+        // is [n_rows, row_len] row-major (row_len = product of the softmax
+        // dims), so every softmax region is one contiguous row. Rows split
+        // across threads while each row's reduction stays serial, keeping the
+        // result bit-identical.
+        let trailing = self.axes.iter().min().is_some_and(|&first| {
+            (first..output.rank()).all(|ax| self.axes.contains(&ax) || output.shape()[ax] == 1)
+        });
         if trailing
             && matches!(T::datum_type(), DatumType::F32 | DatumType::F16)
             && output.strides() == &*Tensor::natural_strides(output.shape())
         {
-            let row_len: usize = sm_axes.iter().map(|&a| output.shape()[a]).product();
+            let row_len: usize = self.axes.iter().map(|&a| output.shape()[a]).product();
             if row_len > 0 {
                 let kind = self.kind;
                 let mut output_plain = output.try_as_plain_ram_mut()?;
@@ -826,6 +824,25 @@ mod test {
 
         let prob = InnerSoftmaxProblem { in_qp, out_qp, data };
         prob.check()?;
+        Ok(())
+    }
+
+    /// Axes of one element after the softmax ones leave its rows contiguous.
+    #[test]
+    fn unit_axes_after_the_softmax_axes() -> TractResult<()> {
+        let values: Vec<f32> = (0..3 * 5 * 41).map(|i| (i * 37 % 101) as f32 / 10.).collect();
+        let softmax = |shape: &[usize], axes: &[usize]| -> TractResult<Tensor> {
+            let input = Tensor::from_shape(shape, &values)?.into_tvalue();
+            let op = Softmax::new(axes.into(), None, SoftmaxKind::Softmax);
+            let output = op.eval(&EvalContext::out_of_plan(), tvec!(input))?.remove(0);
+            output.into_tensor().into_shape(&[3 * 5 * 41])
+        };
+        let rows = softmax(&[15, 41], &[1])?;
+        assert_eq!(softmax(&[3, 5, 1, 41, 1], &[3])?, rows);
+        assert_eq!(softmax(&[1, 15, 41, 1, 1], &[2, 4])?, rows);
+        let all = softmax(&[15 * 41], &[0])?;
+        assert_eq!(softmax(&[3, 5, 1, 41, 1], &[1, 3, 0])?, all);
+        assert_ne!(softmax(&[41, 15, 1], &[0])?, rows);
         Ok(())
     }
 }
