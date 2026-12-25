@@ -110,8 +110,9 @@ macro_rules! release {
     ($ptr:expr) => {
         wrap(|| unsafe {
             check_not_null!($ptr, *$ptr);
-            let _ = Box::from_raw(*$ptr);
+            let object = Box::from_raw(*$ptr);
             *$ptr = std::ptr::null_mut();
+            drop(object);
             Ok(())
         })
     };
