@@ -38,7 +38,8 @@ tract_core::declare_knob!(
     2 << 30,
     "Bytes of freed device memory CUDA keeps for the next allocations when a turn is \
      synchronized, rather than giving them back to the driver, where other processes find them. \
-     0 keeps none. Without a bound, inputs of varying sizes make the memory kept grow."
+     0 leaves the pool to CUDA, which keeps none. Without a bound, inputs of varying sizes make the \
+     memory kept grow."
 );
 
 pub fn cuda_context() -> &'static TractCudaContext {
@@ -75,8 +76,8 @@ pub struct TractCudaContext {
     cached_modules: Arc<RwLock<HashMap<LibraryName, Arc<CudaModule>>>>,
     #[allow(clippy::type_complexity)]
     cached_pipelines: Arc<RwLock<HashMap<(LibraryName, String), Arc<CudaFunction>>>>,
-    /// Streams allocate from a memory pool whose release threshold the application has not set.
-    keeps_freed_memory: bool,
+    /// Streams allocate from a memory pool whose release threshold was left to tract.
+    trims_pool: bool,
 }
 
 fn pool_attribute(context: &CudaContext, attribute: CUmemPool_attribute) -> TractResult<u64> {
@@ -88,31 +89,43 @@ fn pool_attribute(context: &CudaContext, attribute: CUmemPool_attribute) -> Trac
     Ok(value)
 }
 
-/// Lets the memory pool streams allocate from hold [`TRACT_CUDA_POOL_RELEASE_THRESHOLD`] over the
-/// memory in use. CUDA compares its threshold to all the memory of the pool, the weights of the
-/// models included. Mapping memory again costs more than running a small model.
-fn keep_freed_memory(context: &CudaContext) -> TractResult<()> {
-    let used = pool_attribute(context, CUmemPool_attribute::CU_MEMPOOL_ATTR_USED_MEM_CURRENT)?;
-    let mut threshold = used.saturating_add(TRACT_CUDA_POOL_RELEASE_THRESHOLD.get() as u64);
-    unsafe {
-        let pool = result::device::get_mem_pool(context.cu_device())?;
-        mem_pool::set_attribute(
-            pool,
-            CUmemPool_attribute::CU_MEMPOOL_ATTR_RELEASE_THRESHOLD,
-            (&raw mut threshold).cast(),
-        )?;
-    }
-    Ok(())
-}
-
-/// Sets the release threshold of the pool, unless the application has. Returns whether it did.
+/// Makes the memory pool streams allocate from keep freed memory until it is trimmed, unless the
+/// application has set the release threshold of that pool. Returns whether it did. Mapping memory
+/// again costs more than running a small model.
 fn take_over_pool(context: &CudaContext) -> TractResult<bool> {
     let release_threshold = CUmemPool_attribute::CU_MEMPOOL_ATTR_RELEASE_THRESHOLD;
-    if pool_attribute(context, release_threshold)? != 0 {
+    if TRACT_CUDA_POOL_RELEASE_THRESHOLD.get() == 0
+        || pool_attribute(context, release_threshold)? != 0
+    {
         return Ok(false);
     }
-    keep_freed_memory(context)?;
+    let mut threshold = u64::MAX;
+    unsafe {
+        let pool = result::device::get_mem_pool(context.cu_device())?;
+        mem_pool::set_attribute(pool, release_threshold, (&raw mut threshold).cast())?;
+    }
     Ok(true)
+}
+
+/// Gives back what the pool holds beyond `freed` bytes over the memory in use. CUDA would compare a
+/// release threshold to all the memory of the pool, the weights of the models included. Does
+/// nothing once the application sets that threshold.
+fn trim_pool(context: &CudaContext, freed: usize) -> TractResult<()> {
+    if pool_attribute(context, CUmemPool_attribute::CU_MEMPOOL_ATTR_RELEASE_THRESHOLD)? != u64::MAX
+    {
+        return Ok(());
+    }
+    let reserved =
+        pool_attribute(context, CUmemPool_attribute::CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT)?;
+    let used = pool_attribute(context, CUmemPool_attribute::CU_MEMPOOL_ATTR_USED_MEM_CURRENT)?;
+    let kept = used.saturating_add(freed as u64);
+    if reserved > kept {
+        unsafe {
+            let pool = result::device::get_mem_pool(context.cu_device())?;
+            mem_pool::trim_to(pool, kept as usize)?;
+        }
+    }
+    Ok(())
 }
 
 impl Deref for TractCudaContext {
@@ -132,7 +145,7 @@ impl TractCudaContext {
         // read-only. cudarc's automatic cross-stream SyncOnDrop event tracking (a CudaEvent per
         // buffer use) is therefore pure overhead — the caller owns synchronization.
         unsafe { context.disable_event_tracking() };
-        let keeps_freed_memory = context.has_async_alloc()
+        let trims_pool = context.has_async_alloc()
             && take_over_pool(&context).unwrap_or_else(|e| {
                 log::warn!("tract-cuda: memory is given back to the driver at each turn: {e:?}");
                 false
@@ -171,7 +184,7 @@ impl TractCudaContext {
             device_properties: prop,
             cached_modules: Arc::new(RwLock::new(HashMap::new())),
             cached_pipelines: Arc::new(RwLock::new(HashMap::new())),
-            keeps_freed_memory,
+            trims_pool,
         };
         ctxt.compile_cubins()?;
         ctxt.preload_pipelines()?;
@@ -394,10 +407,11 @@ impl TractCudaContext {
 
 impl DeviceContext for TractCudaContext {
     fn synchronize(&self) -> TractResult<()> {
-        if self.keeps_freed_memory {
-            keep_freed_memory(self)?;
+        with_cuda_stream(|stream| stream.synchronize().map_err(|e| e.into()))?;
+        if self.trims_pool {
+            trim_pool(self, TRACT_CUDA_POOL_RELEASE_THRESHOLD.get())?;
         }
-        with_cuda_stream(|stream| stream.synchronize().map_err(|e| e.into()))
+        Ok(())
     }
 
     fn tensor_to_device(&self, tensor: TValue) -> TractResult<Box<dyn OwnedDeviceTensor>> {
@@ -767,20 +781,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn freed_memory_is_kept_over_the_memory_in_use() -> TractResult<()> {
-        crate::with_cuda_stream(|_| {
-            let context = cuda_context();
-            if !context.keeps_freed_memory {
-                return Ok(());
-            }
-            let weights = 64 << 20;
-            let _weights = context.uninitialized_device_tensor(&[weights], u8::datum_type())?;
-            context.synchronize()?;
-            let threshold =
-                pool_attribute(context, CUmemPool_attribute::CU_MEMPOOL_ATTR_RELEASE_THRESHOLD)?;
-            ensure!(threshold >= (weights + TRACT_CUDA_POOL_RELEASE_THRESHOLD.get()) as u64);
-            Ok(())
-        })
+    fn freed_memory_is_kept_up_to_a_bound() -> TractResult<()> {
+        let context = cuda_context();
+        if !context.trims_pool {
+            return Ok(());
+        }
+        let size = 256 << 20;
+        let read = |attribute| pool_attribute(context, attribute);
+        let held_after_free = |freed: usize| -> TractResult<u64> {
+            drop(context.uninitialized_device_tensor(&[size], u8::datum_type())?);
+            with_cuda_stream(|stream| Ok(stream.synchronize()?))?;
+            trim_pool(context, freed)?;
+            let reserved = read(CUmemPool_attribute::CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT)?;
+            let used = read(CUmemPool_attribute::CU_MEMPOOL_ATTR_USED_MEM_CURRENT)?;
+            Ok(reserved.saturating_sub(used))
+        };
+        ensure!(held_after_free(usize::MAX)? >= size as u64);
+        ensure!(held_after_free(0)? < size as u64);
+        Ok(())
     }
 
     /// The kernels a context needs to start compile for the cards before asynchronous copies.
