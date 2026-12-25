@@ -4,6 +4,7 @@ mod cumsum;
 mod diag_gather;
 mod dispatch;
 mod gather;
+mod gather_elements;
 mod gather_nd;
 mod resize;
 mod rotate_half;
@@ -19,6 +20,7 @@ pub use dispatch::cuda_copy_nd_dispatch;
 pub use gather::Gather;
 pub use gather::cuda_gather_dispatch;
 pub use gather::dispatch_gather_q4_0;
+pub use gather_elements::cuda_gather_elements_dispatch;
 pub use gather_nd::cuda_gather_nd_dispatch;
 pub use resize::cuda_resize;
 pub use rotate_half::RotateHalf;
@@ -44,6 +46,10 @@ pub fn all_functions() -> Vec<String> {
 
     functions.extend(
         crate::kernels::CUDA_DT.into_iter().flat_map(|dt| Gather.kernel_name(dt).into_iter()),
+    );
+
+    functions.extend(
+        crate::kernels::CUDA_DT.into_iter().flat_map(|dt| gather_elements::kernel_name(dt).ok()),
     );
 
     functions
