@@ -64,6 +64,9 @@ fn family(factory: &RoutineFactory) -> (u8, &'static str) {
         | RoutineFactory::DepthwiseWF16 { .. }
         | RoutineFactory::DepthwiseCF16 { .. } => (7, "depthwise"),
         RoutineFactory::ConvW4F32 { .. } => (8, "convolution"),
+        RoutineFactory::RangeWithZeroF32 { .. } | RoutineFactory::QuantizeU8F32 { .. } => {
+            (9, "quantization")
+        }
     }
 }
 

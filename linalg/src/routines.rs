@@ -57,6 +57,10 @@ pub enum Func {
     ConvW4,
     /// Softmax over every row of a row-major buffer, in one call.
     SoftmaxRows,
+    /// The range of the values of a slice and zero.
+    RangeWithZero,
+    /// Linear quantization to u8.
+    QuantizeU8,
 }
 
 impl Func {
@@ -83,7 +87,7 @@ impl Func {
         ]
     };
 
-    pub const ALL: [Func; 36] = [
+    pub const ALL: [Func; 38] = [
         Func::Sigmoid,
         Func::Tanh,
         Func::Silu,
@@ -120,6 +124,8 @@ impl Func {
         Func::DepthwiseC,
         Func::ConvW4,
         Func::SoftmaxRows,
+        Func::RangeWithZero,
+        Func::QuantizeU8,
     ];
 
     /// Where this function sits in [`Self::ALL`], which is what indexes the dispatch table.
@@ -147,6 +153,8 @@ impl Func {
             Func::DepthwiseC => 33,
             Func::ConvW4 => 34,
             Func::SoftmaxRows => 35,
+            Func::RangeWithZero => 36,
+            Func::QuantizeU8 => 37,
         }
     }
 
@@ -193,6 +201,8 @@ impl Func {
             Func::DepthwiseC => "depthwise_c",
             Func::ConvW4 => "conv_w4",
             Func::SoftmaxRows => "softmax_rows",
+            Func::RangeWithZero => "range_with_zero",
+            Func::QuantizeU8 => "quantize_u8",
         }
     }
 
@@ -342,6 +352,15 @@ pub type DepthwiseCF16 = unsafe fn(
 /// [`Func::Softmax2`] and [`Func::MulByScalar`] kernels of the same host.
 pub type SoftmaxRowsF32 = fn(&mut [f32], usize);
 
+/// The least and the greatest of zero and the values, NaN aside. Zero is never negative.
+pub type RangeWithZeroF32 = fn(&[f32]) -> (f32, f32);
+
+/// `quantize(xs, ys, scale, zero_point, mask)` writes `y = (round(x / scale) + zero_point) ^ mask`
+/// for each value, the sum clamped to u8 and the ties rounded to even. A NaN quotient counts as
+/// zero. A mask of 128 gives the bits of the i8 value offset by -128. The slices have the same
+/// length.
+pub type QuantizeU8F32 = fn(&[f32], &mut [u8], f32, u8, u8);
+
 /// Four convolution output runs of `len` contiguous points, channel `o` written from
 /// `output.offset(o * oc_stride)`. Point `i` of channel `o` is `bias[o]` plus every
 /// `taps[o * offsets.len() + t] * input[offsets[t] + i * in_stride]`, so `taps` holds the four
@@ -422,6 +441,14 @@ pub enum RoutineFactory {
         name: &'static str,
         run: SoftmaxRowsF32,
     },
+    RangeWithZeroF32 {
+        name: &'static str,
+        run: RangeWithZeroF32,
+    },
+    QuantizeU8F32 {
+        name: &'static str,
+        run: QuantizeU8F32,
+    },
 }
 
 /// One kernel, enumerable uniformly on every host.
@@ -457,7 +484,9 @@ impl Routine {
             | RoutineFactory::DepthwiseWF32 { .. }
             | RoutineFactory::DepthwiseCF32 { .. }
             | RoutineFactory::ConvW4F32 { .. }
-            | RoutineFactory::SoftmaxRowsF32 { .. } => DatumType::F32,
+            | RoutineFactory::SoftmaxRowsF32 { .. }
+            | RoutineFactory::RangeWithZeroF32 { .. }
+            | RoutineFactory::QuantizeU8F32 { .. } => DatumType::F32,
             RoutineFactory::F16(_)
             | RoutineFactory::F16Param(_)
             | RoutineFactory::F16Reduce(_)
@@ -489,6 +518,8 @@ impl Routine {
             RoutineFactory::DepthwiseCF16 { name, .. } => name,
             RoutineFactory::ConvW4F32 { name, .. } => name,
             RoutineFactory::SoftmaxRowsF32 { name, .. } => name,
+            RoutineFactory::RangeWithZeroF32 { name, .. } => name,
+            RoutineFactory::QuantizeU8F32 { name, .. } => name,
             RoutineFactory::LutU8 { name, .. } => name(),
             RoutineFactory::BinF32 { name, .. }
             | RoutineFactory::BinF16 { name, .. }
@@ -753,6 +784,22 @@ pub fn softmax_rows_f32() -> Option<SoftmaxRowsF32> {
     }
 }
 
+/// The range kernel this host runs.
+pub fn range_with_zero_f32() -> TractResult<RangeWithZeroF32> {
+    match Func::RangeWithZero.best_here(DatumType::F32)?.factory {
+        RoutineFactory::RangeWithZeroF32 { run, .. } => Ok(run),
+        _ => bail!("range_with_zero is not a plain function"),
+    }
+}
+
+/// The kernel this host quantizes f32 to u8 with.
+pub fn quantize_u8_f32() -> TractResult<QuantizeU8F32> {
+    match Func::QuantizeU8.best_here(DatumType::F32)?.factory {
+        RoutineFactory::QuantizeU8F32 { run, .. } => Ok(run),
+        _ => bail!("quantize_u8 is not a plain function"),
+    }
+}
+
 /// The look-up table kernel this host runs, over the table the caller owns.
 pub fn lut_u8(table: &[u8]) -> TractResult<Box<dyn Lut>> {
     match Func::Lut.best_here(DatumType::U8)?.factory {
@@ -820,6 +867,18 @@ macro_rules! submit_routine {
      $(, isa($($isa:ident),+))? $(, boost($boost:expr))?) => {
         submit_routine!(@@ $arch, $func,
             $crate::routines::RoutineFactory::SoftmaxRowsF32 { name: $name, run: $run }
+            $(, isa($($isa),+))? $(, boost($boost))?);
+    };
+    (@ $arch:expr; RangeWithZeroF32, $func:ident, $name:literal, $run:path
+     $(, isa($($isa:ident),+))? $(, boost($boost:expr))?) => {
+        submit_routine!(@@ $arch, $func,
+            $crate::routines::RoutineFactory::RangeWithZeroF32 { name: $name, run: $run }
+            $(, isa($($isa),+))? $(, boost($boost))?);
+    };
+    (@ $arch:expr; QuantizeU8F32, $func:ident, $name:literal, $run:path
+     $(, isa($($isa:ident),+))? $(, boost($boost:expr))?) => {
+        submit_routine!(@@ $arch, $func,
+            $crate::routines::RoutineFactory::QuantizeU8F32 { name: $name, run: $run }
             $(, isa($($isa),+))? $(, boost($boost))?);
     };
     (@ $arch:expr; BinF32, BinByScalar($op:ident), $ker:path
@@ -1086,7 +1145,9 @@ mod tests {
                     | RoutineFactory::DepthwiseWF16 { name, .. }
                     | RoutineFactory::DepthwiseCF16 { name, .. }
                     | RoutineFactory::ConvW4F32 { name, .. }
-                    | RoutineFactory::SoftmaxRowsF32 { name, .. } => Ok(name),
+                    | RoutineFactory::SoftmaxRowsF32 { name, .. }
+                    | RoutineFactory::RangeWithZeroF32 { name, .. }
+                    | RoutineFactory::QuantizeU8F32 { name, .. } => Ok(name),
                     RoutineFactory::LutU8 { name, .. } => lut_u8(&[0u8; 256]).map(|_| name()),
                     RoutineFactory::BinF32 { name, .. }
                     | RoutineFactory::BinF16 { name, .. }
