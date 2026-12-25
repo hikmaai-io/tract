@@ -1,8 +1,10 @@
 #![allow(clippy::missing_safety_doc)]
 
 use anyhow::{Context, Result};
+use std::any::Any;
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_void};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use tract::{State, Tensor};
 use tract_api::{
     AsFact, DatumType, DimInterface, FactInterface, InferenceModelInterface, ModelInterface,
@@ -13,6 +15,9 @@ use tract_api::{
 /// Used as a return type of functions that can encounter errors.
 /// If the function encountered an error, you can retrieve it using the `tract_get_last_error`
 /// function
+///
+/// A panic inside tract is reported as an error too. The objects passed to the call must then be
+/// destroyed, not used again.
 #[repr(C)]
 #[allow(non_camel_case_types)]
 #[derive(Debug, PartialEq, Eq)]
@@ -28,7 +33,9 @@ thread_local! {
 }
 
 fn wrap<F: FnOnce() -> anyhow::Result<()>>(func: F) -> TRACT_RESULT {
-    match func() {
+    let result = catch_unwind(AssertUnwindSafe(func))
+        .unwrap_or_else(|panic| Err(anyhow::anyhow!("tract panicked: {}", panic_message(&*panic))));
+    match result {
         Ok(_) => TRACT_RESULT::TRACT_RESULT_OK,
         Err(e) => {
             let msg = format!("{e:?}");
@@ -44,6 +51,14 @@ fn wrap<F: FnOnce() -> anyhow::Result<()>>(func: F) -> TRACT_RESULT {
             TRACT_RESULT::TRACT_RESULT_KO
         }
     }
+}
+
+fn panic_message(panic: &(dyn Any + Send)) -> &str {
+    panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(|s| s.as_str()))
+        .unwrap_or("no message")
 }
 
 /// Retrieve the last error that happened in this thread. A function encountered an error if
