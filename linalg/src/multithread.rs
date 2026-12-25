@@ -10,7 +10,7 @@ use rayon::{ThreadPool, ThreadPoolBuilder};
 
 use tract_data::internal::num_integer::Integer;
 use tract_data::internal::vector_size;
-use tract_data::internal::{Tensor, TensorView, TensorViewMut, TractResult, ensure};
+use tract_data::internal::{Tensor, TensorView, TensorViewMut, TractResult, bail, ensure};
 
 use crate::BinFn;
 
@@ -50,15 +50,21 @@ impl Executor {
     /// rayon's current-thread fallback, so callers need no wasm special case.
     #[cfg(feature = "multithread-mm")]
     pub fn multithread_with_name(n: usize, name: &str) -> Executor {
+        Self::try_multithread_with_name(n, name).unwrap_or_else(|e| panic!("{e:?}"))
+    }
+
+    /// [`Executor::multithread_with_name`], with an error when the threads cannot be started.
+    #[cfg(feature = "multithread-mm")]
+    pub fn try_multithread_with_name(n: usize, name: &str) -> TractResult<Executor> {
         let name = name.to_string();
         match ThreadPoolBuilder::new()
             .thread_name(move |n| format!("{name}-{n}"))
             .num_threads(n)
             .build()
         {
-            Ok(pool) => Executor::MultiThread(Arc::new(pool)),
-            Err(_) if cfg!(target_family = "wasm") => Executor::RayonGlobal,
-            Err(e) => panic!("Failed to build a {n}-thread pool: {e}"),
+            Ok(pool) => Ok(Executor::MultiThread(Arc::new(pool))),
+            Err(_) if cfg!(target_family = "wasm") => Ok(Executor::RayonGlobal),
+            Err(e) => bail!("Failed to build a {n}-thread pool: {e}"),
         }
     }
 
