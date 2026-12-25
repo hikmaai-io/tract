@@ -3,6 +3,7 @@ use crate::ops::array::MultiBroadcastTo;
 use tract_linalg::half_slice::f16_to_f32;
 use tract_linalg::half_slice::f32_to_f16;
 use tract_linalg::multithread::par_chunks_mut;
+use tract_num_traits::AsPrimitive;
 
 pub fn cast(to: DatumType) -> Cast {
     Cast { to }
@@ -123,7 +124,27 @@ impl EvalOp for Cast {
         let input = args_1!(inputs);
         if input.datum_type() == self.to {
             Ok(tvec!(input))
+        } else if input.datum_type() == DatumType::I32
+            && self.to == DatumType::F32
+            && input.is_exclusive()
+        {
+            // The accumulators of a quantized product: large, and used once. Reuse their memory.
+            let mut tensor = input.into_tensor();
+            let len = tensor.len();
+            par_chunks_mut(
+                tensor.try_as_plain_ram_mut()?.as_slice_mut::<i32>()?,
+                1,
+                len,
+                |_, chunk| {
+                    chunk.iter_mut().for_each(|x| *x = (*x as f32).to_bits() as i32);
+                    Ok(())
+                },
+            )?;
+            unsafe { tensor.set_datum_type(self.to) };
+            Ok(tvec!(tensor.into_tvalue()))
         } else if let Some(output) = par_half_cast(&input, self.to)? {
+            Ok(tvec!(output.into_tvalue()))
+        } else if let Some(output) = par_number_cast(&input, self.to)? {
             Ok(tvec!(output.into_tvalue()))
         } else if input.datum_type() == TDim::datum_type() {
             let mut tmp = Tensor::zero_dt(i64::datum_type(), input.shape())?;
@@ -169,6 +190,37 @@ pub(crate) fn par_half_cast(input: &Tensor, to: DatumType) -> TractResult<Option
         }
     }
     Ok(Some(output))
+}
+
+/// A cast between two of the number types quantized models go through, converted across the
+/// executor's threads; `None` for any other pair of types.
+fn par_number_cast(input: &Tensor, to: DatumType) -> TractResult<Option<Tensor>> {
+    fn par<S: Datum + Copy + AsPrimitive<D>, D: Datum + Copy>(
+        input: &Tensor,
+    ) -> TractResult<Option<Tensor>> {
+        let input_plain = input.try_as_plain_ram()?;
+        let src = input_plain.as_slice::<S>()?;
+        let mut output = unsafe { Tensor::uninitialized::<D>(input.shape())? };
+        par_chunks_mut(
+            output.try_as_plain_ram_mut()?.as_slice_mut::<D>()?,
+            1,
+            src.len(),
+            |first, chunk| {
+                chunk.iter_mut().zip(&src[first..]).for_each(|(d, s)| *d = s.as_());
+                Ok(())
+            },
+        )?;
+        Ok(Some(output))
+    }
+    match (input.datum_type(), to) {
+        (DatumType::I8, DatumType::I32) => par::<i8, i32>(input),
+        (DatumType::U8, DatumType::I32) => par::<u8, i32>(input),
+        (DatumType::I32, DatumType::F32) => par::<i32, f32>(input),
+        (DatumType::I32, DatumType::I64) => par::<i32, i64>(input),
+        (DatumType::I64, DatumType::I32) => par::<i64, i32>(input),
+        (DatumType::I64, DatumType::F32) => par::<i64, f32>(input),
+        _ => Ok(None),
+    }
 }
 
 impl TypedOp for Cast {
@@ -269,4 +321,31 @@ impl TypedOp for Cast {
     }
 
     as_op!();
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn casts_across_threads_match_the_tensor_cast() -> TractResult<()> {
+        let values: Vec<i64> = (0..100_000).map(|i| i * 40_503 % 300_007 - 150_000).collect();
+        let values = tensor1(&values);
+        for from in [DatumType::I8, DatumType::U8, DatumType::I32, DatumType::I64] {
+            for to in [DatumType::I32, DatumType::I64, DatumType::F32] {
+                let input = values.cast_to_dt(from)?.into_owned();
+                let expected = input.cast_to_dt(to)?.into_owned();
+                let input = input.into_tvalue();
+                // First on a shared input, then on one whose memory can be reused.
+                for input in [input.clone(), input] {
+                    let pool = tract_linalg::multithread::Executor::multithread(4);
+                    let found = tract_linalg::multithread::multithread_tract_scope(pool, || {
+                        cast(to).eval(&EvalContext::out_of_plan(), tvec!(input))
+                    })?;
+                    assert_eq!(*found[0], expected, "{from:?} to {to:?}");
+                }
+            }
+        }
+        Ok(())
+    }
 }
