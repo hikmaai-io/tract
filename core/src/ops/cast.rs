@@ -129,18 +129,17 @@ impl EvalOp for Cast {
             && input.is_exclusive()
         {
             // The accumulators of a quantized product: large, and used once. Reuse their memory.
-            let mut tensor = input.into_tensor();
+            let mut tensor = i32_bits_as_f32(input.into_tensor())?;
             let len = tensor.len();
             par_chunks_mut(
-                tensor.try_as_plain_ram_mut()?.as_slice_mut::<i32>()?,
+                tensor.try_as_plain_ram_mut()?.as_slice_mut::<f32>()?,
                 1,
                 len,
                 |_, chunk| {
-                    chunk.iter_mut().for_each(|x| *x = (*x as f32).to_bits() as i32);
+                    i32_bits_to_f32(chunk);
                     Ok(())
                 },
             )?;
-            unsafe { tensor.set_datum_type(self.to) };
             Ok(tvec!(tensor.into_tvalue()))
         } else if let Some(output) = par_half_cast(&input, self.to)? {
             Ok(tvec!(output.into_tvalue()))
@@ -161,6 +160,18 @@ impl EvalOp for Cast {
             Ok(tvec!(input.cast_to_dt(self.to)?.into_owned().into_tvalue()))
         }
     }
+}
+
+/// The bits of an i32 tensor in an f32 one, for [`i32_bits_to_f32`] to convert in place.
+pub(crate) fn i32_bits_as_f32(mut tensor: Tensor) -> TractResult<Tensor> {
+    ensure!(tensor.datum_type() == DatumType::I32);
+    unsafe { tensor.set_datum_type(DatumType::F32) };
+    Ok(tensor)
+}
+
+/// Replaces each value of `slice`, which holds the bits of an i32, by that i32 as an f32.
+pub(crate) fn i32_bits_to_f32(slice: &mut [f32]) {
+    slice.iter_mut().for_each(|x| *x = x.to_bits() as i32 as f32);
 }
 
 /// An f16 to f32 or f32 to f16 cast, converted across the executor's threads; `None` for any
