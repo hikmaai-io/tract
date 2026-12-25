@@ -2,6 +2,7 @@ use crate::internal::*;
 use crate::ops::cast::Cast;
 use crate::ops::nn::{Reduce, Reducer};
 use tract_linalg::multithread::par_chunks_mut;
+use tract_linalg::routines::sum_bytes;
 use tract_num_traits::AsPrimitive;
 
 /// Sums i8 or u8 values as i32 over the consecutive `axes`, which are kept with an extent of one.
@@ -45,7 +46,26 @@ impl OptByteSum {
         if input.len() == 0 {
             return Ok(output);
         }
-        let input = input.try_as_plain_ram()?.as_slice::<T>()?;
+        let input = input.try_as_plain_ram()?;
+        if inner == 1 {
+            let kernel = sum_bytes()?;
+            let offset = if T::datum_type() == i8::datum_type() { 128 } else { 0 };
+            let bias = (offset as i32).wrapping_mul(k as i32);
+            par_chunks_mut(
+                output.try_as_plain_ram_mut()?.as_slice_mut::<i32>()?,
+                1,
+                input.len(),
+                |first, sums| {
+                    let rows = input.as_bytes()[first * k..].chunks_exact(k);
+                    for (sum, row) in sums.iter_mut().zip(rows) {
+                        *sum = (kernel(row, offset) as i32).wrapping_sub(bias);
+                    }
+                    Ok(())
+                },
+            )?;
+            return Ok(output);
+        }
+        let input = input.as_slice::<T>()?;
         par_chunks_mut(
             output.try_as_plain_ram_mut()?.as_slice_mut::<i32>()?,
             inner,
@@ -53,12 +73,8 @@ impl OptByteSum {
             |first, output| {
                 let blocks = input[first * k * inner..].chunks_exact(k * inner);
                 for (sums, block) in output.chunks_exact_mut(inner).zip(blocks) {
-                    if let [sum] = sums {
-                        *sum = block.iter().map(|v| v.as_()).sum();
-                    } else {
-                        for row in block.chunks_exact(inner) {
-                            sums.iter_mut().zip(row).for_each(|(sum, v)| *sum += v.as_());
-                        }
+                    for row in block.chunks_exact(inner) {
+                        sums.iter_mut().zip(row).for_each(|(sum, v)| *sum += v.as_());
                     }
                 }
                 Ok(())

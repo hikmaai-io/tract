@@ -14,6 +14,7 @@ pub mod rms_norm;
 pub mod rounding;
 pub mod sigmoid;
 pub mod silu;
+pub mod sum_bytes;
 pub mod tanh;
 pub mod unicast;
 

@@ -61,6 +61,8 @@ pub enum Func {
     RangeWithZero,
     /// Linear quantization to u8.
     QuantizeU8,
+    /// The sum of the bytes of a slice.
+    SumBytes,
 }
 
 impl Func {
@@ -87,7 +89,7 @@ impl Func {
         ]
     };
 
-    pub const ALL: [Func; 38] = [
+    pub const ALL: [Func; 39] = [
         Func::Sigmoid,
         Func::Tanh,
         Func::Silu,
@@ -126,6 +128,7 @@ impl Func {
         Func::SoftmaxRows,
         Func::RangeWithZero,
         Func::QuantizeU8,
+        Func::SumBytes,
     ];
 
     /// Where this function sits in [`Self::ALL`], which is what indexes the dispatch table.
@@ -155,6 +158,7 @@ impl Func {
             Func::SoftmaxRows => 35,
             Func::RangeWithZero => 36,
             Func::QuantizeU8 => 37,
+            Func::SumBytes => 38,
         }
     }
 
@@ -203,6 +207,7 @@ impl Func {
             Func::SoftmaxRows => "softmax_rows",
             Func::RangeWithZero => "range_with_zero",
             Func::QuantizeU8 => "quantize_u8",
+            Func::SumBytes => "sum_bytes",
         }
     }
 
@@ -361,6 +366,10 @@ pub type RangeWithZeroF32 = fn(&[f32]) -> (f32, f32);
 /// length.
 pub type QuantizeU8F32 = fn(&[f32], &mut [u8], f32, u8, u8);
 
+/// `sum(bytes, mask)` is the sum of `byte ^ mask` over the bytes, modulo 2^32. With a mask of 128
+/// it is the sum of the bytes as i8, plus 128 for each.
+pub type SumBytes = fn(&[u8], u8) -> u32;
+
 /// Four convolution output runs of `len` contiguous points, channel `o` written from
 /// `output.offset(o * oc_stride)`. Point `i` of channel `o` is `bias[o]` plus every
 /// `taps[o * offsets.len() + t] * input[offsets[t] + i * in_stride]`, so `taps` holds the four
@@ -449,6 +458,10 @@ pub enum RoutineFactory {
         name: &'static str,
         run: QuantizeU8F32,
     },
+    SumBytes {
+        name: &'static str,
+        run: SumBytes,
+    },
 }
 
 /// One kernel, enumerable uniformly on every host.
@@ -492,7 +505,7 @@ impl Routine {
             | RoutineFactory::F16Reduce(_)
             | RoutineFactory::DepthwiseWF16 { .. }
             | RoutineFactory::DepthwiseCF16 { .. } => DatumType::F16,
-            RoutineFactory::LutU8 { .. } => DatumType::U8,
+            RoutineFactory::LutU8 { .. } | RoutineFactory::SumBytes { .. } => DatumType::U8,
             RoutineFactory::BinF32 { .. } => DatumType::F32,
             RoutineFactory::BinF16 { .. } => DatumType::F16,
             RoutineFactory::BinBF16 { .. } => DatumType::BF16,
@@ -520,6 +533,7 @@ impl Routine {
             RoutineFactory::SoftmaxRowsF32 { name, .. } => name,
             RoutineFactory::RangeWithZeroF32 { name, .. } => name,
             RoutineFactory::QuantizeU8F32 { name, .. } => name,
+            RoutineFactory::SumBytes { name, .. } => name,
             RoutineFactory::LutU8 { name, .. } => name(),
             RoutineFactory::BinF32 { name, .. }
             | RoutineFactory::BinF16 { name, .. }
@@ -797,6 +811,14 @@ pub fn range_with_zero_f32() -> TractResult<RangeWithZeroF32> {
     }
 }
 
+/// The kernel this host sums bytes with.
+pub fn sum_bytes() -> TractResult<SumBytes> {
+    match Func::SumBytes.best_here(DatumType::U8)?.factory {
+        RoutineFactory::SumBytes { run, .. } => Ok(run),
+        _ => bail!("sum_bytes is not a plain function"),
+    }
+}
+
 /// The kernel this host quantizes f32 to u8 with.
 pub fn quantize_u8_f32() -> TractResult<QuantizeU8F32> {
     match Func::QuantizeU8.best_here(DatumType::F32)?.factory {
@@ -884,6 +906,12 @@ macro_rules! submit_routine {
      $(, isa($($isa:ident),+))? $(, boost($boost:expr))?) => {
         submit_routine!(@@ $arch, $func,
             $crate::routines::RoutineFactory::QuantizeU8F32 { name: $name, run: $run }
+            $(, isa($($isa),+))? $(, boost($boost))?);
+    };
+    (@ $arch:expr; SumBytes, $func:ident, $name:literal, $run:path
+     $(, isa($($isa:ident),+))? $(, boost($boost:expr))?) => {
+        submit_routine!(@@ $arch, $func,
+            $crate::routines::RoutineFactory::SumBytes { name: $name, run: $run }
             $(, isa($($isa),+))? $(, boost($boost))?);
     };
     (@ $arch:expr; BinF32, BinByScalar($op:ident), $ker:path
@@ -1152,7 +1180,8 @@ mod tests {
                     | RoutineFactory::ConvW4F32 { name, .. }
                     | RoutineFactory::SoftmaxRowsF32 { name, .. }
                     | RoutineFactory::RangeWithZeroF32 { name, .. }
-                    | RoutineFactory::QuantizeU8F32 { name, .. } => Ok(name),
+                    | RoutineFactory::QuantizeU8F32 { name, .. }
+                    | RoutineFactory::SumBytes { name, .. } => Ok(name),
                     RoutineFactory::LutU8 { name, .. } => lut_u8(&[0u8; 256]).map(|_| name()),
                     RoutineFactory::BinF32 { name, .. }
                     | RoutineFactory::BinF16 { name, .. }

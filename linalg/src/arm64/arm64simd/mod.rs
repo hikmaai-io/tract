@@ -17,6 +17,7 @@ mod silu;
 mod silu_fused;
 mod softmax_rows;
 mod sum;
+pub mod sum_bytes;
 mod unicast;
 
 pub use act_f16::arm64simd_sigmoid_f16_4n;
