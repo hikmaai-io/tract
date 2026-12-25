@@ -118,15 +118,46 @@ avx2_mmm_i32_8x8_{{suffix}} proc
 
 {{L}}main_loop_packed_packed_i8i8:
     // PackedI8K4 layout: per K=4 block, 32 bytes of A (lane m = A[m, 4kb..4kb+3])
-    // and 32 bytes of B (lane n = B[n, 4kb..4kb+3]). Each i32 lane is split into
-    // its even and odd k bytes, sign-extended to i16, so that VPMADDWD sums two
-    // products per lane. It is exact: 2 * 128 * 128 is far from the i32 limit.
-    // B is split four columns at a time, then each column is splat by a shuffle.
+    // and 32 bytes of B (lane n = B[n, 4kb..4kb+3]).
+    //
+    // VPMADDUBSW takes 32 products at once, but of an unsigned and a signed byte.
+    // As a * b = |a| * (sign(a) * b), it can be given |A| and the other operand
+    // with the sign of A. Two products then sum to 2 * 128 * 127 at most, which an
+    // i16 holds, and the result is exact, but for a b of -128 which has no
+    // opposite. B is searched for one by chunks of 64 blocks. If there is, the
+    // signs of B go to A, and if A has one too the products are widened.
 
     add             rcx,    3
     shr             rcx,    2                      // rcx <- ceil(k/4) K=4 blocks
 
-{{L}}loop_4k_i8i8:
+    vpcmpeqd        ymm10,  ymm10,  ymm10
+    vpabsb          ymm15,  ymm10
+    vpsllw          ymm15,  ymm15,  7              // -128 in every byte
+    vpsrlw          ymm10,  ymm10,  15             // 1 in every i16
+
+{{L}}chunk_i8i8:
+    mov             r8,     64
+    cmp             rcx,    r8
+    cmovb           r8,     rcx                    // r8 <- blocks in this chunk
+    sub             rcx,    r8
+
+    {% for ptr, label in [("rbx", "signs_to_b"), ("rax", "signs_to_a")] %}
+    mov             r9,     r8
+    mov             r10,    {{ptr}}
+    vmovdqu         ymm14,  ymmword ptr [r10]
+{{L}}search_{{label}}_i8i8:
+    vpminsb         ymm14,  ymm14,  ymmword ptr [r10]
+    add             r10,    32
+    dec             r9
+    jnz             {{L}}search_{{label}}_i8i8
+    vpcmpeqb        ymm14,  ymm14,  ymm15
+    vptest          ymm14,  ymm14
+    jz              {{L}}loop_{{label}}_i8i8
+    {% endfor %}
+
+    // B is split four columns at a time in its even and odd k bytes, sign-extended
+    // to i16, then each column is splat by a shuffle.
+{{L}}loop_widened_i8i8:
     vmovdqu         ymm9,   ymmword ptr [rax]
     vpsllw          ymm8,   ymm9,   8
     vpsraw          ymm8,   ymm8,   8              // A[m], k = 0, 2
@@ -134,11 +165,11 @@ avx2_mmm_i32_8x8_{{suffix}} proc
 
     {% for half in range(0, 2) %}
     vbroadcasti128  ymm11,  xmmword ptr [rbx + {{half}} * 16]
-    vpsllw          ymm10,  ymm11,  8
-    vpsraw          ymm10,  ymm10,  8              // B[n], k = 0, 2
+    vpsllw          ymm14,  ymm11,  8
+    vpsraw          ymm14,  ymm14,  8              // B[n], k = 0, 2
     vpsraw          ymm11,  ymm11,  8              // B[n], k = 1, 3
     {% for n in range(0, 4) %}
-    vpshufd         ymm12,  ymm10,  {{n * 85}}
+    vpshufd         ymm12,  ymm14,  {{n * 85}}
     vpshufd         ymm13,  ymm11,  {{n * 85}}
     vpmaddwd        ymm12,  ymm12,  ymm8
     vpmaddwd        ymm13,  ymm13,  ymm9
@@ -149,8 +180,48 @@ avx2_mmm_i32_8x8_{{suffix}} proc
 
     add             rax,    32
     add             rbx,    32
-    dec             rcx
-    jnz             {{L}}loop_4k_i8i8
+    dec             r8
+    jnz             {{L}}loop_widened_i8i8
+    jmp             {{L}}next_chunk_i8i8
+
+{{L}}loop_signs_to_b_i8i8:
+    vmovdqu         ymm9,   ymmword ptr [rax]
+    vpabsb          ymm8,   ymm9
+
+    {% for n in range(0, 8) %}
+    vpbroadcastd    ymm12,  dword ptr [rbx + {{n}} * 4]
+    vpsignb         ymm12,  ymm12,  ymm9
+    vpmaddubsw      ymm12,  ymm8,   ymm12
+    vpmaddwd        ymm12,  ymm12,  ymm10
+    vpaddd          ymm{{n}}, ymm{{n}}, ymm12
+    {% endfor %}
+
+    add             rax,    32
+    add             rbx,    32
+    dec             r8
+    jnz             {{L}}loop_signs_to_b_i8i8
+    jmp             {{L}}next_chunk_i8i8
+
+{{L}}loop_signs_to_a_i8i8:
+    vmovdqu         ymm9,   ymmword ptr [rax]
+
+    {% for n in range(0, 8) %}
+    vpbroadcastd    ymm12,  dword ptr [rbx + {{n}} * 4]
+    vpsignb         ymm13,  ymm9,   ymm12
+    vpabsb          ymm12,  ymm12
+    vpmaddubsw      ymm12,  ymm12,  ymm13
+    vpmaddwd        ymm12,  ymm12,  ymm10
+    vpaddd          ymm{{n}}, ymm{{n}}, ymm12
+    {% endfor %}
+
+    add             rax,    32
+    add             rbx,    32
+    dec             r8
+    jnz             {{L}}loop_signs_to_a_i8i8
+
+{{L}}next_chunk_i8i8:
+    test            rcx,    rcx
+    jnz             {{L}}chunk_i8i8
 
     jmp             {{L}}non_linear_loop
 
