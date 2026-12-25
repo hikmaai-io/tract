@@ -3,6 +3,7 @@ use tract_core::ops::math::Mul;
 use tract_core::ops::nn::Silu;
 use tract_gpu::fact::DeviceTypedFactExt;
 use tract_gpu::ops::binary::GpuBinOp;
+use tract_gpu::ops::cast::GpuCast;
 use tract_gpu::ops::element_wise::GpuElementWise;
 use tract_gpu::rule_ensure;
 
@@ -44,5 +45,37 @@ pub fn fuse_silu_mul(
     let inputs = [patch.tap_model(model, a)?, patch.tap_model(model, b)?];
     let out = patch.wire_node(format!("{node_name}.silu_mul"), CudaSiluMul, &inputs)?;
     patch.shunt_outside(model, node.id.into(), out[0])?;
+    Ok(Some(patch))
+}
+
+/// Search pattern => CAST(SILU_MUL(CAST(A, F32), CAST(B, F32)), H), A and B of half type H (F16 or
+/// BF16): a SwiGLU gate kept in F32 in a model of half precision. Rewrites to one SILU_MUL on A
+/// and B, which the kernel computes in F32 and rounds once to H: the same arithmetic, without the
+/// three casts' round trips through memory.
+///
+/// Runs on translated device ops, before the axis-op fusions wrap the casts.
+pub fn fold_silu_mul_casts(
+    _ctx: &(),
+    model: &TypedModel,
+    node: &TypedNode,
+    node_name: &str,
+    op: &CudaSiluMul,
+) -> TractResult<Option<TypedModelPatch>> {
+    rule_ensure!(!model.outputs.contains(&node.id.into()));
+    rule_if_some!(cast_out = model.single_succ(node.id)?);
+    rule_if_some!(half = cast_out.op_as::<GpuCast>().map(|c| c.to));
+    rule_ensure!(matches!(half, DatumType::F16 | DatumType::BF16));
+    let mut patch = TypedModelPatch::default();
+    let mut inputs = tvec!();
+    for input in &node.inputs {
+        let cast_in = model.node(input.node);
+        rule_ensure!(cast_in.op_as::<GpuCast>().is_some_and(|c| c.to == DatumType::F32));
+        let from = model.outlet_fact(cast_in.inputs[0])?;
+        let from = from.as_device_fact().map(|d| d.datum_type).unwrap_or(from.datum_type);
+        rule_ensure!(from == half);
+        inputs.push(patch.tap_model(model, cast_in.inputs[0])?);
+    }
+    let out = patch.wire_node(format!("{node_name}.casts-folded"), op.clone(), &inputs)?;
+    patch.shunt_outside(model, cast_out.id.into(), out[0])?;
     Ok(Some(patch))
 }

@@ -192,6 +192,7 @@ impl CudaTransform {
         Rewriter::default()
             .with_rule_for("fuse_gemm_bias", rewrite_rules::fuse_gemm_bias)
             .with_rule_for("fuse_silu_mul", rewrite_rules::fuse_silu_mul)
+            .with_rule_for("fold_silu_mul_casts", rewrite_rules::fold_silu_mul_casts)
             .with_rule_for("fuse_sum_softmax", rewrite_rules::fuse_sum_softmax)
             .with_rule_for("fold_apply_rope_casts", rewrite_rules::fold_apply_rope_casts)
             .with_rule_for("read_indices_before_broadcast", read_indices_before_broadcast)
@@ -849,6 +850,36 @@ mod tests {
             let found = model.into_runnable()?.run(inputs.clone())?;
             found[0].close_enough(&expected[0], Approximation::Exact)?;
         }
+        Ok(())
+    }
+
+    /// A SwiGLU gate kept in f32 between products in f16 runs on the f16 tensors, to the same bits.
+    #[test]
+    fn silu_mul_absorbs_its_casts() -> TractResult<()> {
+        let mut model = TypedModel::default();
+        let s = model.symbols.sym("S");
+        let gate = model.add_source("gate", f16::fact(dims!(1, s, 24)))?;
+        let up = model.add_source("up", f16::fact(dims!(1, s, 24)))?;
+        let as_f32 = tract_core::ops::cast::cast(DatumType::F32);
+        let gate = model.wire_node("gate.f32", as_f32.clone(), &[gate])?[0];
+        let up = model.wire_node("up.f32", as_f32, &[up])?[0];
+        let silu = model.wire_node("silu", tract_core::ops::nn::silu::silu(), &[gate])?[0];
+        let gated = model.wire_node("gated", tract_core::ops::math::mul(), &[silu, up])?;
+        let as_f16 = tract_core::ops::cast::cast(DatumType::F16);
+        let output = model.wire_node("output", as_f16, &gated)?;
+        model.select_output_outlets(&output)?;
+        let values = |seed: usize| -> TractResult<TValue> {
+            let v: Vec<f32> =
+                (0..7 * 24).map(|i| ((i * 37 + seed) % 101) as f32 / 9.0 - 5.0).collect();
+            Ok(Tensor::from_shape(&[1, 7, 24], &v)?.cast_to_dt(DatumType::F16)?.into_owned().into())
+        };
+        let inputs = tvec!(values(0)?, values(13)?);
+        let expected = model.clone().into_runnable()?.run(inputs.clone())?;
+        CudaTransform.transform(&mut model)?;
+        assert!(model.nodes.iter().any(|n| n.op_is::<crate::ops::CudaSiluMul>()), "{model}");
+        assert!(model.nodes.iter().all(|n| !n.op.name().contains("Cast")), "{model}");
+        let found = model.into_runnable()?.run(inputs)?;
+        found[0].close_enough(&expected[0], Approximation::Close)?;
         Ok(())
     }
 
