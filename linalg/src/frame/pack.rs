@@ -1306,10 +1306,16 @@ pub struct PackedI8K4 {
     pub align: usize,
     /// The values are packed offset by 128, as u8, for the kernels that multiply u8 by i8.
     pub offset_as_u8: bool,
+    /// Panels hold K rounded up to a multiple of it, itself a multiple of 4, padded with zeros.
+    pub k_alignment: usize,
 }
 impl PackedI8K4 {
     pub fn new(r: usize) -> Self {
-        PackedI8K4 { r, align: 16, offset_as_u8: false }
+        PackedI8K4 { r, align: 16, offset_as_u8: false, k_alignment: 4 }
+    }
+    /// For the kernels that read `k_alignment` K at once, whatever K is.
+    pub fn with_k_alignment(self, k_alignment: usize) -> Self {
+        PackedI8K4 { k_alignment, ..self }
     }
     pub fn offset_as_u8(self) -> Self {
         PackedI8K4 { offset_as_u8: true, ..self }
@@ -1321,7 +1327,7 @@ impl PackedI8K4 {
         }
     }
     fn panel(&self, k: usize) -> usize {
-        (k.div_ceil(4) * 4) * self.r
+        k.next_multiple_of(self.k_alignment) * self.r
     }
     pub fn single_panel_len(&self, k: usize) -> usize {
         self.panel(k)
@@ -1354,6 +1360,7 @@ impl PackedI8K4 {
         let pl = self.panel(k);
         let mut blob = unsafe { Blob::new_for_size_and_align(self.len(k, mn), self.align) };
         pack_k_groups::<4>(t, k_axis, mn_axis, self.r, pl, blob.as_bytes_mut(), |panel| {
+            panel[k.next_multiple_of(4) * self.r..].fill(0);
             self.finish(panel)
         })?;
         Ok(Box::new(EagerPackedInput {
@@ -1366,7 +1373,8 @@ impl PackedI8K4 {
 }
 impl std::fmt::Display for PackedI8K4 {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "I8K4[{}]{}", self.r, if self.offset_as_u8 { "+128" } else { "" })
+        write!(f, "I8K4[{}]{}", self.r, if self.offset_as_u8 { "+128" } else { "" })?;
+        if self.k_alignment != 4 { write!(f, "/K{}", self.k_alignment) } else { Ok(()) }
     }
 }
 impl MMMInputFormat for PackedI8K4 {
@@ -1389,14 +1397,18 @@ impl MMMInputFormat for PackedI8K4 {
         self.r
     }
     fn k_alignment(&self) -> usize {
-        4
+        self.k_alignment
     }
     fn merge_with<'o, 'a: 'o, 'b: 'o>(
         &'a self,
         o: &'b dyn MMMInputFormat,
     ) -> Option<&'o dyn MMMInputFormat> {
         o.downcast_ref::<PackedI8K4>()
-            .filter(|x| x.r == self.r && x.offset_as_u8 == self.offset_as_u8)
+            .filter(|x| {
+                x.r == self.r
+                    && x.offset_as_u8 == self.offset_as_u8
+                    && x.k_alignment == self.k_alignment
+            })
             .map(|_| self as _)
     }
     fn mem_size(&self, k: TDim, mn: TDim) -> TDim {
@@ -1817,6 +1829,30 @@ mod test {
     use tract_data::internal::tract_ndarray::Zip;
     use tract_data::internal::*;
     use tract_ndarray::prelude::*;
+
+    #[test]
+    fn i8k4_pads_panels_to_its_k_alignment() -> TractResult<()> {
+        use crate::frame::mmm::{EagerPackedInput, MMMInputFormat};
+        let (k, mn, r) = (5, 11, 8);
+        let values = Array2::from_shape_fn((k, mn), |(kk, n)| (kk * mn + n + 1) as i8);
+        let values = values.into_tensor();
+        for offset in [false, true] {
+            let tight = super::PackedI8K4 { offset_as_u8: offset, ..super::PackedI8K4::new(r) };
+            let padded = tight.clone().with_k_alignment(64);
+            let bytes = |format: &super::PackedI8K4| -> TractResult<Vec<u8>> {
+                let packed = format.prepare_one(&values, 0, 1)?;
+                Ok(packed.downcast_ref::<EagerPackedInput>().unwrap().packed.as_bytes().to_vec())
+            };
+            let zero = if offset { 0x80 } else { 0 };
+            let (tight, padded) = (bytes(&tight)?, bytes(&padded)?);
+            assert_eq!(padded.len(), 2 * 64 * r);
+            for (tight, padded) in tight.chunks(8 * r).zip(padded.chunks(64 * r)) {
+                assert_eq!(padded[..8 * r], *tight);
+                assert!(padded[8 * r..].iter().all(|byte| *byte == zero));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn half_pairs_layout_and_extract() -> TractResult<()> {
