@@ -218,7 +218,7 @@ MMMExternKernel! { x86_64; avx_mmm_i32_8x4<i32>(8,4)@(256,4) isa(X86_64Avx)
 }
 
 MMMExternKernel! { x86_64; avx2_mmm_i32_8x8<i32>(8,8)@(256,4) isa(X86_64Avx2)
-    packing[1] = i8i8 => |k| k.with_packing(PackedI8K4Maddubs, PackedI8K4::new(8).offset_as_u8());
+    packing[1] = i8i8 => |k| k.with_live_columns().with_packing(PackedI8K4Maddubs, PackedI8K4::new(8).offset_as_u8());
 
     store(i8)
 }
@@ -772,6 +772,11 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn avx2_8x8_i8i8_live_columns() -> TractResult<()> {
+        crate::frame::mmm::tests::packed_packed::check_i8_columns(&*avx2_mmm_i32_8x8, 1)
     }
 
     /// With f16 weights a matrix-vector product must not pad a small `m` up to the 128x1 tile,

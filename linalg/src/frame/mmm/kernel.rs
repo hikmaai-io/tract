@@ -73,6 +73,12 @@ pub trait MatMatMulKer: Clone + Debug + Send + Sync + 'static {
     fn stores_row_major_tile(&self) -> bool {
         false
     }
+
+    /// Whether the kernel reads in bits 16..24 of the packing of a product how many columns of the
+    /// tile are live, 0 for all of them, and leaves the product out of the others.
+    fn reads_live_columns(&self) -> bool {
+        false
+    }
 }
 
 type Kernel<Acc> = unsafe fn(&[FusedKerSpec<Acc>]) -> isize;
@@ -98,6 +104,7 @@ pub struct DynKernel<const MR: usize, const NR: usize, Acc: LADatum> {
     pub boost: fn() -> isize,
     pub can_fuse: fn(&FusedSpec) -> bool,
     pub row_major_store: bool,
+    pub reads_live_columns: bool,
 }
 
 impl<const MR: usize, const NR: usize, Acc: LADatum> DynKernel<MR, NR, Acc> {
@@ -119,6 +126,7 @@ impl<const MR: usize, const NR: usize, Acc: LADatum> DynKernel<MR, NR, Acc> {
             boost: || 0,
             can_fuse: |_| true,
             row_major_store: false,
+            reads_live_columns: false,
         };
         kernel.with_packing(packing_a, packing_b)
     }
@@ -163,6 +171,11 @@ impl<const MR: usize, const NR: usize, Acc: LADatum> DynKernel<MR, NR, Acc> {
     pub fn with_store<D: LADatum>(mut self) -> Self {
         self.stores.push(D::datum_type());
         self
+    }
+
+    /// Declares [`MatMatMulKer::reads_live_columns`].
+    pub fn with_live_columns(self) -> Self {
+        Self { reads_live_columns: true, ..self }
     }
 
     pub fn mmm(&self) -> Box<dyn MatMatMul> {
@@ -229,5 +242,9 @@ impl<const MR: usize, const NR: usize, Acc: LADatum> MatMatMulKer for DynKernel<
 
     fn stores_row_major_tile(&self) -> bool {
         self.row_major_store
+    }
+
+    fn reads_live_columns(&self) -> bool {
+        self.reads_live_columns
     }
 }
