@@ -137,6 +137,8 @@ avx512vnni_mmm_i32_16x16_{{suffix}} proc
 
     add             rcx,    3
     shr             rcx,    2                      // rcx <- ceil(k/4) K=4 blocks
+    mov             r9,     rcx
+    shl             r9,     6                      // r9 <- bytes in a panel of A
 
     mov             r8d,    0x01010101
     vmovd           xmm17,  r8d
@@ -144,6 +146,7 @@ avx512vnni_mmm_i32_16x16_{{suffix}} proc
     vpxorq          zmm19,  zmm19,  zmm19          // zmm19 <- sum_k A[m]
 
 {{L}}loop_4k_i8i8_16x16:
+    prefetcht1      [rax + r9]                     // the next panel of A
     vmovdqu32       zmm16,  [rbx]                  // lane n = B[n, 4kb..] + 128
     vpdpbusd        zmm19,  zmm17,  [rax]
     {% for m in range(0, 16) %}
