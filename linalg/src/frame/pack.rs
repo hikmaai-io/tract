@@ -1228,7 +1228,7 @@ where
 
 /// Packs a view of bytes in panels of `r` lanes holding `G` consecutive K for each lane in turn:
 /// `packed[panel][(k/G)*r*G + lane*G + k%G]`. Missing lanes and K are zeros. Panels start every
-/// `panel_bytes`: what follows their values is left as is.
+/// `panel_bytes`, and go each through `finish`: what follows their values is left for it.
 pub(crate) fn pack_k_groups<const G: usize>(
     t: &TensorView,
     k_axis: usize,
@@ -1236,14 +1236,16 @@ pub(crate) fn pack_k_groups<const G: usize>(
     r: usize,
     panel_bytes: usize,
     packed: &mut [u8],
+    finish: impl Fn(&mut [u8]) + Sync,
 ) -> TractResult<()> {
-    if t.shape()[k_axis] == 0 {
+    if packed.is_empty() {
         return Ok(());
     }
     let len = packed.len();
     crate::multithread::par_chunks_mut(packed, panel_bytes, len, |first, packed| {
         for (ix, panel) in packed.chunks_exact_mut(panel_bytes).enumerate() {
             pack_k_groups_panel::<G>(t, k_axis, mn_axis, r, first + ix, panel);
+            finish(panel);
         }
         Ok(())
     })
@@ -1302,10 +1304,21 @@ fn pack_k_groups_panel<const G: usize>(
 pub struct PackedI8K4 {
     pub r: usize,
     pub align: usize,
+    /// The values are packed offset by 128, as u8, for the kernels that multiply u8 by i8.
+    pub offset_as_u8: bool,
 }
 impl PackedI8K4 {
     pub fn new(r: usize) -> Self {
-        PackedI8K4 { r, align: 16 }
+        PackedI8K4 { r, align: 16, offset_as_u8: false }
+    }
+    pub fn offset_as_u8(self) -> Self {
+        PackedI8K4 { offset_as_u8: true, ..self }
+    }
+    /// The last step of the packing, once all the values are written.
+    pub fn finish(&self, packed: &mut [u8]) {
+        if self.offset_as_u8 {
+            packed.iter_mut().for_each(|byte| *byte ^= 0x80);
+        }
     }
     fn panel(&self, k: usize) -> usize {
         (k.div_ceil(4) * 4) * self.r
@@ -1340,7 +1353,9 @@ impl PackedI8K4 {
         let mn = t.shape()[mn_axis];
         let pl = self.panel(k);
         let mut blob = unsafe { Blob::new_for_size_and_align(self.len(k, mn), self.align) };
-        pack_k_groups::<4>(t, k_axis, mn_axis, self.r, pl, blob.as_bytes_mut())?;
+        pack_k_groups::<4>(t, k_axis, mn_axis, self.r, pl, blob.as_bytes_mut(), |panel| {
+            self.finish(panel)
+        })?;
         Ok(Box::new(EagerPackedInput {
             fact: PackedExoticFact { format: Box::new(self.clone()), mn: mn.to_dim(), k },
             packed: blob.into(),
@@ -1351,7 +1366,7 @@ impl PackedI8K4 {
 }
 impl std::fmt::Display for PackedI8K4 {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "I8K4[{}]", self.r)
+        write!(f, "I8K4[{}]{}", self.r, if self.offset_as_u8 { "+128" } else { "" })
     }
 }
 impl MMMInputFormat for PackedI8K4 {
@@ -1380,7 +1395,9 @@ impl MMMInputFormat for PackedI8K4 {
         &'a self,
         o: &'b dyn MMMInputFormat,
     ) -> Option<&'o dyn MMMInputFormat> {
-        o.downcast_ref::<PackedI8K4>().filter(|x| x.r == self.r).map(|_| self as _)
+        o.downcast_ref::<PackedI8K4>()
+            .filter(|x| x.r == self.r && x.offset_as_u8 == self.offset_as_u8)
+            .map(|_| self as _)
     }
     fn mem_size(&self, k: TDim, mn: TDim) -> TDim {
         mn.divceil(self.r) * self.panel(k.to_usize().unwrap_or(0))

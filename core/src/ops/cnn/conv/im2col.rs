@@ -197,6 +197,9 @@ impl EvalOp for Im2Col {
                             pad_value
                         ))?;
                     }
+                    if let Some(p4) = geometry.out_format.downcast_ref::<PackedI8K4>() {
+                        p4.finish(data.as_bytes_mut());
+                    }
                     values.push(Box::new(EagerPackedInput {
                         fact: PackedExoticFact {
                             format: geometry.out_format.clone(),
