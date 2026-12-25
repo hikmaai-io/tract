@@ -1,3 +1,4 @@
+mod maddubs;
 pub mod mmm;
 #[cfg(target_arch = "x86_64")]
 pub mod ocr_winograd_avx2;

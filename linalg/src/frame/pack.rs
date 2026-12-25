@@ -1227,12 +1227,14 @@ where
 }
 
 /// Packs a view of bytes in panels of `r` lanes holding `G` consecutive K for each lane in turn:
-/// `packed[panel][(k/G)*r*G + lane*G + k%G]`. Missing lanes and K are zeros.
-fn pack_k_groups<const G: usize>(
+/// `packed[panel][(k/G)*r*G + lane*G + k%G]`. Missing lanes and K are zeros. Panels start every
+/// `panel_bytes`: what follows their values is left as is.
+pub(crate) fn pack_k_groups<const G: usize>(
     t: &TensorView,
     k_axis: usize,
     mn_axis: usize,
     r: usize,
+    panel_bytes: usize,
     packed: &mut [u8],
 ) {
     let (k, mn) = (t.shape()[k_axis], t.shape()[mn_axis]);
@@ -1240,7 +1242,8 @@ fn pack_k_groups<const G: usize>(
     if k == 0 {
         return;
     }
-    for (ix, panel) in packed.chunks_exact_mut(k.next_multiple_of(G) * r).enumerate() {
+    for (ix, panel) in packed.chunks_exact_mut(panel_bytes).enumerate() {
+        let panel = &mut panel[..k.next_multiple_of(G) * r];
         let lanes = r.min(mn - ix * r);
         if lanes < r || !k.is_multiple_of(G) {
             panel.fill(0);
@@ -1322,7 +1325,7 @@ impl PackedI8K4 {
         let mn = t.shape()[mn_axis];
         let pl = self.panel(k);
         let mut blob = unsafe { Blob::new_for_size_and_align(self.len(k, mn), self.align) };
-        pack_k_groups::<4>(t, k_axis, mn_axis, self.r, blob.as_bytes_mut());
+        pack_k_groups::<4>(t, k_axis, mn_axis, self.r, pl, blob.as_bytes_mut());
         Ok(Box::new(EagerPackedInput {
             fact: PackedExoticFact { format: Box::new(self.clone()), mn: mn.to_dim(), k },
             packed: blob.into(),
