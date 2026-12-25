@@ -241,6 +241,23 @@ pub fn arbitrary_problem<K: MatMatMulKer>(
         .boxed()
 }
 
+/// Every count of columns, over values of A as large as `bound`.
+#[allow(dead_code)]
+pub fn check_i8_columns<K: MatMatMulKer>(ker: &K, packing: usize) -> TractResult<()> {
+    for n in 1..=17 {
+        for (m, k) in [(8, 1), (3, 8), (17, 31), (8, 68)] {
+            for bound in [64, 90, 128] {
+                let a = |i: usize| ((i * 89 + i / 7) % (2 * bound)) as f32 - bound as f32;
+                let a: Vec<f32> = (0..m * k).map(a).collect();
+                let b = |i: usize| ((i * 57 + i / 5) % 256) as f32 - 128.;
+                let b: Vec<f32> = (0..n * k).map(b).collect();
+                PackedPackedProblem::frame(ker, packing, m, n, a, b).check()?;
+            }
+        }
+    }
+    Ok(())
+}
+
 impl<K: MatMatMulKer> PackedPackedProblem<K> {
     pub fn kernel(
         ker: &K,
