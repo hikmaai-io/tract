@@ -10,6 +10,7 @@ mod reduce;
 mod rms_norm;
 mod scaled_masked_softmax;
 mod softmax;
+mod sum_softmax;
 
 pub use apply_rope::{ApplyRope, cuda_apply_rope_dispatch};
 pub use gelu_approximate::GeluApproximate;
@@ -29,6 +30,7 @@ pub use rms_norm::cuda_rms_norm_dispatch;
 pub use scaled_masked_softmax::{ScaledMaskedSoftmax, cuda_scaled_masked_softmax_dispatch};
 pub use softmax::Softmax;
 pub use softmax::cuda_softmax_dispatch;
+pub use sum_softmax::{cuda_sum_softmax_dispatch, is_supported_dt as is_sum_softmax_supported_dt};
 
 use crate::kernels::{BroadcastKind, MAX_THREADS};
 use tract_core::ops::nn::SoftmaxKind;
@@ -72,6 +74,14 @@ pub fn all_functions() -> Vec<String> {
             .into_iter()
             .flat_map(|dt| Softmax::split_kernel_names(dt).into_iter().flatten()),
     );
+
+    functions.extend(crate::kernels::CUDA_DT.into_iter().flat_map(|dt| {
+        (1..=tract_gpu::ops::sum_softmax::MAX_ADDENDS).flat_map(move |addends| {
+            [false, true]
+                .into_iter()
+                .flat_map(move |masked| sum_softmax::kernel_name(dt, addends, masked))
+        })
+    }));
 
     functions.extend(
         crate::kernels::CUDA_DT

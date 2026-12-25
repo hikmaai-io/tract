@@ -1163,6 +1163,74 @@ INSTANTIATE_SOFTMAX(f16, __half, log_softmax, , 1024, true)
 INSTANTIATE_SOFTMAX(bf16, __nv_bfloat16, log_softmax, small_, 32, true)
 INSTANTIATE_SOFTMAX(bf16, __nv_bfloat16, log_softmax, , 1024, true)
 
+// Softmax over the last axis of the sum of one to three inputs, where a mask can
+// replace the sum by a value. The scores are computed twice, and not written.
+// A warp takes a row, and does what the softmax of narrow rows does above.
+#define INSTANTIATE_SUM_SOFTMAX(name, T, addends, bname, masked)               \
+    extern "C" __global__ void sum_softmax_##addends##_##bname##name(          \
+        const T *x0, const T *x1, const T *x2, const bool *mask, T *dst,       \
+        const int32_t keep, const float fill, const int32_t shape_0,           \
+        const int32_t shape_1, const int32_t shape_2, const int32_t shape_3,   \
+        const int32_t x0_stride_0, const int32_t x0_stride_1,                  \
+        const int32_t x0_stride_2, const int32_t x0_stride_3,                  \
+        const int32_t x1_stride_0, const int32_t x1_stride_1,                  \
+        const int32_t x1_stride_2, const int32_t x1_stride_3,                  \
+        const int32_t x2_stride_0, const int32_t x2_stride_1,                  \
+        const int32_t x2_stride_2, const int32_t x2_stride_3,                  \
+        const int32_t mask_stride_0, const int32_t mask_stride_1,              \
+        const int32_t mask_stride_2, const int32_t mask_stride_3) {            \
+        const int64_t nth = (int64_t)blockIdx.x * blockDim.y + threadIdx.y;    \
+        const int64_t row = nth % shape_2;                                     \
+        const int64_t y = nth / shape_2 % shape_1;                             \
+        const int64_t z = nth / shape_2 / shape_1;                             \
+        if (z >= shape_0)                                                      \
+            return;                                                            \
+        x0 += z * x0_stride_0 + y * x0_stride_1 + row * x0_stride_2;           \
+        x1 += z * x1_stride_0 + y * x1_stride_1 + row * x1_stride_2;           \
+        x2 += z * x2_stride_0 + y * x2_stride_1 + row * x2_stride_2;           \
+        mask += z * mask_stride_0 + y * mask_stride_1 +                        \
+                row * mask_stride_2;                                           \
+        dst += ((z * shape_1 + y) * shape_2 + row) * shape_3;                  \
+        const auto score = [&](const int32_t i) -> float {                     \
+            if (masked && mask[(int64_t)i * mask_stride_3] != (keep != 0))     \
+                return fill;                                                   \
+            T sum = x0[(int64_t)i * x0_stride_3];                              \
+            if (addends > 1)                                                   \
+                sum = sum + x1[(int64_t)i * x1_stride_3];                      \
+            if (addends > 2)                                                   \
+                sum = sum + x2[(int64_t)i * x2_stride_3];                      \
+            return (float)sum;                                                 \
+        };                                                                     \
+                                                                               \
+        float max_val = -CUDART_INF_F;                                         \
+        float sum = 0.0f;                                                      \
+        for (int32_t i = threadIdx.x; i < shape_3; i += WARP_SIZE) {           \
+            const float el = score(i);                                         \
+            if (el > max_val) {                                                \
+                sum = softmax_rescaled(sum, max_val, el);                      \
+                max_val = el;                                                  \
+            }                                                                  \
+            if (max_val != -CUDART_INF_F)                                      \
+                sum += __expf(el - max_val);                                   \
+        }                                                                      \
+        warp_reduce_max_sum(max_val, sum);                                     \
+        const float inv_sum = 1.0f / sum;                                      \
+        for (int32_t i = threadIdx.x; i < shape_3; i += WARP_SIZE)             \
+            dst[i] = __expf(score(i) - max_val) * inv_sum;                     \
+    }
+
+#define INSTANTIATE_SUM_SOFTMAXES(name, T)                                     \
+    INSTANTIATE_SUM_SOFTMAX(name, T, 1, , false)                               \
+    INSTANTIATE_SUM_SOFTMAX(name, T, 1, masked_, true)                         \
+    INSTANTIATE_SUM_SOFTMAX(name, T, 2, , false)                               \
+    INSTANTIATE_SUM_SOFTMAX(name, T, 2, masked_, true)                         \
+    INSTANTIATE_SUM_SOFTMAX(name, T, 3, , false)                               \
+    INSTANTIATE_SUM_SOFTMAX(name, T, 3, masked_, true)
+
+INSTANTIATE_SUM_SOFTMAXES(f32, float)
+INSTANTIATE_SUM_SOFTMAXES(f16, __half)
+INSTANTIATE_SUM_SOFTMAXES(bf16, __nv_bfloat16)
+
 // Max and exp-sum of the whole block, in every thread. blockDim.x is a
 // multiple of WARP_SIZE.
 static __device__ __forceinline__ void block_reduce_max_sum(float &max_val,
