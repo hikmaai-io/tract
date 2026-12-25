@@ -164,7 +164,8 @@ impl TractCudaContext {
     }
 
     pub fn compile_cubins(&self) -> TractResult<()> {
-        for lib in LibraryName::EAGER {
+        let compute_major = self.device_properties.major;
+        for lib in LibraryName::EAGER.into_iter().filter(|lib| lib.compiles_for(compute_major)) {
             self.compile_cubin(lib)?;
         }
         Ok(())
@@ -733,4 +734,21 @@ fn log_library_versions_once() {
             (cublas_cudart % 1000) / 10,
         );
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The kernels a context needs to start compile for the cards before asynchronous copies.
+    #[test]
+    fn eager_libraries_compile_for_turing() -> TractResult<()> {
+        let mut context = cuda_context().clone();
+        (context.device_properties.major, context.device_properties.minor) = (7, 5);
+        context.cubin_dir =
+            std::env::temp_dir().join(format!("tract-cuda-sm75-{}", std::process::id()));
+        let compiled = context.compile_cubins();
+        let _ = std::fs::remove_dir_all(&context.cubin_dir);
+        compiled
+    }
 }

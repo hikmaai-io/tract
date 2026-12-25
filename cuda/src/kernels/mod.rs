@@ -154,7 +154,7 @@ fn fnv1a64(parts: &[&str]) -> u64 {
 }
 
 impl LibraryName {
-    // Libraries compiled when a CUDA context is created. Gated DeltaNet, the
+    // Libraries compiled when a CUDA context is created, if the card can run them. Gated DeltaNet, the
     // GGML kernels of formats other than Q4_0 and MoE routing are intentionally
     // omitted: they are model-specific and compiled on first use.
     pub const EAGER: [LibraryName; 10] = [
@@ -169,6 +169,12 @@ impl LibraryName {
         Self::Quant,
         Self::Fft,
     ];
+
+    /// Whether the library compiles for a card of this major compute capability: flash attention
+    /// loads its tiles with asynchronous copies, which came with 8.0.
+    pub fn compiles_for(&self, compute_major: i32) -> bool {
+        *self != Self::FlashAttn || compute_major >= 8
+    }
 
     pub fn content(&self) -> &str {
         match self {
