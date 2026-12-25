@@ -141,6 +141,179 @@ impl TypedOp for GatherElements {
         patch.shunt_outside(model, node.id.into(), gathered)?;
         Ok(Some(patch))
     }
+
+    fn codegen(
+        &self,
+        model: &TypedModel,
+        node: &TypedNode,
+    ) -> TractResult<Option<TypedModelPatch>> {
+        let copies = model.node(node.inputs[1].node);
+        rule_if!(copies.op_is::<MultiBroadcastTo>());
+        let data = &model.outlet_fact(node.inputs[0])?.shape;
+        let shape = model.outlet_fact(node.inputs[1])?.shape.clone();
+        let indices = &model.outlet_fact(copies.inputs[0])?.shape;
+        let last = data.rank() - 1;
+        rule_if!(self.axis == last && data[..last] == shape[..last]);
+        rule_if!(indices.rank() == data.rank() && indices[last] == shape[last]);
+        let op = OptGatherElements { shape, transposed: false };
+        TypedModelPatch::replace_single_op(model, node, &[node.inputs[0], copies.inputs[0]], op)
+            .map(Some)
+    }
+}
+
+/// A [`GatherElements`] on the last axis which reads its indices before the broadcast to `shape`
+/// that would copy them, for instance over the heads of an attention: they are 64-bit, so the
+/// copies can outweigh the data. The two last axes of the output are swapped if `transposed`.
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+pub struct OptGatherElements {
+    pub shape: ShapeFact,
+    pub transposed: bool,
+}
+
+impl Op for OptGatherElements {
+    fn name(&self) -> StaticName {
+        "OptGatherElements".into()
+    }
+
+    fn info(&self) -> TractResult<Vec<String>> {
+        Ok(if self.transposed { vec!["transposed".to_string()] } else { vec![] })
+    }
+
+    op_as_typed_op!();
+}
+
+impl OptGatherElements {
+    fn eval_t<T: Datum>(
+        &self,
+        data: &Tensor,
+        indices: &Tensor,
+        shape: &[usize],
+    ) -> TractResult<Tensor> {
+        const BLOCK: usize = 16;
+        let last = shape.len() - 1;
+        let len = shape.iter().product();
+        let mut output_shape: TVec<usize> = shape.into();
+        if self.transposed {
+            output_shape.swap(last - 1, last);
+        }
+        let mut output = unsafe { Tensor::uninitialized::<T>(&output_shape)? };
+        if len == 0 {
+            return Ok(output);
+        }
+        let (data_len, row_len) = (data.shape()[last], shape[last]);
+        ensure!(data_len <= u32::MAX as usize);
+        let indices = indices.cast_to::<i64>()?;
+        let index_shape = &indices.shape()[..last];
+        let indices = indices.try_as_plain_ram()?;
+        let indices = indices.as_slice::<i64>()?;
+        let end = data_len as i64;
+        let in_range = indices.iter().fold(true, |ok, &ix| ok & (ix >= -end) & (ix < end));
+        ensure!(in_range, "Invalid GatherElements index on axis of len {data_len}");
+        let indices: Vec<u32> =
+            indices.iter().map(|&ix| if ix < 0 { ix + end } else { ix } as u32).collect();
+        let index_rows = (0..index_shape.iter().product()).collect::<Vec<usize>>();
+        let index_rows = ArrayView::from_shape(index_shape, &index_rows)?;
+        let index_rows =
+            index_rows.broadcast(&shape[..last]).context("Indices do not broadcast")?;
+        let data = data.try_as_plain_ram()?;
+        let data = data.as_slice::<T>()?;
+        let rows: Vec<(&[T], &[u32])> = index_rows
+            .iter()
+            .enumerate()
+            .map(|(row, &index_row)| {
+                (&data[row * data_len..][..data_len], &indices[index_row * row_len..][..row_len])
+            })
+            .collect();
+
+        let mut output_plain = output.try_as_plain_ram_mut()?;
+        let output_slice = output_plain.as_slice_mut::<T>()?;
+        if !self.transposed {
+            par_chunks_mut(output_slice, row_len, len, |first, chunk| {
+                for (out, (data, indices)) in chunk.chunks_exact_mut(row_len).zip(&rows[first..]) {
+                    for (out, &ix) in out.iter_mut().zip(*indices) {
+                        *out = data[ix as usize].clone();
+                    }
+                }
+                Ok(())
+            })?;
+        } else {
+            let height = shape[last - 1];
+            par_chunks_mut(output_slice, height, len, |mut first, mut chunk| {
+                while !chunk.is_empty() {
+                    let matrix = &rows[first / row_len * height..][..height];
+                    let columns =
+                        first % row_len..row_len.min(first % row_len + chunk.len() / height);
+                    let (now, later) = chunk.split_at_mut(columns.len() * height);
+                    for (block, rows) in matrix.chunks(BLOCK).enumerate() {
+                        for (out, column) in now.chunks_exact_mut(height).zip(columns.clone()) {
+                            for (out, (data, ix)) in out[block * BLOCK..].iter_mut().zip(rows) {
+                                *out = data[ix[column] as usize].clone();
+                            }
+                        }
+                    }
+                    first += columns.len();
+                    chunk = later;
+                }
+                Ok(())
+            })?;
+        }
+        drop(output_plain);
+        Ok(output)
+    }
+}
+
+impl EvalOp for OptGatherElements {
+    op_out_of_plan!();
+
+    fn eval(&self, ctx: &EvalContext, inputs: TVec<TValue>) -> TractResult<TVec<TValue>> {
+        let (data, indices) = args_2!(inputs);
+        let dt = data.datum_type();
+        let shape = self.shape.eval_to_usize(ctx.symbols)?;
+        let mut output =
+            dispatch_datum!(Self::eval_t(dt.unquantized())(self, &data, &indices, &shape))?;
+        unsafe { output.set_datum_type(dt) };
+        Ok(tvec!(output.into_tvalue()))
+    }
+}
+
+impl TypedOp for OptGatherElements {
+    as_op!();
+
+    fn output_facts(&self, inputs: &[&TypedFact]) -> TractResult<TVec<TypedFact>> {
+        let mut shape = self.shape.to_tvec();
+        if self.transposed {
+            let rank = shape.len();
+            shape.swap(rank - 2, rank - 1);
+        }
+        Ok(tvec!(inputs[0].datum_type.fact(shape)))
+    }
+
+    fn set_symbols(
+        &self,
+        _source: &TypedModel,
+        node: &TypedNode,
+        target: &mut TypedModel,
+        mapping: &HashMap<OutletId, OutletId>,
+        subs: &HashMap<Symbol, TDim>,
+    ) -> TractResult<TVec<OutletId>> {
+        let inputs: TVec<_> = node.inputs.iter().map(|i| mapping[i]).collect();
+        let shape: TVec<_> =
+            self.shape.iter().map(|d| d.substitute_all(subs)).collect::<TractResult<_>>()?;
+        target.wire_node(&node.name, Self { shape: shape.into(), ..self.clone() }, &inputs)
+    }
+
+    /// Writes the output transposed rather than transpose it after.
+    fn fuse(&self, model: &TypedModel, node: &TypedNode) -> TractResult<Option<TypedModelPatch>> {
+        rule_if!(!self.transposed && self.shape.rank() > 1);
+        rule_if!(!model.output_outlets()?.contains(&node.id.into()));
+        rule_if_some!(succ = model.single_succ(node.id)?);
+        rule_if_some!(axis_op = succ.op_as::<AxisOp>());
+        let last = self.shape.rank() - 1;
+        let swap = AxisOp::Move(last - 1, last);
+        rule_if!(axis_op.canonical() == swap.canonical());
+        let op = OptGatherElements { transposed: true, ..self.clone() };
+        TypedModelPatch::fuse_with_next(model, node, op).map(Some)
+    }
 }
 
 /// Wires the TDim computation behind `outlet` again in i64, from the first values that are not
@@ -330,6 +503,57 @@ mod tests {
         Ok(())
     }
 
+    /// Indices shared by the heads of an attention, and transposed scores.
+    #[test]
+    fn indices_are_read_before_their_broadcast() -> TractResult<()> {
+        for transposed in [false, true] {
+            let mut model = TypedModel::default();
+            let s = model.symbols.sym("S");
+            let b = model.symbols.sym("B");
+            let scores = model.add_source("scores", f32::fact(dims!(b, s, 8)))?;
+            let ids = model.add_source("ids", i64::fact(dims!(1, s, 20)))?;
+            let shape = dims!(b, s, 20).into();
+            let ids = model.wire_node("expand", MultiBroadcastTo { shape }, &[ids])?[0];
+            let mut output = model.wire_node("gather", GatherElements::new(2), &[scores, ids])?;
+            if transposed {
+                output = model.wire_node("transpose", AxisOp::Move(1, 2), &output)?;
+            }
+            model.select_output_outlets(&output)?;
+            let optimized = model.clone().into_optimized()?;
+            assert!(
+                optimized.nodes.iter().all(|n| {
+                    !n.op_is::<AxisOp>()
+                        && !n.op_is::<MultiBroadcastTo>()
+                        && !n.op_is::<GatherElements>()
+                }),
+                "{optimized}"
+            );
+            let five_rows = HashMap::from([(s, 5.to_dim())]);
+            let five_rows = optimized.set_symbols(&five_rows)?.into_runnable()?;
+            let (model, optimized) = (model.into_runnable()?, optimized.into_runnable()?);
+            for (b, s) in [(0, 5), (3, 0), (3, 1), (1, 5), (3, 5), (3, 40)] {
+                let scores: Vec<f32> = (0..b * s * 8).map(|i| i as f32).collect();
+                let ids: Vec<i64> = (0..s as i64 * 20).map(|i| i * 7 % 16 - 8).collect();
+                let inputs = tvec!(
+                    Tensor::from_shape(&[b, s, 8], &scores)?.into_tvalue(),
+                    Tensor::from_shape(&[1, s, 20], &ids)?.into_tvalue(),
+                );
+                let expected = model.run(inputs.clone())?;
+                if s == 5 {
+                    let found = five_rows.run(inputs.clone())?;
+                    expected[0].close_enough(&found[0], Approximation::Exact)?;
+                }
+                expected[0].close_enough(&optimized.run(inputs)?[0], Approximation::Exact)?;
+            }
+            let scores = Tensor::zero::<f32>(&[3, 1, 8])?.into_tvalue();
+            for wrong in [8, -9] {
+                let ids = Tensor::from_shape(&[1, 1, 20], &[wrong; 20])?.into_tvalue();
+                assert!(optimized.run(tvec!(scores.clone(), ids)).is_err());
+            }
+        }
+        Ok(())
+    }
+
     /// Indices that depend on the length only through a symbol are evaluated, then cast.
     #[test]
     fn a_symbolic_index_is_cast() -> TractResult<()> {
@@ -344,6 +568,24 @@ mod tests {
         assert_eq!(model.outlet_fact(gather.inputs[1])?.datum_type, i64::datum_type());
         let output = model.into_runnable()?.run(tvec!(tensor1(&[1f32, 2., 3.]).into_tvalue()))?;
         assert_eq!(*output[0], tensor1(&[3f32]));
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn shared_indices_across_threads_match_serial() -> TractResult<()> {
+        let data: Vec<f32> = (0..12 * 90 * 50).map(|i| i as f32).collect();
+        let indices: Vec<i64> = (0..90 * 100).map(|i| i * 7 % 100 - 50).collect();
+        let data = Tensor::from_shape(&[12, 90, 50], &data)?.into_tvalue();
+        let indices = Tensor::from_shape(&[1, 90, 100], &indices)?.into_tvalue();
+        for transposed in [false, true] {
+            let op = OptGatherElements { shape: [12usize, 90, 100].into(), transposed };
+            let eval =
+                || op.eval(&EvalContext::out_of_plan(), tvec!(data.clone(), indices.clone()));
+            let expected = eval()?;
+            let pool = tract_linalg::multithread::Executor::multithread(4);
+            assert_eq!(tract_linalg::multithread::multithread_tract_scope(pool, eval)?, expected);
+        }
         Ok(())
     }
 
