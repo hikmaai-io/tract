@@ -1057,6 +1057,16 @@ impl Op for OptBinChain {
     op_as_typed_op!();
 }
 
+impl OptBinChain {
+    /// Whether all this does to its i32 input is to cast it to f32 and to multiply it by blocks.
+    pub fn is_cast_and_scale(&self) -> bool {
+        self.from_i32
+            && self.steps.len() == 1
+            && self.steps[0].share == BShare::PerBlock
+            && self.steps[0].binop.is::<Mul>()
+    }
+}
+
 impl EvalOp for OptBinChain {
     op_out_of_plan!();
 

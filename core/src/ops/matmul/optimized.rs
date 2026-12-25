@@ -542,6 +542,49 @@ impl OptMatMul {
         (batch_threads && (!item_threads || n_items >= threads)).then(|| threads.min(n_items))
     }
 
+    /// Computes, on the calling thread, some `rows` (along m) of the product at `coords` of a
+    /// batch, for each of `items` in turn handing it to `f`. The product it hands has the shape
+    /// of the batch's with 1 for the axes that are not m nor n, and nothing in its other rows.
+    pub(crate) fn eval_rows(
+        &self,
+        inputs: &[TValue],
+        c_shape: &[usize],
+        rows: std::ops::Range<usize>,
+        items: impl Iterator<Item = TVec<usize>>,
+        mut f: impl FnMut(&Tensor) -> TractResult<()>,
+    ) -> TractResult<()> {
+        let (m_axis, n_axis) = (self.c_m_axis, self.c_n_axis);
+        let item_shape: TVec<usize> = c_shape
+            .iter()
+            .enumerate()
+            .map(|(ix, dim)| if Some(ix) == m_axis || Some(ix) == n_axis { *dim } else { 1 })
+            .collect();
+        let m = m_axis.map(|ax| c_shape[ax]).unwrap_or(1);
+        let n = n_axis.map(|ax| c_shape[ax]).unwrap_or(1);
+        let mode = self.mode_picker.pick(n)?;
+        let mmm = &*self.mmm[mode];
+        multithread_tract_scope(Executor::SingleThread, || unsafe {
+            let mut c = Tensor::uninitialized_dt(self.c_fact.datum_type, &item_shape)?;
+            let mut scratch = mmm.allocate_scratch_space();
+            for coords in items {
+                let uops: TVec<FusedSpec> = self
+                    .micro_ops
+                    .iter()
+                    .map(|o| match o {
+                        ProtoFusedSpec::Store(oss) => {
+                            FusedSpec::Store(oss[mode].wrap(&mut c.view_mut()))
+                        }
+                        o => o.resolve(inputs, &coords, &mut c, mmm, mode),
+                    })
+                    .collect();
+                mmm.run_rows_with_scratch_space(m, n, rows.clone(), scratch.as_mut(), &uops)?;
+                drop(uops);
+                f(&c)?;
+            }
+            Ok(())
+        })
+    }
+
     fn eval_with_scratch(
         &self,
         ctx: &EvalContext,

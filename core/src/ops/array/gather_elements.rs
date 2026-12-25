@@ -5,6 +5,7 @@ use crate::ops::cast::Cast;
 use crate::ops::element_wise::ElementWiseOp;
 use crate::ops::konst::Const;
 use crate::ops::math::Neg;
+use crate::ops::matmul::gathered::OptGatherMatMul;
 use ndarray::*;
 use tract_linalg::multithread::par_chunks_mut;
 
@@ -390,8 +391,22 @@ impl TypedOp for OptGatherElements {
         target.wire_node(&node.name, Self { shape: shape.into(), ..self.clone() }, &inputs)
     }
 
-    /// Writes the output transposed rather than transpose it after.
+    /// Writes the output transposed rather than transpose it after, then gathers from a product as
+    /// it is computed.
     fn fuse(&self, model: &TypedModel, node: &TypedNode) -> TractResult<Option<TypedModelPatch>> {
+        if let Some(patch) = self.fuse_transposition(model, node)? {
+            return Ok(Some(patch));
+        }
+        OptGatherMatMul::fuse_gather(model, node, self)
+    }
+}
+
+impl OptGatherElements {
+    fn fuse_transposition(
+        &self,
+        model: &TypedModel,
+        node: &TypedNode,
+    ) -> TractResult<Option<TypedModelPatch>> {
         rule_if!(!self.transposed && self.shape.rank() > 1);
         rule_if!(!model.output_outlets()?.contains(&node.id.into()));
         rule_if_some!(succ = model.single_succ(node.id)?);
