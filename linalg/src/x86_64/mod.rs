@@ -59,6 +59,8 @@ pub mod act_f16_fp16;
 // with no kernel to enumerate, and only ever consulted by `isa_set`.
 #[cfg(target_arch = "x86_64")]
 pub mod amx;
+#[cfg(tract_amx_int8)]
+mod amx_32x32;
 #[cfg(target_arch = "x86_64")]
 pub mod amx_bf16;
 #[cfg(target_arch = "x86_64")]

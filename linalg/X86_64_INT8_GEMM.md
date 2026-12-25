@@ -19,6 +19,7 @@ from CPUID + (for selection among ties) the einsum kernel scorer.
 | `avxvnni_mmm_i32_8x8` | AVX-VNNI (VEX) | 8×8 (ymm) | `{vex} vpdpbusd` | `PackedI8K4(8)` | `PackedI8K4(8)` | `tract_avxvnni` |
 | `avx512amx_mmm_i32_8x8` | AMX-INT8 | 8×8 | `tdpbssd` | `PackedAmxA(8)` | `PackedI8K4(8)/K64` | `tract_amx_int8` |
 | `avx512amx_mmm_i32_16x16` | AMX-INT8 | 16×16 | `tdpbssd` (16384 MACs) | `PackedAmxA(16)` | `PackedI8K4(16)/K64` | `tract_amx_int8` |
+| `avx512amx_mmm_i32_32x32` | AMX-INT8 | 32×32 | `tdpbssd` ×4 | `PackedAmxA(32)` | `PackedI8K4(32)/K64` | `tract_amx_int8` |
 | `avx512amx_mmm_f32_16x16` (f32) | AMX-BF16 | 16×16 | `tdpbf16ps` | `PackedAmxBf16A(16)` | `PackedBf16K2(16)` | `tract_amx_bf16` |
 
 The three AVX-512-VNNI kernels and the AVX2 one are always compiled (their
@@ -59,6 +60,12 @@ vector.
 AMX `tdpbssd` is **s8 × s8**, so the AMX int8 kernels need no `+128` trick; their
 i32 accumulators are bit-identical to the AVX2 / VNNI reference.
 
+The **32×32** AMX kernel accumulates in four tiles, for two of A and two of B: a `tdpbssd` takes
+one tile load, where the 16×16 takes two. Its 1024 accumulators do not fit the zmm registers, so
+`avx512amx_product_i32_32x32` leaves the product in memory and the 16×16 kernel computes the other
+steps, one 16×16 quarter at a time (`amx_32x32.rs`). A border tile with up to 16 live columns loads
+one tile of B only.
+
 ## Packing formats (see `linalg/src/frame/pack.rs`)
 
 - **`PackedI8K4(r)`** — K=4-inner. Per K=4 block, `r` elements × 4 K-bytes (= `4r`
@@ -67,7 +74,8 @@ i32 accumulators are bit-identical to the AVX2 / VNNI reference.
   `/K64` pads it to a multiple of 64, what an AMX tile load reads.
 - **`PackedAmxA(r)`** — AMX A layout: per panel of `r` M-rows, one tile after the
   other, each 64 contiguous K-bytes of every row, K padded to a multiple of 64 (one
-  `tdpbssd` step consumes 64 K-bytes). Tile loads read the weights in sequence.
+  `tdpbssd` step consumes 64 K-bytes). Tile loads read the weights in sequence. A panel of
+  more than 16 rows is a sequence of blocks of 16, laid out like panels of 16.
 - **`PackedAmxBf16A` / `PackedBf16K2`** — f32 inputs truncated to bf16 at pack
   time (round-to-nearest-even, matching `VCVTNEPS2BF16`) for the AMX-BF16 f32 path,
   K padded to a multiple of 32.
@@ -107,8 +115,8 @@ avx2 → [avxvnni] → fma → avx512f → avx512vnni → [amx_int8]      (int8 
 
 Each `plug_*` pushes kernels into `ops.mmm_impls` and may set the explicit int8
 picker `ops.qmmm_i32`. Because later plugs overwrite `qmmm_i32`, the best
-available ISA wins. The pickers are **shape-adaptive**: the 16×16 tile is the
-throughput champion when both M and N fill at least one tile; the 8×8 kernel has
+available ISA wins. The pickers are **shape-adaptive**: the largest tile that M and N
+both fill is the throughput champion; the 8×8 kernel has
 lower per-call setup and wins on small problems. (AMX additionally requires
 K ≥ 64; VNNI has no K gate since one `vpdpbusd` step is just 4 K-bytes.)
 
@@ -132,7 +140,7 @@ server SKUs and unknown future parts that a model table can't. The one subtlety
 is the AVX-512 frequency license: heavy zmm leaves the core downclocked for ~2 ms,
 so ymm is measured first (high frequency) then zmm after a settle warmup. ~1–2 ms,
 memoised once. `TRACT_AVX512_FMA_UNITS=1|2` skips the probe (locked-down hosts,
-reproducible benchmarking). The AMX 16×16 kernels need no such gate: AMX implies a
+reproducible benchmarking). The AMX kernels need no such gate: AMX implies a
 2-FMA server core.
 
 For paths that don't go through `qmmm_i32` (symbolic / unknown shapes via the

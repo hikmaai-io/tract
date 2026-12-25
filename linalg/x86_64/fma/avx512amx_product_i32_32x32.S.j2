@@ -1,0 +1,141 @@
+{# vim: set syntax=asm : #}
+// void avx512amx_product_i32_32x32(a, b, chunks, block, live_columns, quarters), System V ABI.
+//
+// The int8 product of 32 rows by 32 columns, in four tiles of accumulators for two of A and two of
+// B: a tdpbssd takes one tile load, where a single tile of accumulators takes two.
+//
+//   rdi  a             PackedAmxA(32): two blocks of 16 rows, 1024 bytes of each per 64 K
+//   rsi  b             PackedI8K4(32): per 4 K, 64 bytes for 16 columns, then 64 for the others
+//   rdx  chunks        the steps of 64 K, at least one
+//   rcx  block         the bytes of a block of A
+//   r8   live_columns  how many columns are read, if not all 32, else 0
+//   r9   quarters      the output, 64-byte aligned: four row-major 16x16 i32, the first 16 rows by
+//                      the first 16 columns, then by the others, then the other rows alike. Those
+//                      of the other columns are left undefined if 16 columns or less are live.
+//
+// A walk ends a panel of A with the tile that lacks columns. The next panel comes to L2 meanwhile:
+// weights read once come from memory.
+
+.intel_syntax noprefix
+.text
+.p2align 5
+.globl {{G}}avx512amx_product_i32_32x32_{{suffix}}
+{{G}}avx512amx_product_i32_32x32_{{suffix}}:
+.cfi_startproc
+    push        rbp
+.cfi_def_cfa_offset 16
+.cfi_offset rbp, -16
+    mov         rbp, rsp
+.cfi_def_cfa_register rbp
+    sub         rsp, 64
+    and         rsp, -64
+
+    // The caller may have loaded the tile configuration. Load it if it is not there: [rsp] says if
+    // it is to be released.
+    sttilecfg   [rsp]
+    vmovdqa32   zmm16, [rsp]
+    vpcmpeqd    k1, zmm16, [rip + {{L}}tile_config]
+    kortestw    k1, k1
+    mov         dword ptr [rsp], 0
+    jc          {{L}}configured
+    ldtilecfg   [rip + {{L}}tile_config]
+    mov         dword ptr [rsp], 1
+{{L}}configured:
+
+    // rax <- 64, the byte stride of the rows of A, and half that of B.
+    // r10 <- the second block of A, r11 <- the next panel of A.
+    mov         rax, 64
+    lea         r10, [rdi + rcx]
+    lea         r11, [r10 + rcx]
+
+    {% for tile in range(0, 4) %}
+    tilezero    tmm{{tile}}
+    {% endfor %}
+
+    test        r8, r8
+    jz          {{L}}all_columns
+    cmp         r8, 16
+    jbe         {{L}}half_the_columns
+
+{% for loop_name in ["some_columns", "all_columns"] %}
+.p2align 5
+{{L}}{{loop_name}}:
+    {% if loop_name == "some_columns" %}
+    {% for line in range(0, 16) %}
+    prefetcht1  [r11 + {{line * 64}}]
+    prefetcht1  [r11 + rcx + {{line * 64}}]
+    {% endfor %}
+    add         r11, 1024
+    {% endif %}
+    tileloadd   tmm4, [rdi + rax * 1]
+    tileloadd   tmm6, [rsi + rax * 2]
+    tdpbssd     tmm0, tmm4, tmm6
+    tileloadd   tmm7, [rsi + rax * 2 + 64]
+    tdpbssd     tmm1, tmm4, tmm7
+    tileloadd   tmm5, [r10 + rax * 1]
+    tdpbssd     tmm2, tmm5, tmm6
+    tdpbssd     tmm3, tmm5, tmm7
+    add         rdi, 1024
+    add         r10, 1024
+    add         rsi, 2048
+    dec         rdx
+    jnz         {{L}}{{loop_name}}
+    {% for tile in range(0, 4) %}
+    tilestored  [r9 + rax * 1 + {{tile * 1024}}], tmm{{tile}}
+    {% endfor %}
+    jmp         {{L}}return
+{% endfor %}
+
+    // The result of a tdpbssd takes 52 cycles and one starts every 16: the steps go in turn to two
+    // pairs of accumulators.
+.p2align 5
+{{L}}half_the_columns:
+    {% for pair in range(0, 2) %}
+    {% for line in range(0, 16) %}
+    prefetcht1  [r11 + {{line * 64}}]
+    prefetcht1  [r11 + rcx + {{line * 64}}]
+    {% endfor %}
+    add         r11, 1024
+    tileloadd   tmm4, [rdi + rax * 1]
+    tileloadd   tmm6, [rsi + rax * 2]
+    tdpbssd     tmm{{pair}}, tmm4, tmm6
+    tileloadd   tmm5, [r10 + rax * 1]
+    tdpbssd     tmm{{pair + 2}}, tmm5, tmm6
+    add         rdi, 1024
+    add         r10, 1024
+    add         rsi, 2048
+    dec         rdx
+    jz          {{L}}sum_the_pairs
+    {% endfor %}
+    jmp         {{L}}half_the_columns
+
+{{L}}sum_the_pairs:
+    {% for tile in range(0, 4) %}
+    tilestored  [r9 + rax * 1 + {{tile * 1024}}], tmm{{tile}}
+    {% endfor %}
+    {% for quarter in [0, 2] %}
+    {% for row in range(0, 16) %}
+    vmovdqa32   zmm16, [r9 + {{quarter * 1024 + row * 64}}]
+    vpaddd      zmm16, zmm16, [r9 + {{quarter * 1024 + 1024 + row * 64}}]
+    vmovdqa32   [r9 + {{quarter * 1024 + row * 64}}], zmm16
+    {% endfor %}
+    {% endfor %}
+
+{{L}}return:
+    cmp         dword ptr [rsp], 0
+    je          {{L}}keep_configuration
+    tilerelease
+{{L}}keep_configuration:
+    vzeroupper
+    mov         rsp, rbp
+    pop         rbp
+.cfi_def_cfa rsp, 8
+    ret
+.cfi_endproc
+
+// Palette 1, then the 8 tiles: colsb = 64, rows = 16. The same as `amx::tiles_16x16`.
+.p2align 6
+{{L}}tile_config:
+    .byte   1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    .short  64, 64, 64, 64, 64, 64, 64, 64, 0, 0, 0, 0, 0, 0, 0, 0
+    .byte   16, 16, 16, 16, 16, 16, 16, 16, 0, 0, 0, 0, 0, 0, 0, 0

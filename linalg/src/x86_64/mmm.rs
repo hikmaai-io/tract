@@ -323,6 +323,16 @@ MMMExternKernel! { x86_64; avx512amx_mmm_i32_16x16<i32>(16,16)@(64,4) isa(X86_64
     store(i8)
 }
 
+// 32x32 i32 sibling, over four tiles of accumulators: half the tile loads per multiplication. It
+// leaves all but the product to the 16x16 kernel.
+#[cfg(tract_amx_int8)]
+MMMRustKernel! { x86_64; super::amx_32x32::kernel => avx512amx_mmm_i32_32x32<i32>(32,32)@(64,4) isa(X86_64Avx512f, X86_64AmxInt8)
+    packing[1] = i8i8 => |k| k.with_thread_setup(super::amx::tiles_16x16::SETUP).with_live_columns().with_packing(PackedAmxA::new(32), PackedI8K4::new(32).with_k_alignment(64));
+
+    boost(|| 101)
+    store(i8)
+}
+
 // AMX bf16 16x16 kernel for f32 matmul: uses TDPBF16PS (bf16 x bf16 -> f32).
 // f32 inputs are truncated to bf16 at pack time (round-to-nearest-even, matching
 // Intel VCVTNEPS2BF16). One tdpbf16ps consumes 16M x 16N x 32K bf16 = 8192 fma
@@ -460,12 +470,10 @@ inventory::submit! {
     }
 }
 
-/// Shape-adaptive AMX int8: the 16x16 hits the full tile (1024 B/tile, 16384 mul-adds per
-/// tdpbssd) and is the throughput champion when at least one tile of each dim is fully utilised;
-/// the 8x8 has lower per-call setup (1/4 the tile-store scratch, half the prefetch budget,
-/// smaller epilogue) and beats it on small problems where tile padding dominates. An unknown dim
-/// defaults to the champion. The exact crossover should be re-validated on AMX HW; oneDNN uses
-/// similar shape-based MR/NR selection for its BRGEMM ukernel variants.
+/// Shape-adaptive AMX int8: the 32x32, which loads the least tiles per multiplication, then the
+/// 16x16 are named when M and N each fill a tile, and K one step of 64 bytes; the 8x8, which has
+/// lower per-call setup, on smaller problems, where tile padding dominates. Unknown dims fill any
+/// tile.
 #[cfg(tract_amx_int8)]
 fn amx_int8_preferred(
     _isa: &IsaSet,
@@ -477,7 +485,9 @@ fn amx_int8_preferred(
         (DatumType::I32, Some(1)) => None,
         (DatumType::I32, _) => {
             let big = |o: Option<usize>, t: usize| o.is_none_or(|v| v >= t);
-            Some(if big(query.m, 16) && big(query.n, 16) && big(query.k, 64) {
+            Some(if big(query.m, 32) && big(query.n, 32) && big(query.k, 64) {
+                avx512amx_mmm_i32_32x32.name.as_str()
+            } else if big(query.m, 16) && big(query.n, 16) && big(query.k, 64) {
                 avx512amx_mmm_i32_16x16.name.as_str()
             } else {
                 avx512amx_mmm_i32_8x8.name.as_str()
@@ -802,6 +812,12 @@ mod tests {
     #[test]
     fn avx512vnni_32x12_i8i8_live_columns() -> TractResult<()> {
         crate::frame::mmm::tests::packed_packed::check_i8_columns(&*avx512vnni_mmm_i32_32x12, 1)
+    }
+
+    #[cfg(tract_amx_int8)]
+    #[test]
+    fn avx512amx_32x32_i8i8_live_columns() -> TractResult<()> {
+        crate::frame::mmm::tests::packed_packed::check_i8_columns(&*avx512amx_mmm_i32_32x32, 1)
     }
 
     /// With f16 weights a matrix-vector product must not pad a small `m` up to the 128x1 tile,

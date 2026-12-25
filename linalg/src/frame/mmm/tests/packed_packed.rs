@@ -244,8 +244,8 @@ pub fn arbitrary_problem<K: MatMatMulKer>(
 /// Every count of columns, over values of A as large as `bound`.
 #[allow(dead_code)]
 pub fn check_i8_columns<K: MatMatMulKer>(ker: &K, packing: usize) -> TractResult<()> {
-    for n in 1..=17 {
-        for (m, k) in [(8, 1), (3, 8), (17, 31), (8, 68)] {
+    for n in 1..=17.max(ker.nr() + 1) {
+        for (m, k) in [(8, 1), (3, 8), (17, 31), (8, 68), (33, 130)] {
             for bound in [64, 90, 128] {
                 let a = |i: usize| ((i * 89 + i / 7) % (2 * bound)) as f32 - bound as f32;
                 let a: Vec<f32> = (0..m * k).map(a).collect();
