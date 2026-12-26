@@ -659,33 +659,37 @@ extern "C" __global__ void topk_chunk_keys(const unsigned long long *keys,
 }
 
 // Relative position biases of an attention: for head h, query i and key j, the score of the query
-// at to_keys[i, j] plus that of the key at to_queries[j, i], or `fill` where `filled` holds. The
-// scores are [2 * heads, batch * len, n], those of the queries first; indices wrap and default to 0
-// as in gather above.
-static __device__ __forceinline__ float relative_score(const __half *row, int64_t k, int64_t n) {
+// at to_keys[len + i - j] plus that of the key at to_queries[len + j - i], or `fill` where `filled`
+// holds. Indices into the tables, of n rows, wrap and default to 0 as in gather above. The scores
+// are [2 * heads, batch * len, rows], those of the queries first, and start at row `first` of the
+// tables. A thread serves every head, as they share the indices.
+static __device__ __forceinline__ const __half *relative_score(const __half *row, int64_t k,
+                                                               int64_t n, int64_t first) {
     k += k < 0 ? n : 0;
-    return (k < 0 || k >= n) ? 0.0f : __half2float(row[k]);
+    return (k < 0 || k >= n) ? nullptr : row + (k - first);
 }
 
 extern "C" __global__ void relative_bias_f16(
     const __half *scores, const int64_t *to_keys, const int64_t *to_queries, const bool *filled,
     __half *output, const int32_t batch, const int32_t heads, const int32_t len, const int32_t n,
-    const int64_t filled_b, const int64_t filled_h, const int64_t filled_i, const int64_t filled_j,
-    const float fill) {
+    const int32_t first, const int32_t rows, const int64_t filled_b, const int64_t filled_h,
+    const int64_t filled_i, const int64_t filled_j, const float fill) {
     const int32_t cols = (len + blockDim.x - 1) / blockDim.x;
     const int64_t j = (int64_t)(blockIdx.x % cols) * blockDim.x + threadIdx.x;
     const int64_t i = (int64_t)(blockIdx.x / cols) * blockDim.y + threadIdx.y;
     if (i >= len || j >= len)
         return;
-    const int64_t b = blockIdx.z, h = blockIdx.y;
-    __half *dst = output + ((b * heads + h) * len + i) * len + j;
-    if (filled[b * filled_b + h * filled_h + i * filled_i + j * filled_j]) {
-        *dst = __float2half(fill);
-        return;
+    const int64_t b = blockIdx.y;
+    const int64_t head = (int64_t)batch * len * rows;
+    const __half *query =
+        relative_score(scores + (b * len + i) * rows, to_keys[len + i - j], n, first);
+    const __half *key = relative_score(scores + heads * head + (b * len + j) * rows,
+                                       to_queries[len + j - i], n, first);
+    const bool *masked = filled + b * filled_b + i * filled_i + j * filled_j;
+    __half *dst = output + (b * heads * len + i) * len + j;
+    for (int64_t h = 0; h < heads; h++) {
+        const float score = (query ? __half2float(query[h * head]) : 0.0f) +
+                            (key ? __half2float(key[h * head]) : 0.0f);
+        dst[h * len * len] = __float2half(masked[h * filled_h] ? fill : score);
     }
-    const int64_t rows = (int64_t)batch * len;
-    const __half *query = scores + (h * rows + b * len + i) * n;
-    const __half *key = scores + ((heads + h) * rows + b * len + j) * n;
-    *dst = __float2half(relative_score(query, to_keys[i * len + j], n) +
-                        relative_score(key, to_queries[j * len + i], n));
 }

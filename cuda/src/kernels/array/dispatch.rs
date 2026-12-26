@@ -5,6 +5,8 @@ use crate::kernels::{BroadcastKind, LibraryName, get_sliced_cuda_view};
 use cudarc::driver::LaunchConfig;
 use cudarc::driver::PushKernelArg;
 use tract_core::internal::*;
+use tract_core::ops::array::Toeplitz;
+use tract_gpu::ops::toeplitz::GpuToeplitz;
 use tract_gpu::tensor::DeviceTensor;
 use tract_gpu::utils::TRANSPOSE_ROWS;
 use tract_gpu::utils::TRANSPOSE_TILE;
@@ -80,9 +82,12 @@ pub fn cuda_copy_nd_dispatch(
     })
 }
 
+crate::register_cuda_op!(Toeplitz, |_source, _node, _op| Ok(Some(Box::new(GpuToeplitz))));
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tract_gpu::tensor::DeviceTensorExt;
     use tract_gpu::tensor::IntoDevice;
 
     /// Copy a zone of `shape` out of a `src` tensor into a `dst` tensor, both
@@ -142,6 +147,23 @@ mod tests {
         // through x rather than packing them with the threads.
         run_copy_case(&[70000, 2, 300], &[70000, 2, 300], &[70000, 2, 300])?;
         Ok(())
+    }
+
+    /// A copy that reads backwards along its rows, on either side of the size from which it goes
+    /// through the transpose kernel.
+    #[test]
+    fn copy_along_diagonals() -> TractResult<()> {
+        crate::with_cuda_stream(|_| {
+            for len in [1i64, 5, 40, 70] {
+                let distances = tensor1(&(-len..len).collect::<Vec<_>>());
+                let ctx = EvalContext::out_of_plan();
+                let expected = Toeplitz.eval(&ctx, tvec!(distances.clone().into_tvalue()))?;
+                let on_device = distances.into_device()?.into_tensor().into_tvalue();
+                let found = GpuToeplitz.eval(&ctx, tvec!(on_device))?;
+                assert_eq!(found[0].to_device_tensor()?.to_host()?.into_tensor(), *expected[0]);
+            }
+            Ok(())
+        })
     }
 
     /// Every shape a copy can be asked for has to land inside what the device

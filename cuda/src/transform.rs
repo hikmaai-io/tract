@@ -42,6 +42,7 @@ use tract_gpu::ops::group_norm::{
     GpuGroupNormApply, GpuGroupNormStats, GroupNormParams, wire_gpu_group_norm,
 };
 use tract_gpu::ops::nan_replace::GpuNanReplace;
+use tract_gpu::rewrite_rules::by_distance::index_by_distance;
 use tract_gpu::rewrite_rules::float_gather_indices::float_gather_nd_indices;
 use tract_gpu::rewrite_rules::gather_elements::read_indices_before_broadcast;
 use tract_gpu::rewrite_rules::layer_norm::{
@@ -155,6 +156,7 @@ impl CudaTransform {
             )
             .with_rule_for("nearest_upsample_to_broadcast", rewrite_nearest_upsample_to_broadcast)
             .with_rule_for("float_gather_nd_indices", float_gather_nd_indices)
+            .with_rule_for("index_by_distance", index_by_distance)
             .rewrite(&(), model)?;
 
         Rewriter::default()
@@ -275,7 +277,7 @@ fn try_make_cuda_op(
     Ok(None)
 }
 
-fn convert_const(op: &Const) -> TractResult<Const> {
+pub(crate) fn convert_const(op: &Const) -> TractResult<Const> {
     let typed_fact: TypedFact = Arc::clone(op.val()).try_into()?;
     let cuda_fact = if let Some(of) = op.exotic_fact() {
         DeviceFact::from_host(typed_fact.with_exotic_fact(clone_box(of)))?

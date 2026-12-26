@@ -13,5 +13,9 @@ for rt in $TRACT_RUNTIMES
 do
     # CUDA fuses the attention, and scores the queries and the keys against both tables in one GEMM.
     case "$rt" in --cuda) assert="--assert-op-count CudaGgmlGemm 2 --assert-op-count CudaRelativeBias 1 --assert-op-count CudaFlashAttention 1 --assert-op-count GpuTile 0 --assert-op-count CudaGatherElements 0";; *) assert=;; esac
-    $TRACT_RUN --nnef-tract-core . -t transformers_detect_all $rt run $CHECK $assert
+    # The positions are the same constants for every run once the length is known.
+    for set in "" "--set S=70"
+    do
+        $TRACT_RUN --nnef-tract-core . $set -t transformers_detect_all $rt run $CHECK $assert
+    done
 done

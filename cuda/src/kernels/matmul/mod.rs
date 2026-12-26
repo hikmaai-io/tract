@@ -355,7 +355,8 @@ where
 
 /// One f16 product per head, `activs[b, h, m, k] * weights[h, n, k]` transposed, times `alpha`, into
 /// `out[h, b * m, n]`. `activs` can be laid out in any way that leaves `k` contiguous; the batch is
-/// one more dispatch per element unless its rows follow one another.
+/// one more dispatch per element unless its rows follow one another. The rows of a head of `weights`
+/// follow one another.
 pub(crate) fn dispatch_heads_f16(
     stream: &TractCudaStream,
     activs: &DeviceTensor,
@@ -367,7 +368,11 @@ pub(crate) fn dispatch_heads_f16(
     let &[_, n, _] = weights.shape() else { bail!("Weights of rank 3") };
     ensure!(weights.shape() == [h, n, k] && out.shape() == [h, b * m, n]);
     ensure!([activs, weights, out].iter().all(|t| t.datum_type() == f16::datum_type()));
-    ensure!([weights, out].iter().all(|t| t.strides() == &*Tensor::natural_strides(t.shape())));
+    ensure!(out.strides() == &*Tensor::natural_strides(out.shape()));
+    let &[by_table, by_weight, 1] = weights.strides() else {
+        bail!("Weights {:?} without contiguous rows", weights.strides())
+    };
+    ensure!(by_table >= 0 && by_weight == k as isize);
     let &[by_batch, by_head, by_row, 1] = activs.strides() else {
         bail!("Activations {:?} without contiguous rows", activs.strides())
     };
@@ -384,7 +389,7 @@ pub(crate) fn dispatch_heads_f16(
     ensure!(alpha.is_finite(), "Scale exceeds f16");
     let int = |x: usize| i32::try_from(x).context("Dimension exceeds the i32 of cuBLAS");
     let events = stream.record_profile_events()?;
-    let weight_view = get_cuda_view(weights);
+    let weight_view = get_spanning_cuda_view(weights)?;
     for (ix, part) in parts.iter().enumerate() {
         let size = f16::datum_type().size_of();
         let out_offset = ix * m * n * size;
@@ -404,7 +409,7 @@ pub(crate) fn dispatch_heads_f16(
                 ldc: int(n)?,
             },
             batch_size: int(h)?,
-            stride_a: (n * k) as _,
+            stride_a: by_table as _,
             stride_b: by_head as _,
             stride_c: (b * m * n) as _,
         };
