@@ -148,6 +148,8 @@ avx2_mmm_i32_8x8_{{suffix}} proc
     vmovdqu         ymm8,   ymmword ptr [rax]
     vmovdqu         ymm9,   ymmword ptr [rax + 32]
     vmovdqu         ymm14,  ymmword ptr [rax + 64]
+    prefetcht0      byte ptr [rax + 1024]
+    prefetcht0      byte ptr [rax + 1024 + 64]
     {% for n in range(0, columns) %}
     vpbroadcastd    ymm12,  dword ptr [rbx + r9 + {{n * 4}}]
     vpbroadcastd    ymm13,  dword ptr [rbx + r10 + {{n * 4}}]
@@ -175,6 +177,7 @@ avx2_mmm_i32_8x8_{{suffix}} proc
     mov             r10d,   dword ptr [r13 + 4]
     vmovdqu         ymm8,   ymmword ptr [rax]
     vmovdqu         ymm9,   ymmword ptr [rax + 32]
+    prefetcht0      byte ptr [rax + 1024]
     {% for n in range(0, columns) %}
     vpbroadcastd    ymm12,  dword ptr [rbx + r9 + {{n * 4}}]
     vpbroadcastd    ymm13,  dword ptr [rbx + r10 + {{n * 4}}]
@@ -197,6 +200,7 @@ avx2_mmm_i32_8x8_{{suffix}} proc
 {{L}}loop_singles_i8i8_{{columns}}:
     mov             r9d,    dword ptr [r13]
     vmovdqu         ymm8,   ymmword ptr [rax]
+    prefetcht0      byte ptr [rax + 1024]
     {% for n in range(0, columns) %}
     vpbroadcastd    ymm12,  dword ptr [rbx + r9 + {{n * 4}}]
     vpmaddubsw      ymm12,  ymm12,  ymm8
@@ -216,6 +220,7 @@ avx2_mmm_i32_8x8_{{suffix}} proc
 {{L}}loop_turned_i8i8_{{columns}}:
     mov             r9d,    dword ptr [r13]
     vpabsb          ymm8,   ymmword ptr [rax]
+    prefetcht0      byte ptr [rax + 1024]
     vpxor           ymm15,  ymm15,  ymm15
     vpcmpgtb        ymm14,  ymm15,  ymmword ptr [rax]
     vpxor           ymm14,  ymm14,  ymm11          // B[n] + 128 is B[n] ^ 128
