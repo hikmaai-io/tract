@@ -22,6 +22,13 @@ pub trait DeviceContext: Downcast + dyn_clone::DynClone + Send + Sync {
         exotic_fact: Box<dyn ExoticFact>,
     ) -> TractResult<Box<dyn OwnedDeviceTensor>>;
     fn synchronize(&self) -> TractResult<()>;
+
+    /// A result shorter than this many bytes comes back to the host with the turn that made it,
+    /// others when they are read. Worth it where a copy costs less than taking up a stream again.
+    fn eager_readback_bytes(&self) -> usize {
+        0
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn copy_nd(
         &self,

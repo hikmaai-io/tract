@@ -28,7 +28,8 @@ pub struct LazyHostStorage {
 }
 
 impl LazyHostStorage {
-    /// Wrap a device tensor whose bytes are to be read later.
+    /// Wrap a device tensor whose bytes are to be read later, or already now when they are fewer
+    /// than [`DeviceContext::eager_readback_bytes`](crate::device::DeviceContext::eager_readback_bytes).
     ///
     /// Waits for the work producing those bytes before wrapping: the wait
     /// belongs to the thread that queued the work, and a reader is free to be
@@ -40,8 +41,15 @@ impl LazyHostStorage {
             !device.is_exotic(),
             "A lazy host tensor stands in for plain host bytes, and {device:?} would come back as its own storage"
         );
-        get_context()?.synchronize()?;
-        Ok(LazyHostStorage { device: Some(device), host: OnceLock::new() })
+        let context = get_context()?;
+        context.synchronize()?;
+        let is_small =
+            device.len() * device.datum_type().size_of() < context.eager_readback_bytes();
+        let host = match &device {
+            DeviceTensor::Owned(owned) if is_small => OnceLock::from(owned.to_host()?),
+            _ => OnceLock::new(),
+        };
+        Ok(LazyHostStorage { device: Some(device), host })
     }
 
     /// The device tensor still backing this storage, if it has not been

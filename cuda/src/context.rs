@@ -499,6 +499,10 @@ impl TractCudaContext {
 }
 
 impl DeviceContext for TractCudaContext {
+    fn eager_readback_bytes(&self) -> usize {
+        128 << 10
+    }
+
     fn synchronize(&self) -> TractResult<()> {
         with_cuda_stream(|stream| stream.synchronize().map_err(|e| e.into()))?;
         if self.trims_pool {

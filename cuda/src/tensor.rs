@@ -448,7 +448,7 @@ mod tests {
     #[test]
     fn slice_of_a_lazy_host_tensor_stays_on_device() -> TractResult<()> {
         crate::with_cuda_stream(|_| {
-            let input = iota(&[4, 6])?;
+            let input = iota(&[4, 1 << 14])?;
             let lazy = LazyHostStorage::new(input.clone().into_device()?)?.into_tensor();
             let sliced = lazy.slice(0, 1, 3)?;
             let storage = sliced
