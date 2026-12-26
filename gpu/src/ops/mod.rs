@@ -40,4 +40,5 @@ pub mod softmax;
 pub mod stft;
 pub mod sum_softmax;
 pub mod tile;
+pub mod toeplitz;
 pub mod topk;
