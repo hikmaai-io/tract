@@ -18,6 +18,7 @@ use crate::kernels::launch_args::TractLaunchArgs;
 use crate::kernels::matmul::quant_act_q8_1::{QUANTIZE_BLOCK_SIZE, QUANTIZE_BLOCK_SIZE_MMQ};
 use crate::kernels::{
     LibraryName, get_cuda_view, get_cuda_view_mut, get_sliced_cuda_view, get_sliced_cuda_view_mut,
+    get_spanning_cuda_view,
 };
 use crate::utils::{get_ggml_q_fact, get_ggml_q8_1_fact};
 
@@ -355,7 +356,7 @@ where
 /// One f16 product per head, `activs[b, h, m, k] * weights[h, n, k]` transposed, times `alpha`, into
 /// `out[h, b * m, n]`. `activs` can be laid out in any way that leaves `k` contiguous; the batch is
 /// one more dispatch per element unless its rows follow one another.
-pub fn dispatch_heads_f16(
+pub(crate) fn dispatch_heads_f16(
     stream: &TractCudaStream,
     activs: &DeviceTensor,
     weights: &DeviceTensor,
@@ -379,6 +380,9 @@ pub fn dispatch_heads_f16(
         ((0..b).map(|ix| activs.window(0, ix..ix + 1)).collect::<TractResult<_>>()?, m)
     };
 
+    let alpha = f16::from_f32(alpha);
+    ensure!(alpha.is_finite(), "Scale exceeds f16");
+    let int = |x: usize| i32::try_from(x).context("Dimension exceeds the i32 of cuBLAS");
     let events = stream.record_profile_events()?;
     let weight_view = get_cuda_view(weights);
     for (ix, part) in parts.iter().enumerate() {
@@ -390,21 +394,21 @@ pub fn dispatch_heads_f16(
             gemm: cublas::GemmConfig {
                 transa: cublas::sys::cublasOperation_t::CUBLAS_OP_T,
                 transb: cublas::sys::cublasOperation_t::CUBLAS_OP_N,
-                m: n as i32,
-                n: rows as i32,
-                k: k as i32,
-                alpha: f16::from_f32(alpha),
-                lda: k as i32,
-                ldb: by_row.max(k as isize) as i32,
+                m: int(n)?,
+                n: int(rows)?,
+                k: int(k)?,
+                alpha,
+                lda: int(k)?,
+                ldb: int(by_row.max(k as isize) as usize)?,
                 beta: f16::from_f32(0.0),
-                ldc: n as i32,
+                ldc: int(n)?,
             },
-            batch_size: h as i32,
+            batch_size: int(h)?,
             stride_a: (n * k) as _,
             stride_b: by_head as _,
             stride_c: (b * m * n) as _,
         };
-        let activ_view = get_cuda_view(part);
+        let activ_view = get_spanning_cuda_view(part)?;
         unsafe {
             stream.cublas().gemm_strided_batched(
                 config,

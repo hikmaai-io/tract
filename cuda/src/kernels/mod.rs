@@ -258,6 +258,18 @@ pub fn get_sliced_cuda_view(
     Ok(buffer.slice(offset..(offset + len)))
 }
 
+/// The bytes from the first element of a plain `t` to its last one, whatever strides lie between.
+pub fn get_spanning_cuda_view(t: &DeviceTensor) -> TractResult<CudaView<'_, u8>> {
+    let axes = || t.shape().iter().zip(t.strides()).filter(|(dim, _)| **dim != 1);
+    ensure!(t.len() > 0 && axes().all(|(_, stride)| *stride >= 0));
+    let last: usize = axes().map(|(dim, stride)| (dim - 1) * *stride as usize).sum();
+    let buffer = t.device_buffer().downcast_ref::<CudaBuffer>().unwrap();
+    let start = t.buffer_offset::<usize>();
+    let end = start + (last + 1) * t.datum_type().size_of();
+    ensure!(end <= buffer.len(), "{t:?} exceeds its buffer");
+    Ok(buffer.slice(start..end))
+}
+
 pub fn get_cuda_view_mut(t: &DeviceTensor) -> CudaViewMut<'_, u8> {
     let size = t.len() * t.datum_type().size_of();
     get_sliced_cuda_view_mut(t, 0, size).unwrap()
