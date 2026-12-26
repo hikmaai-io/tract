@@ -60,6 +60,7 @@ use tract_gpu::rewrite_rules::rms_norm::{
 use tract_gpu::rewrite_rules::scaled_masked_softmax::drop_unit_axes_of_scaled_masked_softmax;
 use tract_gpu::sync::{
     DeviceSync, DeviceSyncKind, sync_inputs_if_required, sync_model_outputs_if_required,
+    wire_index_computation_on_host,
 };
 use tract_gpu::tensor::IntoDevice;
 use tract_transformers::ops::sdpa::Sdpa;
@@ -653,6 +654,9 @@ impl Translate<TypedFact, Box<dyn TypedOp>, TypedFact, Box<dyn TypedOp>> for Cud
         target: &mut TypedModel,
         mapping: &HashMap<OutletId, OutletId>,
     ) -> TractResult<TVec<OutletId>> {
+        if let Some(outlets) = wire_index_computation_on_host(source, node, target, mapping)? {
+            return Ok(outlets);
+        }
         // Special multi-node ops handled first
         let input_facts = source.node_input_facts(node.id)?;
         if let Some(op) = node.op_as::<PrefixMatMul>() {
@@ -984,6 +988,74 @@ mod tests {
             let found = model.into_runnable()?.run(inputs)?;
             found[0].close_enough(&expected[0], Approximation::Exact)?;
         }
+        Ok(())
+    }
+
+    /// The mask an attention reads is one row for all the queries, from the token ids on: positions
+    /// and row are computed on the host, and nothing is broadcast.
+    #[test]
+    fn head_of_an_encoder_broadcasts_no_mask() -> TractResult<()> {
+        use tract_core::ops::array::{CumSum, Gather};
+        use tract_core::ops::cast::cast;
+        use tract_core::ops::logic::{comp_eq, not};
+        use tract_core::ops::math::mul;
+        let (heads, dim) = (2, 64);
+        let mut model = TypedModel::default();
+        let (b, s) = (model.symbols.sym("B"), model.symbols.sym("S"));
+        let ids = model.add_source("ids", i64::fact(dims!(b, s)))?;
+        let mask = model.add_source("mask", i64::fact(dims!(b, s)))?;
+        let zero = model.add_const("zero", tensor2(&[[0i64]]))?;
+        let equal = TypedBinOp(comp_eq(), None);
+        let is_padding = model.wire_node("is_padding", equal, &[ids, zero])?;
+        let is_text = model.wire_node("is_text", not(), &is_padding)?;
+        let counted = model.wire_node("counted", cast(i64::datum_type()), &is_text)?;
+        let positions = model.wire_node(
+            "positions",
+            CumSum { axis: 1, exclusive: false, reverse: false },
+            &counted,
+        )?;
+        let position = model.wire_node("position", mul(), &[positions[0], counted[0]])?[0];
+        let table = |len: usize| -> TractResult<Arc<Tensor>> {
+            let values: Vec<f32> =
+                (0..len * heads * dim).map(|i| (i * 7 % 31) as f32 / 31. - 0.5).collect();
+            let table = Tensor::from_shape(&[len, heads * dim], &values)?;
+            Ok(table.cast_to::<f16>()?.into_owned().into_arc_tensor())
+        };
+        let (words, places) = (table(9)?, table(12)?);
+        let (words, places) =
+            (model.add_const("words", words)?, model.add_const("places", places)?);
+        let word = model.wire_node("word", Gather::new(0), &[words, ids])?[0];
+        let place = model.wire_node("place", Gather::new(0), &[places, position])?[0];
+        let embedded = model.wire_node("embedded", tract_core::ops::math::add(), &[word, place])?;
+        let split =
+            AxisOp::Reshape(2, tvec!((heads * dim).to_dim()), tvec!(heads.to_dim(), dim.to_dim()));
+        let qkv = model.wire_node("heads", split, &embedded)?;
+        let qkv = model.wire_node("by_head", AxisOp::Move(1, 2), &qkv)?[0];
+        let row = model.wire_node("row.1", AxisOp::Add(1), &[mask])?;
+        let row = model.wire_node("row.2", AxisOp::Add(2), &row)?;
+        let shape = dims!(b, 1, s, s).into();
+        let copies = model.wire_node("copies", MultiBroadcastTo { shape }, &row)?;
+        let attended = model.wire_node("attended", cast(bool::datum_type()), &copies)?[0];
+        let scores =
+            [f16::from_f32(0.), f16::NEG_INFINITY].map(|v| tensor0(v).broadcast_into_rank(4));
+        let [kept, masked] = scores;
+        let kept = model.add_const("kept", kept?)?;
+        let masked = model.add_const("masked", masked?)?;
+        let bias = model.wire_node("bias", Iff, &[attended, kept, masked])?[0];
+        let op = Sdpa { scale: None, out_dt: F16, compute_dt: Some(F32), is_causal: false };
+        let output = model.wire_node("sdpa", op, &[qkv, qkv, qkv, bias])?;
+        model.select_output_outlets(&output)?;
+        let inputs = tvec!(
+            tensor2(&[[5i64, 3, 8, 1, 2], [4, 7, 0, 0, 0]]).into_tvalue(),
+            tensor2(&[[1i64, 1, 1, 1, 1], [1, 1, 0, 0, 0]]).into_tvalue(),
+        );
+        let mut model = model.into_decluttered()?;
+        let expected = model.clone().into_runnable()?.run(inputs.clone())?;
+        CudaTransform.transform(&mut model)?;
+        assert!(model.nodes.iter().all(|n| !n.op.name().contains("Broadcast")), "{model}");
+        assert!(model.nodes.iter().any(|n| n.name == "positions" && n.op_is::<CumSum>()));
+        let found = model.into_runnable()?.run(inputs)?;
+        found[0].close_enough(&expected[0], Approximation::Close)?;
         Ok(())
     }
 

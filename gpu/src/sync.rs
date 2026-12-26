@@ -5,7 +5,12 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 use tract_core::internal::*;
+use tract_core::ops::array::CumSum;
+use tract_core::ops::binary::TypedBinOp;
+use tract_core::ops::cast::Cast;
+use tract_core::ops::element_wise::ElementWiseOp;
 use tract_core::ops::konst::Const;
+use tract_core::ops::source::TypedSource;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DeviceSyncKind {
@@ -149,6 +154,51 @@ pub fn sync_inputs_if_required(
             )
         })
         .collect()
+}
+
+/// Wires on the host an elementwise computation, or a cumulative sum, over i64 or i32 values that
+/// are there: positions made from token ids, masks from lengths. These are about as many as the
+/// values a device would have to receive instead, and launching an operator costs more than they do.
+/// Returns `None` for anything else, a mask given as booleans included.
+pub fn wire_index_computation_on_host(
+    source: &TypedModel,
+    node: &TypedNode,
+    target: &mut TypedModel,
+    mapping: &HashMap<OutletId, OutletId>,
+) -> TractResult<Option<TVec<OutletId>>> {
+    let is_elementwise = node.op_is::<TypedBinOp>()
+        || node.op_is::<ElementWiseOp>()
+        || node.op_is::<Cast>()
+        || node.op_is::<CumSum>();
+    rule_if!(is_elementwise && node.outputs.len() == 1);
+    let is_index = |fact: &TypedFact| {
+        fact.is_plain() && matches!(fact.datum_type, DatumType::I64 | DatumType::I32)
+    };
+    let is_index_or_bool = |fact: &TypedFact| is_index(fact) || fact.datum_type.is::<bool>();
+    let output = source.outlet_fact(node.id.into())?;
+    rule_if!(is_index_or_bool(output));
+    let mut computed = false;
+    for input in &node.inputs {
+        let fact = source.outlet_fact(*input)?;
+        rule_if!(fact.is_plain() && is_index_or_bool(fact));
+        if fact.konst.is_none() {
+            let on_host = target.outlet_fact(mapping[input])?.as_device_fact().is_none();
+            let is_given = target.node(mapping[input].node).op_is::<TypedSource>();
+            rule_if!(on_host && (is_index(fact) || !is_given) && fact.shape == output.shape);
+            computed = true;
+        }
+    }
+    rule_if!(computed);
+    let mut inputs = tvec!();
+    for (ix, input) in node.inputs.iter().enumerate() {
+        inputs.push(match &source.outlet_fact(*input)?.konst {
+            Some(konst) => {
+                target.add_const(format!("{}.on_host.{ix}", node.name), konst.clone())?
+            }
+            None => mapping[input],
+        });
+    }
+    target.wire_node(&node.name, node.op.clone(), &inputs).map(Some)
 }
 
 /// Synchronizes one outlet when its fact is on the other side of the device boundary.
