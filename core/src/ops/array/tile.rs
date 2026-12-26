@@ -143,7 +143,7 @@ impl TypedOp for DynTile {
             return TypedModelPatch::replace_single_op(
                 model,
                 node,
-                &node.inputs,
+                &node.inputs[..1],
                 Tile { multipliers },
             )
             .map(Some);
