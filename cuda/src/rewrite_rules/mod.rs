@@ -27,6 +27,7 @@ pub use fuse_silu_mul::fuse_silu_mul;
 pub use fuse_sum_softmax::fuse_sum_softmax;
 pub use fuse_window_into_gemm::fuse_window_into_gemm;
 pub use pad_ggml_q_weights::pad_ggml_q_weights;
+pub use product_bias::add_bias_in_gelu;
 pub use product_bias::add_bias_in_layer_norm;
 pub use relative_bias::fuse_relative_bias;
 pub use untranspose_matmul_output::untranspose_matmul_output;

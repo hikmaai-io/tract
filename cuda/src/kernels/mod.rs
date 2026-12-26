@@ -1,6 +1,7 @@
 #![allow(unused)]
 
 pub mod array;
+pub mod biased_gelu;
 pub mod binary;
 pub mod causal_conv1d_update;
 pub mod conv;

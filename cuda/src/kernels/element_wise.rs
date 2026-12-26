@@ -7,7 +7,7 @@ use crate::context::{TractCudaStream, cuda_context};
 use crate::kernels::launch_args::TractLaunchArgs;
 use crate::kernels::*;
 
-const THREADS_PER_BLOCK: usize = 256;
+pub(crate) const THREADS_PER_BLOCK: usize = 256;
 
 const ALL_OP_NAMES: &[&str] = &[
     "neg",

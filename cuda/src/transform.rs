@@ -242,6 +242,7 @@ impl CudaTransform {
             .rewrite(&(), model)?;
         Rewriter::default()
             .with_rule_for("add_bias_in_layer_norm", rewrite_rules::add_bias_in_layer_norm)
+            .with_rule_for("add_bias_in_gelu", rewrite_rules::add_bias_in_gelu)
             .rewrite(&(), model)?;
         Rewriter::default()
             .with_rule_for("fuse_output_axis_op", tract_gpu::ops::fused_output::fuse_output_axis_op)
@@ -1193,8 +1194,8 @@ mod tests {
         Ok(())
     }
 
-    /// The products of a feed-forward block leave their bias to the norm that reads them, and keep it
-    /// for any other reader.
+    /// The products of a feed-forward block leave their bias to the GELU and to the norm that read
+    /// them, and keep it for any other reader.
     #[test]
     fn readers_of_a_product_add_its_bias() -> TractResult<()> {
         use tract_core::ops::einsum::EinSum;
@@ -1249,6 +1250,8 @@ mod tests {
             let inputs = tvec!(tensor(&[1, seq, 64], 0)?.into_tvalue());
             let expected = model.clone().into_runnable()?.run(inputs.clone())?;
             CudaTransform.transform(&mut model)?;
+            let names = model.nodes.iter().map(|n| n.op.name()).collect::<Vec<_>>();
+            assert_eq!(names.iter().any(|n| n == "CudaBiasedGelu"), !read_twice, "{model}");
             let norm = model.nodes.iter().find(|n| n.op.name() == "CudaLayerNorm").unwrap();
             let offset = norm.op.info()?.iter().any(|info| info.contains("with offset"));
             assert_eq!(offset, !read_twice, "{model}");

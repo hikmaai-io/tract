@@ -1,10 +1,13 @@
 use tract_core::internal::*;
+use tract_core::ops::nn::GeluExact;
 use tract_gpu::ops::change_axes::GpuAxisOp;
+use tract_gpu::ops::element_wise::GpuElementWise;
 use tract_gpu::ops::layer_norm::GpuLayerNorm;
 use tract_gpu::rule_ensure;
 
 use super::weights_by_input::plain_weights;
 use super::weights_by_input::wire_by_input;
+use crate::ops::CudaBiasedGelu;
 use crate::ops::CudaGgmlGemm;
 
 /// A GEMM with a bias, and the axis ops on the way to its one reader.
@@ -96,6 +99,27 @@ pub fn add_bias_in_layer_norm(
     inputs.insert(2, bias);
     let norm = GpuLayerNorm { has_offset: true, ..op.clone() };
     let wire = patch.wire_node(&node.name, norm, &inputs)?;
+    patch.shunt_outside(model, node.id.into(), wire[0])?;
+    Ok(Some(patch))
+}
+
+/// Search pattern => GELU(GEMM(A, W, BIAS) [-> axis ops]), the exact GELU, the GEMM in f16 or bf16
+/// and read by the GELU only. Rewrites to BIASED_GELU(GEMM(A, W), BIAS), for the reason given at
+/// [`add_bias_in_layer_norm`].
+///
+/// Runs along with `add_bias_in_layer_norm`.
+pub fn add_bias_in_gelu(
+    _ctx: &(),
+    model: &TypedModel,
+    node: &TypedNode,
+    _node_name: &str,
+    op: &GpuElementWise,
+) -> TractResult<Option<TypedModelPatch>> {
+    rule_ensure!(op.mini_op.is::<GeluExact>());
+    rule_if_some!(product = BiasedProduct::behind(model, node.inputs[0])?);
+    let mut patch = TypedModelPatch::default();
+    rule_if_some!(inputs = product.wire_apart(model, &mut patch)?);
+    let wire = patch.wire_node(&node.name, CudaBiasedGelu, &inputs)?;
     patch.shunt_outside(model, node.id.into(), wire[0])?;
     Ok(Some(patch))
 }

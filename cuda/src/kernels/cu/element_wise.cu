@@ -257,3 +257,39 @@ static __device__ __forceinline__ void silu_mul(const T *__restrict__ a, const T
 DEFINE_SILU_MUL(f32, float)
 DEFINE_SILU_MUL(f16, __half)
 DEFINE_SILU_MUL(bf16, __nv_bfloat16)
+
+/* out = gelu(x + bias) over packed rows of n elements, k in all, in f32 and rounded once.
+   With `vectorized`, n is a multiple of a 16-byte segment, the tensors are 16-byte aligned and
+   each thread takes one segment; otherwise one element. */
+template <typename T>
+static __device__ __forceinline__ void biased_gelu(const T *x, const T *bias, T *out, int64_t k,
+                                                   int64_t n, int32_t vectorized) {
+    constexpr int VEC = 16 / sizeof(T);
+    const int64_t tid = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t base = vectorized ? tid * VEC : tid;
+    if (base >= k) {
+        return;
+    }
+    const int64_t col = base % n;
+    if (vectorized) {
+        alignas(16) T v[VEC], b[VEC];
+        *reinterpret_cast<uint4 *>(v) = *reinterpret_cast<const uint4 *>(x + base);
+        *reinterpret_cast<uint4 *>(b) = *reinterpret_cast<const uint4 *>(bias + col);
+#pragma unroll
+        for (int j = 0; j < VEC; j++) {
+            v[j] = (T)op_gelu_exact((float)v[j] + (float)b[j]);
+        }
+        *reinterpret_cast<uint4 *>(out + base) = *reinterpret_cast<const uint4 *>(v);
+    } else {
+        out[base] = (T)op_gelu_exact((float)x[base] + (float)bias[col]);
+    }
+}
+
+#define DEFINE_BIASED_GELU(tname, T)                                                               \
+    extern "C" __global__ void biased_gelu_##tname(const T *x, const T *bias, T *out, int64_t k,   \
+                                                   int64_t n, int32_t vectorized) {                \
+        biased_gelu<T>(x, bias, out, k, n, vectorized);                                            \
+    }
+
+DEFINE_BIASED_GELU(f16, __half)
+DEFINE_BIASED_GELU(bf16, __nv_bfloat16)

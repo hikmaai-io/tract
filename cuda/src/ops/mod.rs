@@ -1,3 +1,4 @@
+mod biased_gelu;
 mod conv;
 pub mod flash_attn;
 mod fused_axis_op;
@@ -8,6 +9,7 @@ mod quant_q8_1;
 pub mod relative_bias;
 mod ring_gemm;
 mod silu_mul;
+pub use biased_gelu::CudaBiasedGelu;
 pub use conv::{ConvScratch, CudaConv, wire_cuda_conv};
 pub use flash_attn::CudaFlashAttention;
 pub use flash_attn::Packing;
