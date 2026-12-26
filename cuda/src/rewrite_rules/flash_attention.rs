@@ -147,6 +147,8 @@ impl<'a> Stack<'a> {
     fn new(model: &'a TypedModel, parts: &[&Projection<'a>]) -> TractResult<Option<Stack<'a>>> {
         rule_ensure!(parts.iter().map(|p| p.gemm.id).all_unique());
         let (first, axis_ops) = (parts[0].gemm, &parts[0].axis_ops);
+        rule_if_some!(product = first.op_as::<CudaGgmlGemm>());
+        rule_ensure!(!product.weights_by_input);
         let from = activations(model, first);
         for other in &parts[1..] {
             rule_ensure!(other.gemm.op == first.op && other.axis_ops == *axis_ops);
