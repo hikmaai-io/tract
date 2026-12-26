@@ -25,10 +25,25 @@ fragment relative_scores( x: tensor<scalar>, table: tensor<scalar>, positions: t
     y = tract_core_gather_elements(scores, tract_core_broadcast(unsqueeze(positions, axes = [0]), shape = [2 * B, S, S]), axis = 2) * 0.0625;
 }
 
-# The self attention of a DeBERTa encoder in f16: both relative position scores are added to those
-# of the content, and the scores of the masked keys are overwritten. Positions further apart share
+# The self attention of a DeBERTa encoder: both relative position scores are added to those of the
+# content, and the scores of the masked keys are overwritten.
+fragment attention( y: tensor<scalar>, masked: tensor<logical>, to_keys: tensor<scalar>, to_queries: tensor<scalar>, t_keys: tensor<scalar>, t_queries: tensor<scalar>, w_q: tensor<scalar>, b_q: tensor<scalar>, w_k: tensor<scalar>, b_k: tensor<scalar>, w_v: tensor<scalar>, b_v: tensor<scalar>, w_o: tensor<scalar>, b_o: tensor<scalar> ) -> ( output: tensor<scalar> )
+{
+    q = heads(y, w_q, b_q);
+    k = heads(y, w_k, b_k);
+    v = heads(y, w_v, b_v);
+    content = reshape(matmul(q, k * 0.0625, transposeB = true), axis_start = 0, axis_count = 2, shape = [2 * B]);
+    to_key = relative_scores(q, t_keys, to_keys);
+    to_query = transpose(relative_scores(k, t_queries, to_queries), axes = [0, 2, 1]);
+    scores = reshape(content + (to_key + to_query), axis_start = 0, axis_count = 1, shape = [B, 2]);
+    probabilities = softmax(select(masked, tract_core_cast(-65504.0, to = 'f16'), scores), axes = [3]);
+    merged = reshape(transpose(matmul(probabilities, v), axes = [0, 2, 1, 3]), shape = [0, 0, -1]);
+    output = add(matmul(merged, w_o), b_o);
+}
+
+# Two layers in f16, of which only the first position is read at last. Positions further apart share
 # the table entries, that of the closest being in the middle.
-graph network( x, masked ) -> ( output )
+graph network( x, masked ) -> ( output, first )
 {
     x = tract_core_external(shape = [B, S, 16], datum_type = 'f16');
     masked = tract_core_external(shape = [B, 1, S, S], datum_type = 'bool');
@@ -42,20 +57,12 @@ graph network( x, masked ) -> ( output )
     b_o = tract_core_cast(variable<scalar>(label = 'b_o', shape = [1, 1, 16]), to = 'f16');
     t_keys = tract_core_cast(variable<scalar>(label = 't_keys', shape = [2, 13, 64]), to = 'f16');
     t_queries = tract_core_cast(variable<scalar>(label = 't_queries', shape = [2, 13, 64]), to = 'f16');
-    y = add(x, mul(x, x));
-    q = heads(y, w_q, b_q);
-    k = heads(y, w_k, b_k);
-    v = heads(y, w_v, b_v);
     position = tract_core_range(0, tract_core_shape_of(x)[1], 1);
     distance = unsqueeze(position, axes = [1]) - unsqueeze(position, axes = [0]);
     far = select(abs(distance) <= 4, distance, sign(distance) * integer(5));
     to_keys = max(integer(6) - far, integer(0));
     to_queries = far + integer(6);
-    content = reshape(matmul(q, k * 0.0625, transposeB = true), axis_start = 0, axis_count = 2, shape = [2 * B]);
-    to_key = relative_scores(q, t_keys, to_keys);
-    to_query = transpose(relative_scores(k, t_queries, to_queries), axes = [0, 2, 1]);
-    scores = reshape(content + (to_key + to_query), axis_start = 0, axis_count = 1, shape = [B, 2]);
-    probabilities = softmax(select(masked, tract_core_cast(-65504.0, to = 'f16'), scores), axes = [3]);
-    merged = reshape(transpose(matmul(probabilities, v), axes = [0, 2, 1, 3]), shape = [0, 0, -1]);
-    output = add(matmul(merged, w_o), b_o);
+    output = attention(add(x, mul(x, x)), masked, to_keys, to_queries, t_keys, t_queries, w_q, b_q, w_k, b_k, w_v, b_v, w_o, b_o);
+    last = attention(add(output, x), masked, to_keys, to_queries, t_keys, t_queries, w_q, b_q, w_k, b_k, w_v, b_v, w_o, b_o);
+    first = slice(last, axes = [1], begin = [0], end = [1]);
 }

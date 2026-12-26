@@ -658,38 +658,42 @@ extern "C" __global__ void topk_chunk_keys(const unsigned long long *keys,
     topk_store_chunk(s, out, row, chunk, k, out_len);
 }
 
-// Relative position biases of an attention: for head h, query i and key j, the score of the query
-// at to_keys[len + i - j] plus that of the key at to_queries[len + j - i], or `fill` where `filled`
-// holds. Indices into the tables, of n rows, wrap and default to 0 as in gather above. The scores
-// are [2 * heads, batch * len, rows], those of the queries first, and start at row `first` of the
-// tables. A thread serves every head, as they share the indices.
+// Relative position biases of an attention: for head h, key j and each query i of the `queries` that
+// start at `first_query`, the score of the query at to_keys[len + i - j] plus that of the key at
+// to_queries[len + j - i], or `fill` where `filled` holds. Indices into the tables, of n rows, wrap
+// and default to 0 as in gather above. The scores, [heads, batch * queries, rows] and
+// [heads, batch * len, rows], start at row `first` of the tables. A thread serves every head, as
+// they share the indices.
 static __device__ __forceinline__ const __half *relative_score(const __half *row, int64_t k,
-                                                               int64_t n, int64_t first) {
-    k += k < 0 ? n : 0;
-    return (k < 0 || k >= n) ? nullptr : row + (k - first);
+                                                               int64_t n, int64_t first,
+                                                               int64_t rows) {
+    k += (k < 0 ? n : 0) - first;
+    return (k < 0 || k >= rows) ? nullptr : row + k;
 }
 
 extern "C" __global__ void relative_bias_f16(
-    const __half *scores, const int64_t *to_keys, const int64_t *to_queries, const bool *filled,
-    __half *output, const int32_t batch, const int32_t heads, const int32_t len, const int32_t n,
-    const int32_t first, const int32_t rows, const int64_t filled_b, const int64_t filled_h,
-    const int64_t filled_i, const int64_t filled_j, const float fill) {
+    const __half *query_scores, const __half *key_scores, const int64_t *to_keys,
+    const int64_t *to_queries, const bool *filled, __half *output, const int32_t batch,
+    const int32_t heads, const int32_t queries, const int32_t len, const int32_t first_query,
+    const int32_t n, const int32_t first, const int32_t rows, const int64_t filled_b,
+    const int64_t filled_h, const int64_t filled_i, const int64_t filled_j, const float fill) {
     const int32_t cols = (len + blockDim.x - 1) / blockDim.x;
     const int64_t j = (int64_t)(blockIdx.x % cols) * blockDim.x + threadIdx.x;
     const int64_t i = (int64_t)(blockIdx.x / cols) * blockDim.y + threadIdx.y;
-    if (i >= len || j >= len)
+    if (i >= queries || j >= len)
         return;
-    const int64_t b = blockIdx.y;
-    const int64_t head = (int64_t)batch * len * rows;
-    const __half *query =
-        relative_score(scores + (b * len + i) * rows, to_keys[len + i - j], n, first);
-    const __half *key = relative_score(scores + heads * head + (b * len + j) * rows,
-                                       to_queries[len + j - i], n, first);
+    const int64_t b = blockIdx.y, distance = first_query + i - j;
+    const int64_t query_head = (int64_t)batch * queries * rows;
+    const int64_t key_head = (int64_t)batch * len * rows;
+    const __half *query = relative_score(query_scores + (b * queries + i) * rows,
+                                         to_keys[len + distance], n, first, rows);
+    const __half *key = relative_score(key_scores + (b * len + j) * rows,
+                                       to_queries[len - distance], n, first, rows);
     const bool *masked = filled + b * filled_b + i * filled_i + j * filled_j;
-    __half *dst = output + (b * heads * len + i) * len + j;
+    __half *dst = output + (b * heads * queries + i) * len + j;
     for (int64_t h = 0; h < heads; h++) {
-        const float score = (query ? __half2float(query[h * head]) : 0.0f) +
-                            (key ? __half2float(key[h * head]) : 0.0f);
-        dst[h * len * len] = __float2half(masked[h * filled_h] ? fill : score);
+        const float score = (query ? __half2float(query[h * query_head]) : 0.0f) +
+                            (key ? __half2float(key[h * key_head]) : 0.0f);
+        dst[h * queries * len] = __float2half(masked[h * filled_h] ? fill : score);
     }
 }

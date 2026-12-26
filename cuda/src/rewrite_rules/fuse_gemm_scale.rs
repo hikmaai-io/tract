@@ -5,6 +5,7 @@ use tract_gpu::fact::DeviceTypedFactExt;
 use tract_gpu::ops::binary::GpuBinOp;
 use tract_gpu::ops::change_axes::GpuAxisOp;
 use tract_gpu::ops::gather_elements::GpuGatherElements;
+use tract_gpu::ops::slice::GpuSlice;
 use tract_gpu::rule_ensure;
 use tract_gpu::tensor::DeviceTensorExt;
 
@@ -65,8 +66,8 @@ fn scaled_gemm(
     Ok(Some(gemm))
 }
 
-/// Search pattern => GEMM(A, W) [-> axis ops and gathers] * SCALE, SCALE a constant of one element.
-/// Rewrites to a GEMM with the scale as its alpha, followed by the same operators.
+/// Search pattern => GEMM(A, W) [-> axis ops, slices and gathers] * SCALE, SCALE a constant of one
+/// element. Rewrites to a GEMM with the scale as its alpha, followed by the same operators.
 ///
 /// Runs before `fuse_gemm_bias`, which can then add a bias to the scaled product.
 pub fn fuse_gemm_output_scale(
@@ -82,7 +83,10 @@ pub fn fuse_gemm_output_scale(
         let prev = model.node(wire.node);
         rule_ensure!(prev.outputs.len() == 1 && prev.outputs[0].successors.len() == 1);
         rule_ensure!(!model.output_outlets()?.contains(&wire));
-        if !prev.op_is::<GpuAxisOp>() && !prev.op_is::<GpuGatherElements>() {
+        let keeps_values = prev.op_is::<GpuAxisOp>()
+            || prev.op_is::<GpuSlice>()
+            || prev.op_is::<GpuGatherElements>();
+        if !keeps_values {
             break prev;
         }
         between.push(prev);

@@ -4,8 +4,8 @@ use std::ops::Range;
 use tract_core::internal::*;
 use tract_gpu::tensor::DeviceTensorExt;
 
-/// Relative position biases of an attention, `[B, H, S, S]`, ready to be its mask: for head `h`,
-/// query `i` and key `j`, `scale` times
+/// Relative position biases of an attention, `[B, H, R, S]`, ready to be its mask: for head `h`, key
+/// `j` and `i` among the `R` `queries`, or all of the `S` positions, `scale` times
 /// `Q[h, i] . tables[h, to_keys[S + i - j]] + K[h, j] . tables[H + h, to_queries[S + j - i]]`, or
 /// `fill` where `filled` holds.
 ///
@@ -19,6 +19,7 @@ pub struct CudaRelativeBias {
     pub scale: f32,
     pub fill: f32,
     pub packed: bool,
+    pub queries: Option<(TDim, TDim)>,
 }
 impl Eq for CudaRelativeBias {}
 
@@ -28,30 +29,27 @@ impl CudaRelativeBias {
         if self.packed { 1 } else { 2 }
     }
 
-    fn output_shape<D: DimLike>(&self, qk: &[D], tables: &[D]) -> TractResult<TVec<D>> {
+    fn output_shape<D: DimLike>(&self, qk: &[D], tables: &[D], rows: D) -> TractResult<TVec<D>> {
         ensure!(qk.len() == 4 && tables.len() == 3);
         let heads = tables[0].to_usize()?;
         ensure!(heads.is_multiple_of(2), "One table per head for the keys, one for the queries");
         let heads = heads / 2;
         ensure!(qk[1] == D::from(if self.packed { 3 * heads } else { heads }));
         ensure!(qk[3] == tables[2]);
-        Ok(tvec!(qk[0].clone(), heads.into(), qk[2].clone(), qk[2].clone()))
+        Ok(tvec!(qk[0].clone(), heads.into(), rows, qk[2].clone()))
     }
 }
 
 /// The rows of a table of `n` between the first and the last that `indices` read, at least one.
-fn rows_read(indices: &[TValue], n: usize) -> TractResult<Range<usize>> {
-    let (mut first, mut last) = (n as i64, 0);
-    for indices in indices {
-        let indices = indices.try_as_plain_ram()?;
-        for &index in indices.as_slice::<i64>()?.iter().skip(1) {
-            let row = if index < 0 { index + n as i64 } else { index };
-            if (0..n as i64).contains(&row) {
-                (first, last) = (first.min(row), last.max(row));
-            }
+fn rows_read(indices: [&[i64]; 2], n: usize) -> Range<usize> {
+    let (mut first, mut last) = (n as i64, -1);
+    for index in indices.into_iter().flatten() {
+        let row = if *index < 0 { index + n as i64 } else { *index };
+        if (0..n as i64).contains(&row) {
+            (first, last) = (first.min(row), last.max(row));
         }
     }
-    Ok(if first <= last { first as usize..last as usize + 1 } else { 0..n.min(1) })
+    if first <= last { first as usize..last as usize + 1 } else { 0..n.min(1) }
 }
 
 impl Op for CudaRelativeBias {
@@ -60,7 +58,10 @@ impl Op for CudaRelativeBias {
     }
 
     fn info(&self) -> TractResult<Vec<String>> {
-        Ok(vec![format!("scale: {}, fill: {}, packed: {}", self.scale, self.fill, self.packed)])
+        let mut info =
+            vec![format!("scale: {}, fill: {}, packed: {}", self.scale, self.fill, self.packed)];
+        info.extend(self.queries.iter().map(|(start, end)| format!("queries: {start}..{end}")));
+        Ok(info)
     }
 
     op_as_typed_op!();
@@ -76,19 +77,38 @@ impl EvalOp for CudaRelativeBias {
             inputs.iter().map(|i| i.to_device_tensor()).collect::<TractResult<TVec<_>>>()?;
         let (qk, others) = inputs.split_at(self.qk_inputs());
         let &[tables, to_keys, to_queries, filled] = others else { unreachable!() };
-        let shape = self.output_shape(qk[0].shape(), tables.shape())?;
+        let len = qk[0].shape()[2];
+        let queries = match &self.queries {
+            Some((start, end)) => {
+                start.eval_to_i64(ctx.symbols)? as usize..end.eval_to_i64(ctx.symbols)? as usize
+            }
+            None => 0..len,
+        };
+        ensure!(queries.start <= queries.end && queries.end <= len);
+        let shape = self.output_shape(qk[0].shape(), tables.shape(), queries.len())?;
         let output =
             tract_gpu::turn_handler::make_tensor_for_node(ctx, qk[0].datum_type(), &shape)?;
         if output.len() > 0 {
-            let rows = rows_read(indices, tables.shape()[1])?;
-            let qk = match qk {
-                [qkv] => tvec!(qkv.window(1, 0..2 * shape[1])?),
-                _ => qk.iter().map(|&t| t.clone()).collect(),
+            let indices = [indices[0].try_as_plain_ram()?, indices[1].try_as_plain_ram()?];
+            let [by_query, by_key] = [indices[0].as_slice::<i64>()?, indices[1].as_slice::<i64>()?];
+            ensure!(by_query.len() == 2 * len && by_key.len() == 2 * len);
+            let by_query = &by_query[queries.start + 1..len + queries.end];
+            let by_key = &by_key[len + 1 - queries.end..2 * len - queries.start];
+            let rows = rows_read([by_query, by_key], tables.shape()[1]);
+            let heads = shape[1];
+            let qk = match (qk, &self.queries) {
+                ([qkv], None) => tvec!(qkv.window(1, 0..2 * heads)?),
+                ([qkv], Some(_)) => tvec!(
+                    qkv.window(1, 0..heads)?.window(2, queries.clone())?,
+                    qkv.window(1, heads..2 * heads)?
+                ),
+                (qk, _) => tvec!(qk[0].window(2, queries.clone())?, qk[1].clone()),
             };
             crate::with_cuda_stream(|stream| {
                 dispatch_relative_bias(
                     stream,
                     &qk,
+                    queries.start,
                     tables,
                     [to_keys, to_queries],
                     rows,
@@ -109,10 +129,31 @@ impl TypedOp for CudaRelativeBias {
         let (inputs, indices) = inputs.split_at(self.qk_inputs() + 4);
         ensure!(indices.iter().all(|i| i.datum_type == i64::datum_type()));
         tract_gpu::utils::facts_to_device_facts(inputs, |facts| {
-            let shape = self.output_shape(&facts[0].shape, &facts[self.qk_inputs()].shape)?;
+            let qk = &facts[0].shape;
+            let rows = match &self.queries {
+                Some((start, end)) => end.clone() - start,
+                None => qk[2].clone(),
+            };
+            let shape = self.output_shape(qk, &facts[self.qk_inputs()].shape, rows)?;
             Ok(tvec!(facts[0].datum_type.fact(shape)))
         })
         .with_context(|| format!("Error while computing facts for {:?}", self.name()))
+    }
+
+    fn set_symbols(
+        &self,
+        _source: &TypedModel,
+        node: &TypedNode,
+        target: &mut TypedModel,
+        mapping: &HashMap<OutletId, OutletId>,
+        subs: &HashMap<Symbol, TDim>,
+    ) -> TractResult<TVec<OutletId>> {
+        let queries = match &self.queries {
+            Some((start, end)) => Some((start.substitute_all(subs)?, end.substitute_all(subs)?)),
+            None => None,
+        };
+        let inputs: TVec<_> = node.inputs.iter().map(|input| mapping[input]).collect();
+        target.wire_node(&node.name, Self { queries, ..self.clone() }, &inputs)
     }
 
     as_op!();
@@ -124,7 +165,7 @@ mod tests {
     use tract_gpu::tensor::IntoDevice;
 
     /// Q and K in every layout the biases take: apart or packed with V, each head on its own or
-    /// inside the sequence axis.
+    /// inside the sequence axis; for all the queries or some.
     #[test]
     fn biases_from_every_layout() -> TractResult<()> {
         crate::with_cuda_stream(|_| {
@@ -145,6 +186,8 @@ mod tests {
                 };
                 let (to_keys, to_queries) = (index(3), index(5));
                 let filled: Vec<bool> = (0..b * s * s).map(|i| i % 6 == 5).collect();
+                let filled = Tensor::from_shape(&[b, 1, s, s], &filled)?;
+                let is_filled = filled.to_plain_array_view::<bool>()?;
 
                 let (x, t) =
                     (qkv.to_plain_array_view::<f16>()?, tables.to_plain_array_view::<f16>()?);
@@ -159,7 +202,7 @@ mod tests {
                 };
                 let expected =
                     tract_ndarray::Array4::from_shape_fn((b, h, s, s), |(b, h_, i, j)| {
-                        f16::from_f32(if filled[(b * s + i) * s + j] {
+                        f16::from_f32(if is_filled[[b, 0, i, j]] {
                             fill
                         } else {
                             score(b, h_, i, h_, to_keys[s + i - j])
@@ -184,21 +227,25 @@ mod tests {
                     (true, tvec!(device(qkv.clone())?)),
                     (true, tvec!(sequence_major(qkv.clone())?)),
                 ] {
-                    let mut inputs = qk;
-                    inputs.push(device(tables.clone())?);
-                    let indices = [tensor1(&to_keys), tensor1(&to_queries)];
-                    for indices in &indices {
-                        inputs.push(device(indices.clone())?);
+                    for (start, end) in [(0, s), (0, 1), (s / 2, s)] {
+                        let mut inputs = qk.clone();
+                        inputs.push(device(tables.clone())?);
+                        let indices = [tensor1(&to_keys), tensor1(&to_queries)];
+                        for indices in &indices {
+                            inputs.push(device(indices.clone())?);
+                        }
+                        inputs.push(device(filled.slice(2, start, end)?)?);
+                        inputs.extend(indices.map(|indices| indices.into_tvalue()));
+                        let queries =
+                            Some((start.to_dim(), end.to_dim())).filter(|_| end - start < s);
+                        let op = CudaRelativeBias::new(scale, fill, packed, queries);
+                        let output = op.eval(&EvalContext::out_of_plan(), inputs)?;
+                        output[0]
+                            .to_device_tensor()?
+                            .to_host()?
+                            .close_enough(&expected.slice(2, start, end)?, Approximation::Close)
+                            .with_context(|| format!("{:?}, {op:?}", expected.shape()))?;
                     }
-                    inputs.push(device(Tensor::from_shape(&[b, 1, s, s], &filled)?)?);
-                    inputs.extend(indices.map(|indices| indices.into_tvalue()));
-                    let output = CudaRelativeBias::new(scale, fill, packed)
-                        .eval(&EvalContext::out_of_plan(), inputs)?;
-                    output[0]
-                        .to_device_tensor()?
-                        .to_host()?
-                        .close_enough(&expected, Approximation::Close)
-                        .with_context(|| format!("{:?}, packed: {packed}", expected.shape()))?;
                 }
             }
             Ok(())

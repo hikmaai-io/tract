@@ -1,10 +1,11 @@
 use tract_core::internal::*;
-use tract_core::ops::array::Toeplitz;
+use tract_core::ops::array::{Slice, Toeplitz};
 use tract_core::ops::konst::Const;
 use tract_gpu::fact::DeviceTypedFactExt;
 use tract_gpu::ops::change_axes::GpuAxisOp;
 use tract_gpu::ops::gather_elements::GpuGatherElements;
 use tract_gpu::ops::iff::GpuIff;
+use tract_gpu::ops::slice::GpuSlice;
 use tract_gpu::ops::tile::GpuTile;
 use tract_gpu::ops::toeplitz::GpuToeplitz;
 use tract_gpu::rule_ensure;
@@ -23,34 +24,59 @@ struct RelativeScores<'a> {
     table: &'a DeviceTensor,
     indices: OutletId,
     scale: f32,
-    /// Strides of the scores once they have the shape of the biases.
+    /// Strides of the scores once they have the shape of the biases, and where these start.
     strides: TVec<TDim>,
+    offset: TDim,
 }
 
-/// The wire before the axis ops that lead to `outlet`, and these ops. Each is read once.
-fn before_axis_ops(
+/// An operator that picks or relabels elements a strided view can reach.
+#[derive(Clone, Copy)]
+enum ViewOp<'a> {
+    Axis(&'a AxisOp),
+    Slice(&'a Slice),
+}
+
+/// The wire before the axis ops and slices that lead to `outlet`, and these ops. Each is read once.
+fn before_view_ops(
     model: &TypedModel,
     mut outlet: OutletId,
-) -> TractResult<(OutletId, TVec<&AxisOp>)> {
-    let mut axis_ops = tvec!();
-    while let Some(node) = only_read_here(model, outlet)?
-        && let Some(axis_op) = node.op_as::<GpuAxisOp>()
-    {
-        axis_ops.insert(0, &axis_op.inner);
+) -> TractResult<(OutletId, TVec<ViewOp<'_>>)> {
+    let mut ops = tvec!();
+    while let Some(node) = only_read_here(model, outlet)? {
+        if let Some(axis_op) = node.op_as::<GpuAxisOp>() {
+            ops.insert(0, ViewOp::Axis(&axis_op.inner));
+        } else if let Some(slice) = node.op_as::<GpuSlice>() {
+            ops.insert(0, ViewOp::Slice(&slice.inner));
+        } else {
+            break;
+        }
         outlet = node.inputs[0];
     }
-    Ok((outlet, axis_ops))
+    Ok((outlet, ops))
 }
 
-/// Shape and strides, in elements, a contiguous tensor of shape `shape` has after `axis_ops`, or
+fn is_reshape(op: &AxisOp) -> bool {
+    !matches!(op, AxisOp::Move(..))
+}
+
+/// Shape, strides and offset, in elements, a contiguous tensor of shape `shape` has after `ops`, or
 /// `None` if a copy is needed.
-fn laid_out(shape: &[TDim], axis_ops: &[&AxisOp]) -> Option<(TVec<TDim>, TVec<TDim>)> {
+fn laid_out(shape: &[TDim], ops: &[ViewOp]) -> Option<(TVec<TDim>, TVec<TDim>, TDim)> {
     fn contiguous(shape: &[TDim], step: &TDim) -> TVec<TDim> {
         (1..=shape.len()).map(|ax| step.clone() * shape[ax..].iter().product::<TDim>()).collect()
     }
     let mut shape: TVec<TDim> = shape.into();
     let mut strides = contiguous(&shape, &1.to_dim());
-    for op in axis_ops {
+    let mut offset = 0.to_dim();
+    for op in ops {
+        let op = match op {
+            ViewOp::Slice(slice) => {
+                shape[slice.axis] = slice.end.clone() - &slice.start;
+                offset += slice.start.clone() * &strides[slice.axis];
+                continue;
+            }
+            ViewOp::Axis(op) => op,
+        };
         match op {
             AxisOp::Add(axis) => {
                 shape.insert(*axis, 1.to_dim());
@@ -67,8 +93,15 @@ fn laid_out(shape: &[TDim], axis_ops: &[&AxisOp]) -> Option<(TVec<TDim>, TVec<TD
             }
             AxisOp::Reshape(at, from, to) => {
                 let range = *at..at + from.len();
-                let step = strides[range.clone()].last()?.clone();
-                if strides[range.clone()] != contiguous(from, &step)[..] {
+                // The stride of a unit axis is meaningless.
+                let (dims, steps): (TVec<TDim>, TVec<TDim>) = from
+                    .iter()
+                    .zip(&strides[range.clone()])
+                    .filter(|(dim, _)| !dim.is_one())
+                    .map(|(dim, step)| (dim.clone(), step.clone()))
+                    .unzip();
+                let step = steps.last().cloned().unwrap_or(1.to_dim());
+                if steps != contiguous(&dims, &step) {
                     return None;
                 }
                 shape = [&shape[..*at], to, &shape[range.end..]].concat().into();
@@ -78,7 +111,7 @@ fn laid_out(shape: &[TDim], axis_ops: &[&AxisOp]) -> Option<(TVec<TDim>, TVec<TD
             }
         }
     }
-    Some((shape, strides))
+    Some((shape, strides, offset))
 }
 
 /// Taps the values by distance, on the device then on the host, of the `[len, len]` indices at
@@ -128,23 +161,24 @@ fn values_by_distance(matrix: &Tensor, len: usize) -> TractResult<Option<Tensor>
     Ok(Some(values))
 }
 
-/// Matches the `RelativeScores` that `outlet` reads, and that end up with the shape `biases`.
+/// Matches the `RelativeScores` that `outlet` reads, and that end up with the shape `biases`,
+/// `[B, H, R, S]`.
 fn relative_scores<'a>(
     model: &'a TypedModel,
     outlet: OutletId,
-    to_biases: &[&AxisOp],
+    to_biases: &[ViewOp],
     biases: &[TDim],
 ) -> TractResult<Option<RelativeScores<'a>>> {
     let shape = |outlet: OutletId| Ok::<_, TractError>(&model.outlet_fact(outlet)?.shape);
-    let (outlet, mut axis_ops) = before_axis_ops(model, outlet)?;
+    let (outlet, mut view_ops) = before_view_ops(model, outlet)?;
     rule_if_some!(gather = only_read_here(model, outlet)?);
     rule_if_some!(op = gather.op_as::<GpuGatherElements>());
     rule_ensure!(op.out_axis_ops.is_empty());
-    axis_ops.extend_from_slice(to_biases);
-    rule_if_some!((laid_shape, strides) = laid_out(shape(gather.id.into())?, &axis_ops));
+    view_ops.extend_from_slice(to_biases);
+    rule_if_some!((laid_shape, strides, offset) = laid_out(shape(gather.id.into())?, &view_ops));
     rule_ensure!(laid_shape[..] == *biases);
 
-    let len = &biases[2];
+    let len = &biases[3];
     let indices = gather.inputs[1];
     let index_shape = shape(indices)?;
     let rank = index_shape.rank();
@@ -152,20 +186,24 @@ fn relative_scores<'a>(
     rule_ensure!(index_shape[..rank - 2].iter().all(|d| d.is_one()));
     rule_ensure!(&index_shape[rank - 2] == len && &index_shape[rank - 1] == len);
 
-    let (scores, axis_ops) = before_axis_ops(model, gather.inputs[0])?;
-    rule_ensure!(!axis_ops.iter().any(|op| matches!(op, AxisOp::Move(..))));
+    let (scores, view_ops) = before_view_ops(model, gather.inputs[0])?;
+    rule_ensure!(view_ops.iter().all(|op| matches!(op, ViewOp::Axis(op) if is_reshape(op))));
     rule_if_some!(gemm = only_read_here(model, scores)?);
     rule_if_some!(product = gemm.op_as::<CudaGgmlGemm>());
     rule_ensure!(gemm.inputs.len() == 2);
     let activs = gemm.inputs[0];
     let activ_shape = shape(activs)?;
     rule_ensure!(model.outlet_fact(activs)?.as_device_fact().is_some());
-    rule_ensure!(activ_shape.rank() == 4 && activ_shape[..3] == biases[..3]);
+    rule_ensure!(activ_shape.rank() == 4 && activ_shape[..2] == biases[..2]);
+    rule_ensure!(&activ_shape[2] == len);
     let weight_shape = shape(gemm.inputs[1])?;
     rule_ensure!(weight_shape.rank() == 4 && weight_shape[..2] == biases[..2]);
 
-    let (mut table, axis_ops) = before_axis_ops(model, gemm.inputs[1])?;
-    rule_ensure!(!axis_ops.iter().any(|op| matches!(op, AxisOp::Move(..))));
+    let mut table = gemm.inputs[1];
+    while let Some(axis_op) = model.node(table.node).op_as::<GpuAxisOp>() {
+        rule_ensure!(is_reshape(&axis_op.inner));
+        table = model.node(table.node).inputs[0];
+    }
     if let Some(tile) = model.node(table.node).op_as::<GpuTile>() {
         rule_if_some!((by_batch, others) = tile.multipliers.split_first());
         rule_ensure!(by_batch == &biases[0] && others.iter().all(|m| m.is_one()));
@@ -179,14 +217,14 @@ fn relative_scores<'a>(
     let per_head = [&biases[1], &weight_shape[2], &weight_shape[3]];
     rule_ensure!(table.rank() == 3);
     rule_ensure!(table.shape().iter().zip(per_head).all(|(t, d)| &t.to_dim() == d));
-    Ok(Some(RelativeScores { activs, table, indices, scale: product.alpha(), strides }))
+    Ok(Some(RelativeScores { activs, table, indices, scale: product.alpha(), strides, offset }))
 }
 
 /// Search pattern => IFF(MASK, FILL, ADD(A, MOVE(B))) where A and B are GATHER_ELEMENTS(GEMM(X,
 /// table), indices), X being Q for A and K for B: the biases of an attention with relative
-/// positions, as in DeBERTa. Rewrites to one operator.
+/// positions, as in DeBERTa, for all the queries or a slice of them. Rewrites to one operator.
 ///
-/// Runs on the output of `index_by_distance`, `fuse_gemm_input_scale` and
+/// Runs on the output of `index_by_distance`, `fuse_gemm_output_scale` and
 /// `read_indices_before_broadcast`, before the axis-op fusions.
 pub fn fuse_relative_bias(
     _ctx: &(),
@@ -198,27 +236,32 @@ pub fn fuse_relative_bias(
     rule_if_some!(fact = model.outlet_fact(node.id.into())?.as_device_fact());
     rule_ensure!(fact.datum_type == f16::datum_type() && fact.rank() == 4);
     let shape = &fact.shape;
-    rule_ensure!(shape[2] == shape[3] && shape[1].to_usize().is_ok());
+    rule_ensure!(shape[1].to_usize().is_ok());
     rule_ensure!(model.outlet_fact(node.inputs[0])?.shape.rank() == 4);
     rule_if_some!(fill = fill_value(model, node.inputs[1])?);
 
-    let (sum, axis_ops) = before_axis_ops(model, node.inputs[2])?;
+    let (sum, view_ops) = before_view_ops(model, node.inputs[2])?;
     rule_if_some!(sum = addition(model, sum, fact.datum_type)?);
     let mut sides = tvec!();
     for input in &sum.inputs {
-        rule_if_some!(scores = relative_scores(model, *input, &axis_ops, shape)?);
+        rule_if_some!(scores = relative_scores(model, *input, &view_ops, shape)?);
         sides.push(scores);
     }
-    let rows = shape[3].clone();
-    let is_by_query = |s: &RelativeScores| s.strides[2] == rows && s.strides[3].is_one();
-    let is_by_key = |s: &RelativeScores| s.strides[3] == rows && s.strides[2].is_one();
+    let len = shape[3].clone();
+    // The stride of a single query is meaningless.
+    let steps = |s: &RelativeScores, by_row: &TDim, by_key: &TDim| {
+        (shape[2].is_one() || &s.strides[2] == by_row) && &s.strides[3] == by_key
+    };
+    let is_by_query = |s: &RelativeScores| steps(s, &len, &1.to_dim());
+    let is_by_key = |s: &RelativeScores| steps(s, &1.to_dim(), &len);
     if !is_by_query(&sides[0]) {
         sides.swap(0, 1);
     }
     let (queries, keys) = (&sides[0], &sides[1]);
     rule_ensure!(is_by_query(queries) && is_by_key(keys));
     rule_ensure!(queries.strides[..2] == keys.strides[..2]);
-    rule_ensure!(queries.strides[1] == rows.clone() * &rows);
+    rule_ensure!(queries.strides[1] == len.clone() * &len);
+    rule_ensure!(queries.offset == keys.offset.clone() * &len);
     rule_ensure!(queries.scale == keys.scale && queries.table.shape() == keys.table.shape());
 
     let mut patch = TypedModelPatch::default();
@@ -227,13 +270,15 @@ pub fn fuse_relative_bias(
     inputs.push(patch.wire_node(format!("{node_name}.tables"), tables, &[])?[0]);
     let mut tap = |name: &str, side: &RelativeScores| {
         let name = format!("{node_name}.{name}");
-        tap_by_distance(model, &mut patch, &name, side.indices, &rows)
+        tap_by_distance(model, &mut patch, &name, side.indices, &len)
     };
     rule_if_some!(to_keys = tap("to_keys", queries)?);
     rule_if_some!(to_queries = tap("to_queries", keys)?);
     let filled = patch.tap_model(model, node.inputs[0])?;
     inputs.extend([to_keys[0], to_queries[0], filled, to_keys[1], to_queries[1]]);
-    let op = CudaRelativeBias::new(queries.scale, fill.cast_to_scalar::<f32>()?, false);
+    let start = keys.offset.clone();
+    let rows = Some((start.clone(), start + &shape[2])).filter(|_| shape[2] != len);
+    let op = CudaRelativeBias::new(queries.scale, fill.cast_to_scalar::<f32>()?, false, rows);
     let output = patch.wire_node(node_name, op, &inputs)?;
     patch.shunt_outside(model, node.id.into(), output[0])?;
     Ok(Some(patch))
