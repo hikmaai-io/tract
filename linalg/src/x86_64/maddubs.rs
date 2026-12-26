@@ -1,3 +1,5 @@
+use std::arch::x86_64::*;
+
 use tract_data::internal::*;
 
 use crate::WeightType;
@@ -10,22 +12,34 @@ use crate::frame::pack::pack_k_groups;
 
 const R: usize = 8;
 
-/// The sum of two pairs, one of this block and one of the next, fits.
-const JOINED: u8 = 0;
-/// A pair fits.
-const ALONE: u8 = 1;
-/// A pair may not fit.
-const WIDE: u8 = 2;
+/// The most that the positive values of a pair, and the negative ones, can sum to over a group:
+/// 255 * 128 fits in an i16.
+const BOUND: u8 = 128;
+/// The most blocks in a group.
+const GROUP: usize = 3;
+/// How many groups wait at once for a block that fits them.
+const OPEN: usize = 8;
+/// The bytes of a block, 4 K for each row, and of the matching one in a panel of the other operand.
+const BLOCK: usize = R * 4;
 
-/// Panels of 8 i8 rows for VPMADDUBSW, which multiplies them by u8 values and sums the products by
-/// pairs in i16.
+/// Panels of 8 i8 rows for VPMADDUBSW, which multiplies u8 values by i8 ones and sums the products
+/// by pairs in i16. The other operand is offset by 128, as u8.
 ///
-/// Each panel has the layout of [`PackedI8K4`](crate::pack::PackedI8K4), blocks of 4 K for each of
-/// its rows, followed by:
-/// * 8 i32, for each row 128 times the sum of its values: what packing the other operand offset by
-///   128, as u8, adds to the products,
-/// * a byte per block, that says which sums of products fit in an i16 whatever the u8 values are:
-///   [`JOINED`], [`ALONE`] or [`WIDE`],
+/// The blocks of each panel, 4 K for each of its rows, are not in the order of K but by groups whose
+/// products can be summed in i16, whatever the other operand is: groups of 3 blocks, of 2, then
+/// single blocks, then turned ones, where a pair of products may not even fit alone.
+///
+/// The products of a turned block are the ones of the magnitudes of its values by the i8 values of
+/// the other operand, whose bits are flipped where the value is negative. A pair of these products
+/// always fits, from -128 * 256 to 127 * 256. As `!b == -b - 1`, they lack the magnitude of each
+/// negative value.
+///
+/// The blocks are followed by:
+/// * 8 i32, for each row what to subtract from the sum of the products: 128 times its values that
+///   are not in turned blocks, minus the magnitudes of the negative ones that are,
+/// * 4 u32, the number of groups of each sort,
+/// * a u32 per block, the offset in bytes of the block of the same K in a panel of the other
+///   operand, [`PackedI8K4`](crate::pack::PackedI8K4) of 8 columns,
 /// * zeros up to a multiple of 32 bytes.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct PackedI8K4Maddubs;
@@ -36,7 +50,7 @@ impl PackedI8K4Maddubs {
     }
 
     pub fn single_panel_len(&self, k: usize) -> usize {
-        (self.values_len(k) + R * 4 + k.div_ceil(4)).next_multiple_of(32)
+        (self.values_len(k) + R * 4 + 4 * 4 + k.div_ceil(4) * 4).next_multiple_of(32)
     }
 
     pub fn pack_view(
@@ -46,25 +60,16 @@ impl PackedI8K4Maddubs {
         mn_axis: usize,
     ) -> TractResult<Box<dyn MMMInputValue>> {
         ensure!(k_axis != mn_axis, "k_axis and mn_axis must differ (both are {k_axis})");
+        ensure!(is_x86_feature_detected!("avx2"), "{self} needs AVX2");
         let k = t.shape()[k_axis];
         let mn = t.shape()[mn_axis];
+        ensure!(u32::try_from(self.values_len(k)).is_ok(), "k is too large ({k})");
         let panel_bytes = self.single_panel_len(k);
         let len = mn.div_ceil(R) * panel_bytes;
         let mut blob = unsafe { Blob::new_for_size_and_align(len, 32) };
         pack_k_groups::<4>(t, k_axis, mn_axis, R, panel_bytes, blob.as_bytes_mut(), |panel| {
             let (values, rest) = panel.split_at_mut(self.values_len(k));
-            let (biases, kinds) = rest.split_at_mut(R * 4);
-            kinds.fill(0);
-            let kinds = &mut kinds[..k.div_ceil(4)];
-            let sums = if is_x86_feature_detected!("avx2") {
-                unsafe { classify_blocks_avx2(values, kinds) }
-            } else {
-                classify_blocks(values, kinds)
-            };
-            join_if_worth(kinds);
-            for (bias, sum) in biases.chunks_exact_mut(4).zip(sums) {
-                bias.copy_from_slice(&sum.wrapping_mul(128).to_ne_bytes());
-            }
+            unsafe { group_blocks(values, rest) }
         })?;
         Ok(Box::new(EagerPackedInput {
             fact: PackedExoticFact { format: Box::new(self.clone()), mn: mn.to_dim(), k },
@@ -75,75 +80,116 @@ impl PackedI8K4Maddubs {
     }
 }
 
-/// The most that the positive values of a pair, and the negative ones, can sum to: 255 * 128 fits
-/// in an i16.
-const BOUND: i16 = 128;
-
-/// Sets the kind of each block of `values`. Returns the sums of the rows.
-#[target_feature(enable = "avx2")]
-fn classify_blocks_avx2(values: &[u8], kinds: &mut [u8]) -> [i32; R] {
-    use std::arch::x86_64::*;
-    let (zero, one, bound) =
-        (_mm256_setzero_si256(), _mm256_set1_epi8(1), _mm256_set1_epi16(BOUND));
-    let over = |positive, negative| {
-        let over = _mm256_cmpgt_epi16(_mm256_max_epi16(positive, negative), bound);
-        _mm256_testz_si256(over, over) == 0
-    };
-    let mut sums = zero;
-    let mut next = (_mm256_set1_epi16(BOUND + 1), zero);
-    for (block, kind) in values.as_chunks::<{ R * 4 }>().0.iter().zip(kinds).rev() {
-        let block = unsafe { _mm256_loadu_si256(block.as_ptr() as *const __m256i) };
-        let positive = _mm256_maddubs_epi16(_mm256_max_epi8(block, zero), one);
-        let negative = _mm256_maddubs_epi16(_mm256_abs_epi8(_mm256_min_epi8(block, zero)), one);
-        *kind = if over(positive, negative) {
-            WIDE
-        } else if over(_mm256_add_epi16(positive, next.0), _mm256_add_epi16(negative, next.1)) {
-            ALONE
-        } else {
-            JOINED
-        };
-        next = (positive, negative);
-        let pairs = _mm256_sub_epi16(positive, negative);
-        sums = _mm256_add_epi32(sums, _mm256_madd_epi16(pairs, _mm256_set1_epi16(1)));
-    }
-    unsafe { std::mem::transmute(sums) }
+/// The blocks of a panel by sort: groups of 3, groups of 2, single ones, and turned ones.
+struct Sorts {
+    blocks: Vec<u32>,
+    capacity: usize,
+    lens: [usize; 4],
 }
 
-fn classify_blocks(values: &[u8], kinds: &mut [u8]) -> [i32; R] {
-    let mut sums = [0i32; R];
-    let mut next = ([BOUND + 1; R * 2], [0; R * 2]);
-    for (block, kind) in values.as_chunks::<{ R * 4 }>().0.iter().zip(kinds).rev() {
-        let pairs = |of: fn(i16) -> i16| -> [i16; R * 2] {
-            std::array::from_fn(|i| {
-                of(block[2 * i] as i8 as i16) + of(block[2 * i + 1] as i8 as i16)
-            })
-        };
-        let (positive, negative) = (pairs(|v| v.max(0)), pairs(|v| -v.min(0)));
-        let over = |i: usize, next: &([i16; R * 2], [i16; R * 2])| {
-            (positive[i] + next.0[i]).max(negative[i] + next.1[i]) > BOUND
-        };
-        *kind = if (0..R * 2).any(|i| over(i, &([0; R * 2], [0; R * 2]))) {
-            WIDE
-        } else if (0..R * 2).any(|i| over(i, &next)) {
-            ALONE
-        } else {
-            JOINED
-        };
-        next = (positive, negative);
-        for i in 0..R * 2 {
-            sums[i / 2] = sums[i / 2].wrapping_add((positive[i] - negative[i]) as i32);
+impl Sorts {
+    fn push(&mut self, sort: usize, blocks: &[u32]) {
+        let end = sort * self.capacity + self.lens[sort];
+        self.blocks[end..][..blocks.len()].copy_from_slice(blocks);
+        self.lens[sort] += blocks.len();
+    }
+
+    fn push_group(&mut self, group: &Group) {
+        self.push(GROUP - group.len, &group.blocks[..group.len]);
+    }
+}
+
+/// A group that a block fitting it can still enter.
+#[derive(Clone, Copy)]
+struct Group {
+    sums: __m256i,
+    blocks: [u32; GROUP],
+    len: usize,
+}
+
+/// Orders the blocks of `values`, given in the order of K, by groups, and writes what follows them
+/// in the panel. A block enters the oldest of the open groups that it fits in.
+#[target_feature(enable = "avx2")]
+fn group_blocks(values: &mut [u8], rest: &mut [u8]) {
+    let blocks = values.as_chunks::<BLOCK>().0.to_vec();
+    let capacity = blocks.len();
+    let mut sorts = Sorts { blocks: vec![0; capacity * 4], capacity, lens: [0; 4] };
+    let zero = _mm256_setzero_si256();
+    let mut open = [Group { sums: zero, blocks: [0; GROUP], len: 0 }; OPEN];
+    let mut opened = 0;
+    let mut biases = zero;
+    'blocks: for (ix, block) in blocks.iter().enumerate() {
+        let ix = ix as u32;
+        let block = unsafe { _mm256_loadu_si256(block.as_ptr() as *const __m256i) };
+        let (positives, negatives) = sum_pairs(block);
+        let sums = _mm256_packus_epi16(positives, negatives);
+        if !fits(sums) {
+            let missing = _mm256_madd_epi16(negatives, _mm256_set1_epi16(1));
+            biases = _mm256_sub_epi32(biases, missing);
+            sorts.push(GROUP, &[ix]);
+            continue;
+        }
+        let pairs = _mm256_sub_epi16(positives, negatives);
+        biases = _mm256_add_epi32(biases, _mm256_madd_epi16(pairs, _mm256_set1_epi16(128)));
+        for (i, group) in open[..opened].iter_mut().enumerate() {
+            let with = _mm256_adds_epu8(group.sums, sums);
+            if fits(with) {
+                group.sums = with;
+                group.blocks[group.len] = ix;
+                group.len += 1;
+                if group.len == GROUP {
+                    sorts.push(0, &group.blocks);
+                    open[i..opened].rotate_left(1);
+                    opened -= 1;
+                }
+                continue 'blocks;
+            }
+        }
+        if opened == OPEN {
+            sorts.push_group(&open[0]);
+            open.rotate_left(1);
+            opened -= 1;
+        }
+        open[opened] = Group { sums, blocks: [ix, 0, 0], len: 1 };
+        opened += 1;
+    }
+    for group in &open[..opened] {
+        sorts.push_group(group);
+    }
+
+    let (bias_bytes, rest) = rest.split_at_mut(R * 4);
+    let bias_bytes = bias_bytes.as_mut_ptr() as *mut __m256i;
+    unsafe { _mm256_storeu_si256(bias_bytes, biases) };
+    rest.fill(0);
+    let (counts, offsets) = rest.split_at_mut(4 * 4);
+    let mut slots = values.as_chunks_mut().0.iter_mut().zip(offsets.as_chunks_mut().0);
+    for (sort, count) in counts.as_chunks_mut().0.iter_mut().enumerate() {
+        let len = sorts.lens[sort];
+        *count = ((len / [3, 2, 1, 1][sort]) as u32).to_ne_bytes();
+        for (ix, (value, offset)) in sorts.blocks[sort * capacity..][..len].iter().zip(&mut slots) {
+            *value = blocks[*ix as usize];
+            *offset = (*ix * BLOCK as u32).to_ne_bytes();
         }
     }
-    sums
 }
 
-/// Joins no block if more than one out of eight can not be: the kernel would mispredict too many
-/// branches.
-fn join_if_worth(kinds: &mut [u8]) {
-    let joined = kinds.iter().filter(|kind| **kind == JOINED).count();
-    if (kinds.len() - joined).saturating_sub(1) > kinds.len() / 8 {
-        kinds.iter_mut().for_each(|kind| *kind = (*kind).max(ALONE));
-    }
+/// For each pair of values of a block, the sum of the positive ones, and the one of the magnitudes
+/// of the negative ones.
+#[target_feature(enable = "avx2")]
+fn sum_pairs(block: __m256i) -> (__m256i, __m256i) {
+    let (zero, ones) = (_mm256_setzero_si256(), _mm256_set1_epi8(1));
+    let negatives = _mm256_abs_epi8(_mm256_min_epi8(block, zero));
+    (
+        _mm256_maddubs_epi16(_mm256_max_epi8(block, zero), ones),
+        _mm256_maddubs_epi16(negatives, ones),
+    )
+}
+
+/// Whether these u8 are all within [`BOUND`].
+#[target_feature(enable = "avx2")]
+fn fits(sums: __m256i) -> bool {
+    let over = _mm256_subs_epu8(sums, _mm256_set1_epi8(BOUND as i8));
+    _mm256_testz_si256(over, over) == 1
 }
 
 impl std::fmt::Display for PackedI8K4Maddubs {
@@ -196,55 +242,99 @@ impl MMMInputFormat for PackedI8K4Maddubs {
 mod tests {
     use super::*;
 
-    fn classify(values: &[i8]) -> Vec<u8> {
-        let values: Vec<u8> = values.iter().map(|value| *value as u8).collect();
-        let blocks = values.len() / (R * 4);
-        let (mut kinds, mut kinds_avx2) = (vec![9; blocks], vec![9; blocks]);
-        let sums = classify_blocks(&values, &mut kinds);
-        if is_x86_feature_detected!("avx2") {
-            assert_eq!(unsafe { classify_blocks_avx2(&values, &mut kinds_avx2) }, sums);
-            assert_eq!(kinds, kinds_avx2);
+    /// Checks a panel against the values it was made from. Returns the number of groups of each
+    /// sort.
+    fn group(values: &[i8]) -> [u32; 4] {
+        let original: Vec<u8> = values.iter().map(|value| *value as u8).collect();
+        let mut panel = original.clone();
+        panel.resize(PackedI8K4Maddubs.single_panel_len(original.len() / R), 9);
+        let (values, rest) = panel.split_at_mut(original.len());
+        unsafe { group_blocks(values, rest) };
+        let (values, rest) = panel.split_at(original.len());
+        let words: Vec<u32> =
+            rest.as_chunks().0.iter().map(|word| u32::from_ne_bytes(*word)).collect();
+        let (original, values) = (original.as_chunks::<BLOCK>().0, values.as_chunks::<BLOCK>().0);
+        let counts: [u32; 4] = words[R..][..4].try_into().unwrap();
+        let mut left = values.iter().zip(&words[R + 4..]);
+        let mut seen = vec![false; original.len()];
+        let mut biases = [0i32; R];
+        for ((count, len), turned) in
+            counts.iter().zip([3, 2, 1, 1]).zip([false, false, false, true])
+        {
+            for _ in 0..*count {
+                let mut extremes = [[0i32; 2]; R * 2];
+                for (value, offset) in left.by_ref().take(len) {
+                    let ix = *offset as usize / BLOCK;
+                    assert!(!std::mem::replace(&mut seen[ix], true));
+                    assert_eq!(*value, original[ix]);
+                    for (pair, values) in value.as_chunks::<2>().0.iter().enumerate() {
+                        for value in values.map(|v| v as i8 as i32) {
+                            let ends = if turned {
+                                biases[pair / 2] += value.min(0);
+                                [value.abs() * -128, value.abs() * 127]
+                            } else {
+                                biases[pair / 2] += value * 128;
+                                [value.min(0) * 255, value.max(0) * 255]
+                            };
+                            extremes[pair][0] += ends[0];
+                            extremes[pair][1] += ends[1];
+                        }
+                    }
+                }
+                assert!(extremes.iter().flatten().all(|v| i16::try_from(*v).is_ok()));
+            }
         }
-        for (row, sum) in sums.iter().enumerate() {
-            let blocks = values.chunks_exact(R * 4);
-            let values = blocks.flat_map(|block| &block[row * 4..][..4]);
-            assert_eq!(*sum, values.map(|value| *value as i8 as i32).sum::<i32>());
-        }
-        kinds
+        assert!(seen.iter().all(|seen| *seen));
+        assert_eq!(biases.map(|bias| bias as u32), words[..R]);
+        counts
     }
 
     #[test]
-    fn blocks_are_the_same_with_avx2() {
+    fn panels_of_all_magnitudes() {
+        if !is_x86_feature_detected!("avx2") {
+            return;
+        }
         let mut state = 1u32;
         for bits in 0..8 {
-            let values: Vec<i8> = (0..R * 4 * 500)
-                .map(|_| {
-                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-                    (state >> 24) as i8 >> bits
-                })
-                .collect();
-            classify(&values);
+            for blocks in [1, 2, 3, 4, 17, 500] {
+                let values: Vec<i8> = (0..BLOCK * blocks)
+                    .map(|_| {
+                        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                        (state >> 24) as i8 >> bits
+                    })
+                    .collect();
+                group(&values);
+            }
         }
     }
 
     #[test]
     fn blocks_at_the_bound() {
-        let kinds = |rows: &[[i8; 4]]| {
-            let mut values = vec![0i8; R * 4 * rows.len()];
-            for (block, row) in values.chunks_exact_mut(R * 4).zip(rows) {
+        if !is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let group = |rows: &[[i8; 4]]| {
+            let mut values = vec![0i8; BLOCK * rows.len()];
+            for (block, row) in values.chunks_exact_mut(BLOCK).zip(rows) {
                 block[12..16].copy_from_slice(row);
             }
-            classify(&values)
+            group(&values)
         };
-        assert_eq!(kinds(&[[0; 4]]), [ALONE]);
-        assert_eq!(kinds(&[[0; 4], [0; 4], [0; 4]]), [JOINED, JOINED, ALONE]);
-        assert_eq!(kinds(&[[127, 1, 0, 0], [0; 4]]), [JOINED, ALONE]);
-        assert_eq!(kinds(&[[127, 2, 0, 0], [0; 4]]), [WIDE, ALONE]);
-        assert_eq!(kinds(&[[0, 0, -128, 127], [0; 4]]), [JOINED, ALONE]);
-        assert_eq!(kinds(&[[0, 0, -128, -1], [0; 4]]), [WIDE, ALONE]);
-        assert_eq!(kinds(&[[64, -64, 0, 0], [64, -64, 0, 0]]), [JOINED, ALONE]);
-        assert_eq!(kinds(&[[64, -64, 0, 0], [64, -65, 0, 0]]), [ALONE, ALONE]);
-        assert_eq!(kinds(&[[64, 0, 0, 0], [0, 65, 0, 0]]), [ALONE, ALONE]);
-        assert_eq!(kinds(&[[64, 0, 0, 0], [0, 0, 65, 0]]), [JOINED, ALONE]);
+        assert_eq!(group(&[[0; 4]]), [0, 0, 1, 0]);
+        assert_eq!(group(&[[0; 4]; 7]), [2, 0, 1, 0]);
+        assert_eq!(group(&[[0; 4]; 8]), [2, 1, 0, 0]);
+        assert_eq!(group(&[[-128; 4]]), [0, 0, 0, 1]);
+        assert_eq!(group(&[[127, 1, 0, 0]]), [0, 0, 1, 0]);
+        assert_eq!(group(&[[127, 2, 0, 0]]), [0, 0, 0, 1]);
+        assert_eq!(group(&[[0, 0, -128, 127]]), [0, 0, 1, 0]);
+        assert_eq!(group(&[[0, 0, -128, -1]]), [0, 0, 0, 1]);
+        assert_eq!(group(&[[64, -64, 0, 0], [64, -64, 0, 0]]), [0, 1, 0, 0]);
+        assert_eq!(group(&[[64, -64, 0, 0], [64, -65, 0, 0]]), [0, 0, 2, 0]);
+        assert_eq!(group(&[[64, 0, 0, 0], [0, 65, 0, 0]]), [0, 0, 2, 0]);
+        assert_eq!(group(&[[64, 0, 0, 0], [0, 0, 65, 0]]), [0, 1, 0, 0]);
+        assert_eq!(group(&[[100, 0, 0, 0], [127, 9, 0, 0], [28, 0, 0, 0]]), [0, 1, 0, 1]);
+        let full_group_then_pair =
+            [[64, 0, 0, 0], [65, 0, 0, 0], [64, 0, 0, 0], [0; 4], [63, 0, 0, 0]];
+        assert_eq!(group(&full_group_then_pair), [1, 1, 0, 0]);
     }
 }
