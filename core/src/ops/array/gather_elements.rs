@@ -3,6 +3,7 @@ use crate::ops::array::{MultiBroadcastTo, Slice, TypedConcat};
 use crate::ops::binary::TypedBinOp;
 use crate::ops::cast::Cast;
 use crate::ops::element_wise::ElementWiseOp;
+use crate::ops::identity::Identity;
 use crate::ops::konst::Const;
 use crate::ops::math::Neg;
 use crate::ops::matmul::gathered::OptGatherMatMul;
@@ -443,6 +444,8 @@ fn i64_twin(
         } else {
             wire_once(model, patch, outlet, Box::new(cast), &[input])?
         }
+    } else if node.op_is::<Identity>() {
+        i64_twin(model, patch, node.inputs[0], wired)?
     } else if is_the_same_in_i64(node)
         && model.node_input_facts(node.id)?.iter().all(|f| f.datum_type.is_tdim())
     {
@@ -515,6 +518,7 @@ impl EvalOp for GatherElements {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ops::logic::IfThenElse;
     use crate::ops::math::{add, max, min, neg};
 
     fn gather(data_shape: &[usize], indices: &[i64]) -> TractResult<TValue> {
@@ -557,7 +561,20 @@ mod tests {
         let buckets = model.add_source("buckets", f32::fact(dims!(s, s)))?;
         let tdim = model.wire_node("cast", Cast::new(TDim::datum_type()), &[buckets])?;
         let ids = model.wire_node("heads", AxisOp::Add(0), &tdim)?[0];
-        let opposite = model.wire_node("neg", neg(), &[ids])?[0];
+        // Only there once the branch is inlined.
+        let mut branch = TypedModel { symbols: model.symbols.clone(), ..TypedModel::default() };
+        let same = branch.add_source("ids", model.outlet_fact(ids)?.clone())?;
+        let same = branch.wire_node("identity", Identity, &[same])?;
+        branch.select_output_outlets(&same)?;
+        let either = IfThenElse {
+            then_body: branch.clone(),
+            then_input_mapping: vec![1],
+            else_body: branch,
+            else_input_mapping: vec![1],
+        };
+        let known = model.add_const("known", tensor0(true))?;
+        let same = model.wire_node("if", either, &[known, ids])?;
+        let opposite = model.wire_node("neg", neg(), &same)?[0];
         let konst = |model: &mut TypedModel, name: &str, v: i64| {
             model.add_const(name, tensor3(&[[[v.to_dim()]]]))
         };

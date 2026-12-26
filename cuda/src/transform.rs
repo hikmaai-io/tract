@@ -853,6 +853,59 @@ mod tests {
         Ok(())
     }
 
+    /// The relative positions of an attention are computed on the device from their cast to TDim
+    /// on, also when a branch of an `If` passes them.
+    #[test]
+    fn relative_positions_stay_on_the_device() -> TractResult<()> {
+        use tract_core::ops::cast::cast;
+        use tract_core::ops::identity::Identity;
+        use tract_core::ops::logic::IfThenElse;
+        use tract_core::ops::math::{add, max, min, neg};
+        let mut model = TypedModel::default();
+        let s = model.symbols.sym("S");
+        let scores = model.add_source("scores", f32::fact(dims!(1, 4, s, 8)))?;
+        let buckets = model.add_source("buckets", f32::fact(dims!(1, 1, s, s)))?;
+        let ids = model.wire_node("cast", cast(TDim::datum_type()), &[buckets])?[0];
+        let mut branch = TypedModel { symbols: model.symbols.clone(), ..TypedModel::default() };
+        let same = branch.add_source("ids", model.outlet_fact(ids)?.clone())?;
+        let same = branch.wire_node("identity", Identity, &[same])?;
+        branch.select_output_outlets(&same)?;
+        let either = IfThenElse {
+            then_body: branch.clone(),
+            then_input_mapping: vec![1],
+            else_body: branch,
+            else_input_mapping: vec![1],
+        };
+        let known = model.add_const("known", tensor0(true))?;
+        let ids = model.wire_node("if", either, &[known, ids])?;
+        let mut ids = model.wire_node("neg", neg(), &ids)?[0];
+        for (name, op, value) in [("add", add(), 4), ("max", max(), 0), ("min", min(), 7)] {
+            let value = tensor0(value.to_dim()).broadcast_into_rank(4)?;
+            let value = model.add_const(format!("{name}.value"), value)?;
+            ids = model.wire_node(name, op, &[ids, value])?[0];
+        }
+        let shape = dims!(1, 4, s, s).into();
+        let ids = model.wire_node("expand", MultiBroadcastTo { shape }, &[ids])?[0];
+        let output = model.wire_node("gather", GatherElements::new(3), &[scores, ids])?;
+        model.select_output_outlets(&output)?;
+        let scores: Vec<f32> = (0..4 * 5 * 8).map(|i| i as f32).collect();
+        let buckets: Vec<f32> = (0..5 * 5).map(|i| (i % 13) as f32 - 6.).collect();
+        let inputs = tvec!(
+            Tensor::from_shape(&[1, 4, 5, 8], &scores)?.into_tvalue(),
+            Tensor::from_shape(&[1, 1, 5, 5], &buckets)?.into_tvalue(),
+        );
+        let expected = model.clone().into_runnable()?.run(inputs.clone())?;
+        let mut model = model.into_decluttered()?;
+        CudaTransform.transform(&mut model)?;
+        let to_host = |n: &TypedNode| {
+            n.op_as::<DeviceSync>().is_some_and(|sync| sync.kind == DeviceSyncKind::ToHost)
+        };
+        let back: Vec<_> = model.nodes.iter().filter(|n| to_host(n)).map(|n| n.id).collect();
+        assert_eq!(back, [model.outputs[0].node], "{model}");
+        let found = model.into_runnable()?.run(inputs)?;
+        found[0].close_enough(&expected[0], Approximation::Exact)
+    }
+
     /// A SwiGLU gate kept in f32 between products in f16 runs on the f16 tensors, to the same bits.
     #[test]
     fn silu_mul_absorbs_its_casts() -> TractResult<()> {
