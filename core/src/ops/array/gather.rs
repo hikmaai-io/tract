@@ -1,3 +1,4 @@
+use super::{MultiBroadcastTo, Slice};
 use crate::internal::*;
 use crate::ops::einsum::block_quant_aware_input_shape;
 use crate::ops::matmul::pack::OptSimpleMatMulPack;
@@ -192,6 +193,35 @@ impl Gather {
     }
 }
 
+impl Gather {
+    /// Reads the element that a tensor of equal indices repeats once, then broadcasts it.
+    fn broadcast_one_element(
+        &self,
+        model: &TypedModel,
+        node: &TypedNode,
+    ) -> TractResult<Option<TypedModelPatch>> {
+        let (data, indices) = args_2!(model.node_input_facts(node.id)?);
+        rule_if!(data.is_plain() && data.datum_type.is_number() && self.output_type.is_none());
+        rule_if_some!(index = &indices.uniform);
+        rule_if_let!(Ok(index) = index.cast_to_scalar::<i64>());
+        rule_if_let!(Ok(len) = data.shape[self.axis].to_i64());
+        let index = if index < 0 { index + len } else { index };
+        rule_if!((0..len).contains(&index) && indices.rank() > 0);
+        let mut patch = TypedModelPatch::default();
+        let data = patch.tap_model(model, node.inputs[0])?;
+        let slice = Slice::new(self.axis, index, index + 1);
+        let mut wire = patch.wire_node(format!("{}.slice", node.name), slice, &[data])?;
+        for ix in 1..indices.rank() {
+            let name = format!("{}.add_axis.{ix}", node.name);
+            wire = patch.wire_node(name, AxisOp::Add(self.axis), &wire)?;
+        }
+        let shape = model.outlet_fact(node.id.into())?.shape.clone();
+        wire = patch.wire_node(&node.name, MultiBroadcastTo::new(shape), &wire)?;
+        patch.shunt_outside(model, node.id.into(), wire[0])?;
+        Ok(Some(patch))
+    }
+}
+
 impl TypedOp for Gather {
     as_op!();
 
@@ -298,6 +328,8 @@ impl TypedOp for Gather {
         ))
     }
 
+    /// Reads one element with a slice, whether it is wanted once or for a whole tensor of equal
+    /// indices.
     fn declutter(
         &self,
         model: &TypedModel,
@@ -332,6 +364,9 @@ impl TypedOp for Gather {
                 )?[0];
             }
             patch.shunt_outside(model, node.id.into(), wire)?;
+            return Ok(Some(patch));
+        }
+        if let Some(patch) = self.broadcast_one_element(model, node)? {
             return Ok(Some(patch));
         }
         if input_fact.konst.is_some() {
@@ -396,5 +431,38 @@ mod tests {
             assert_eq!(output.shape().len(), 0);
             assert_eq!(*output.try_as_plain_ram().unwrap().to_scalar::<i64>().unwrap(), idx + 1);
         }
+    }
+
+    /// Gathers rows of a `[3, 2]` table at `indices`, `[batch, len]`, wired by `wire`.
+    fn gather_rows(
+        wire: impl FnOnce(&mut TypedModel, OutletId) -> TractResult<OutletId>,
+    ) -> TractResult<(TypedModel, TypedModel)> {
+        let mut model = TypedModel::default();
+        let ids = model.add_source("ids", i32::fact([2, 3]))?;
+        let indices = wire(&mut model, ids)?;
+        let table = tensor2(&[[1f32, 2.], [3., 4.], [5., 6.]]);
+        let source = model.add_source("table", TypedFact::shape_and_dt_of(&table))?;
+        let output = model.wire_node("gather", Gather::new(0), &[source, indices])?;
+        model.select_output_outlets(&output)?;
+        let decluttered = model.clone().into_decluttered()?;
+        let ids = tensor2(&[[0i32, 1, 0], [1, 0, 1]]);
+        let inputs = tvec!(ids.into_tvalue(), table.into_tvalue());
+        let [found, expected] =
+            [&decluttered, &model].map(|m| m.clone().into_runnable()?.run(inputs.clone()));
+        found?[0].close_enough(&expected?[0], Approximation::Exact)?;
+        Ok((model, decluttered))
+    }
+
+    #[test]
+    fn equal_indices_read_one_element() -> TractResult<()> {
+        for index in [2i64, -1] {
+            let (_, after) = gather_rows(|model, _| {
+                let same = model.add_const("same", tensor2(&[[index; 3]]))?;
+                let shape = MultiBroadcastTo::new(ShapeFact::from_dims([2, 3]));
+                Ok(model.wire_node("copies", shape, &[same])?[0])
+            })?;
+            assert!(!after.nodes().iter().any(|n| n.op_is::<Gather>()), "{after}");
+        }
+        Ok(())
     }
 }

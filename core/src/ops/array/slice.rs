@@ -88,6 +88,7 @@ impl TypedOp for Slice {
             ensure!(end <= len);
         }
         let mut fact = inputs[0].without_value();
+        fact.uniform.clone_from(&inputs[0].uniform);
         fact.shape.set(self.axis, (self.end.clone() - &self.start).to_dim());
         Ok(tvec!(fact))
     }
@@ -203,4 +204,18 @@ impl TypedOp for Slice {
     }
 
     as_op!();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_slice_of_equal_values_is_uniform() -> TractResult<()> {
+        let mut fact = i64::fact([5]);
+        fact.uniform = Some(rctensor0(2i64));
+        let facts = Slice::new(0, 1, 3).output_facts(&[&fact])?;
+        assert_eq!(facts[0].uniform, fact.uniform);
+        Ok(())
+    }
 }
