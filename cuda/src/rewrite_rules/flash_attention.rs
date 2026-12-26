@@ -1,12 +1,13 @@
 use tract_core::internal::*;
 use tract_core::ops::konst::Const;
+use tract_core::tract_data::itertools::Itertools;
 use tract_gpu::device::get_context;
 use tract_gpu::fact::DeviceFact;
 use tract_gpu::ops::change_axes::GpuAxisOp;
 use tract_gpu::rule_ensure;
 use tract_gpu::tensor::{DeviceTensor, DeviceTensorExt};
 
-use crate::ops::{CudaFlashAttention, CudaGgmlGemm};
+use crate::ops::{CudaFlashAttention, CudaGgmlGemm, CudaRelativeBias};
 
 /// One of Q, K and V as a flash attention gets it: a GEMM and the axis ops that follow.
 struct Projection<'a> {
@@ -14,19 +15,33 @@ struct Projection<'a> {
     axis_ops: TVec<GpuAxisOp>,
 }
 
+/// Whether only `readers` read `outlet`, possibly through axis ops.
+fn only_read_by(model: &TypedModel, outlet: OutletId, readers: &[usize]) -> bool {
+    !model.outputs.contains(&outlet)
+        && model.outlet_successors(outlet).iter().all(|inlet| {
+            readers.contains(&inlet.node)
+                || model.node(inlet.node).op_is::<GpuAxisOp>()
+                    && only_read_by(model, inlet.node.into(), readers)
+        })
+}
+
 /// The GEMM with constant weights, and a constant bias if any, that `outlet` comes from, through
-/// axis ops each read once.
-fn projection(model: &TypedModel, outlet: OutletId) -> TractResult<Option<Projection<'_>>> {
+/// axis ops, if only `readers` read it.
+fn projection<'a>(
+    model: &'a TypedModel,
+    outlet: OutletId,
+    readers: &[usize],
+) -> TractResult<Option<Projection<'a>>> {
     let mut axis_ops = tvec!();
     let mut wire = outlet;
     let gemm = loop {
-        rule_if!(model.outlet_successors(wire).len() == 1 && !model.outputs.contains(&wire));
         let node = model.node(wire.node);
         let Some(axis_op) = node.op_as::<GpuAxisOp>() else { break node };
         axis_ops.push(axis_op.clone());
         wire = node.inputs[0];
     };
     rule_if!(gemm.op_is::<CudaGgmlGemm>());
+    rule_if!(only_read_by(model, gemm.id.into(), readers));
     rule_if!(gemm.inputs[1..].iter().all(|i| model.node(i.node).op_is::<Const>()));
     axis_ops.reverse();
     Ok(Some(Projection { gemm, axis_ops }))
@@ -102,7 +117,8 @@ pub(super) fn stack(tensors: &[&DeviceTensor], axis: usize) -> TractResult<Const
 /// Search pattern => FLASH_ATTENTION(Q, K, V [, MASK]) where Q, K and V are three GEMMs of the
 /// same activations, scale and shape with constant weights and bias, each split into heads by
 /// the same axis ops. Rewrites to one GEMM, its weights and bias stacked, and the `packed` form
-/// of the attention.
+/// of the attention. When the mask is the RELATIVE_BIAS(Q, K, ..) of the same Q and K, it reads
+/// them from this GEMM too.
 ///
 /// Runs after `fuse_gemm_bias` and before the axis-op fusions wrap the GEMMs.
 pub fn pack_qkv(
@@ -113,9 +129,22 @@ pub fn pack_qkv(
     op: &CudaFlashAttention,
 ) -> TractResult<Option<TypedModelPatch>> {
     rule_ensure!(!op.packed);
-    rule_if_some!(q = projection(model, node.inputs[0])?);
-    rule_if_some!(k = projection(model, node.inputs[1])?);
-    rule_if_some!(v = projection(model, node.inputs[2])?);
+    let bias = node.inputs.get(3).map(|mask| model.node(mask.node)).filter(|bias| {
+        bias.op_as::<CudaRelativeBias>().is_some_and(|op| !op.packed)
+            && only_read_by(model, bias.id.into(), &[node.id])
+    });
+    let readers: TVec<usize> = std::iter::once(node.id).chain(bias.map(|bias| bias.id)).collect();
+    rule_if_some!(q = projection(model, node.inputs[0], &readers)?);
+    rule_if_some!(k = projection(model, node.inputs[1], &readers)?);
+    rule_if_some!(v = projection(model, node.inputs[2], &readers)?);
+    if let Some(bias) = bias {
+        for (slot, attended) in [&q, &k].into_iter().enumerate() {
+            rule_if_some!(biased = projection(model, bias.inputs[slot], &readers)?);
+            rule_ensure!(biased.gemm.id == attended.gemm.id);
+            rule_ensure!(biased.axis_ops == attended.axis_ops);
+        }
+    }
+    rule_ensure!([&q, &k, &v].iter().map(|p| p.gemm.id).all_unique());
     let from = activations(model, q.gemm);
     for other in [&k, &v] {
         rule_ensure!(other.gemm.op == q.gemm.op && other.axis_ops == q.axis_ops);
@@ -150,12 +179,23 @@ pub fn pack_qkv(
         let name = format!("{}.packed.{slot}", q.gemm.name);
         inputs.push(patch.wire_node(name, stack(tensors, *axis)?, &[])?[0]);
     }
-    let mut wire =
-        patch.wire_node(format!("{}.packed", q.gemm.name), q.gemm.op.clone(), &inputs)?;
-    for (ix, axis_op) in axis_ops.into_iter().enumerate() {
-        wire = patch.wire_node(format!("{}.packed.axis_{ix}", q.gemm.name), axis_op, &wire)?;
+    let gemm = patch.wire_node(format!("{}.packed", q.gemm.name), q.gemm.op.clone(), &inputs)?;
+    // One chain of axis ops for each reader, to be fused into it.
+    let heads = |patch: &mut TypedModelPatch, reader: &str| {
+        axis_ops.iter().enumerate().try_fold(gemm.clone(), |wire, (ix, axis_op)| {
+            patch.wire_node(format!("{reader}.packed.axis_{ix}"), axis_op.clone(), &wire)
+        })
+    };
+    let mut wire = heads(&mut patch, &node.name)?;
+    if let Some(bias) = bias {
+        let op = bias.op_as::<CudaRelativeBias>().unwrap();
+        let mut inputs = heads(&mut patch, &bias.name)?;
+        inputs.extend(patch.taps(model, &bias.inputs[op.qk_inputs()..])?);
+        let packed = CudaRelativeBias { packed: true, ..op.clone() };
+        wire.extend(patch.wire_node(&bias.name, packed, &inputs)?);
+    } else {
+        wire.extend(patch.taps(model, &node.inputs[3..])?);
     }
-    wire.extend(patch.taps(model, &node.inputs[3..])?);
     let packed = CudaFlashAttention { packed: true, ..op.clone() };
     let output = patch.wire_node(&node.name, packed, &wire)?;
     patch.shunt_outside(model, node.id.into(), output[0])?;
