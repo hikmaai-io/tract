@@ -106,7 +106,7 @@ impl Algorithm {
 
     /// Whether the tiles are of 64x64 or less, among those `cublasLtMatmulTile_t` lists by area.
     fn has_small_tiles(&self) -> bool {
-        self.tile < Self::LARGE_TILES.start
+        (1..Self::LARGE_TILES.start).contains(&self.tile)
     }
 
     /// Whether the tiles are of 64x128 to 512x64.
@@ -294,11 +294,11 @@ impl CublasLt {
     ) -> TractResult<()> {
         let key = (product, bias.trailing_zeros().min(8));
         if !self.ready.contains_key(&key) {
+            let workspace = self.workspace.len();
+            let ready = ReadyProduct::new(self.handle, self.capability, workspace, &key.0, bias)?;
             if self.ready.len() >= MAX_READY {
                 self.ready.clear();
             }
-            let workspace = self.workspace.len();
-            let ready = ReadyProduct::new(self.handle, self.capability, workspace, &key.0, bias)?;
             self.ready.insert(key.clone(), ready);
         }
         let ready = &self.ready[&key];
@@ -352,5 +352,6 @@ mod tests {
         assert_eq!(product(512).choose((8, 9), &proposed), 0);
         assert_eq!(product(512).choose((12, 1), &[algorithm(23, 1), algorithm(24, 1)]), 0);
         assert_eq!(product(512).choose((12, 1), &[algorithm(15, 1), algorithm(48, 1)]), 0);
+        assert_eq!(product(512).choose((12, 1), &[algorithm(0, 1), algorithm(24, 1)]), 0);
     }
 }
