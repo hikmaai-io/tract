@@ -121,10 +121,15 @@ pub(super) fn stack(tensors: &[&DeviceTensor], axis: usize) -> TractResult<Const
     for (ix, tensor) in tensors.iter().enumerate() {
         context.assign_slice(&stacked, ix * len..(ix + 1) * len, tensor, 0..len, axis)?;
     }
-    // The stream of another thread may be the first to read them.
-    context.synchronize()?;
-    let fact = DeviceFact::from_host(stacked.datum_type().fact(&shape))?;
-    Const::new_with_exotic_fact(stacked.into_tensor().into_arc_tensor(), Box::new(fact))
+    computed_const(stacked)
+}
+
+/// A constant of the content the card is computing.
+pub(super) fn computed_const(tensor: DeviceTensor) -> TractResult<Const> {
+    // The stream of another thread may be the first to read it.
+    get_context()?.synchronize()?;
+    let fact = DeviceFact::from_host(tensor.datum_type().fact(tensor.shape()))?;
+    Const::new_with_exotic_fact(tensor.into_tensor().into_arc_tensor(), Box::new(fact))
 }
 
 /// Search pattern => FLASH_ATTENTION(Q, K, V [, MASK]) where Q, K and V are three GEMMs of the

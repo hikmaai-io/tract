@@ -11,6 +11,8 @@ use tract_gpu::tensor::DeviceTensorExt;
 pub struct CudaGgmlGemm {
     /// Multiplies the product, before the bias if there is one.
     pub scale: Option<Arc<Tensor>>,
+    /// The weights are `[.., k, n]` rather than `[.., n, k]`. For a product with a bias only.
+    pub weights_by_input: bool,
 }
 
 impl Op for CudaGgmlGemm {
@@ -19,7 +21,12 @@ impl Op for CudaGgmlGemm {
     }
 
     fn info(&self) -> TractResult<Vec<String>> {
-        Ok(self.scale.iter().map(|scale| format!("scale: {scale:?}")).collect())
+        let mut info: Vec<String> =
+            self.scale.iter().map(|scale| format!("scale: {scale:?}")).collect();
+        if self.weights_by_input {
+            info.push("weights by input".to_string());
+        }
+        Ok(info)
     }
 
     op_as_typed_op!();
@@ -28,7 +35,7 @@ impl Op for CudaGgmlGemm {
 impl CudaGgmlGemm {
     /// This product, with its output multiplied by `factor`.
     pub fn scaled(self, factor: f32) -> CudaGgmlGemm {
-        CudaGgmlGemm { scale: Some(rctensor0(self.alpha() * factor)) }
+        CudaGgmlGemm { scale: Some(rctensor0(self.alpha() * factor)), ..self }
     }
 
     /// The factor of the product.
@@ -40,9 +47,17 @@ impl CudaGgmlGemm {
         &self,
         inputs: &[&TypedFact],
     ) -> TractResult<TVec<TypedFact>> {
+        ensure!(!self.weights_by_input || inputs.len() == 3, "Weights by input without a bias");
+        let by_output;
         let (a, b) = match inputs {
-            [a, b] => (a, b),
+            [a, b] => (a, *b),
             [a, b, bias] => {
+                let b = if self.weights_by_input {
+                    by_output = by_output_fact(b)?;
+                    &by_output
+                } else {
+                    *b
+                };
                 ensure!(matches!(bias.datum_type, DatumType::F16 | DatumType::BF16));
                 ensure!(a.datum_type == bias.datum_type);
                 ensure!(bias.shape.iter().product::<TDim>() == b.shape[b.rank() - 2]);
@@ -75,6 +90,16 @@ impl CudaGgmlGemm {
         }
     }
 }
+
+/// Weights by output, `[.., n, k]`, from the fact of weights by input.
+fn by_output_fact(weights: &TypedFact) -> TractResult<TypedFact> {
+    let rank = weights.rank();
+    ensure!(rank >= 2 && weights.is_plain());
+    let mut shape = weights.shape.to_tvec();
+    shape.swap(rank - 2, rank - 1);
+    Ok(weights.datum_type.fact(shape))
+}
+
 impl EvalOp for CudaGgmlGemm {
     op_out_of_plan!();
 
@@ -89,8 +114,12 @@ impl EvalOp for CudaGgmlGemm {
             .to_device_tensor()
             .with_context(|| format!("B tensor is not a cuda tensor {weights_raw:?}"))?;
 
-        let (activ_shape, weights_shape) =
+        let (activ_shape, mut weights_shape) =
             crate::kernels::matmul::get_concrete_shapes(activs, weights)?;
+        if self.weights_by_input {
+            let rank = weights_shape.len();
+            weights_shape.swap(rank - 2, rank - 1);
+        }
 
         let out_shape = GgmlGemm.output_shape(&activ_shape, &weights_shape);
         let out_dt =
@@ -98,7 +127,12 @@ impl EvalOp for CudaGgmlGemm {
         let out = tract_gpu::turn_handler::make_tensor_for_node(ctx, out_dt, &out_shape)?;
 
         crate::with_cuda_stream(|stream| {
-            GgmlGemm.dispatch_eval(stream, activs, weights, self.alpha(), bias, &out)
+            if self.weights_by_input {
+                let bias = bias.context("Weights by input without a bias")?;
+                GgmlGemm.dispatch_by_input(stream, activs, weights, self.alpha(), bias, &out)
+            } else {
+                GgmlGemm.dispatch_eval(stream, activs, weights, self.alpha(), bias, &out)
+            }
         })?;
 
         Ok(tvec![out.into_tensor().into_tvalue()])

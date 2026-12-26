@@ -11,6 +11,7 @@ mod fuse_window_into_gemm;
 mod pad_ggml_q_weights;
 mod relative_bias;
 mod untranspose_matmul_output;
+mod weights_by_input;
 
 pub use add_matmul_broadcast::add_broadcast_pre_matmul;
 pub use conv_nhwc::nhwc_conv;
@@ -27,3 +28,4 @@ pub use fuse_window_into_gemm::fuse_window_into_gemm;
 pub use pad_ggml_q_weights::pad_ggml_q_weights;
 pub use relative_bias::fuse_relative_bias;
 pub use untranspose_matmul_output::untranspose_matmul_output;
+pub use weights_by_input::weights_by_input;

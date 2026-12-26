@@ -237,6 +237,9 @@ impl CudaTransform {
             .with_rule_for("write_heads_inside", rewrite_rules::write_heads_inside)
             .rewrite(&(), model)?;
         Rewriter::default()
+            .with_rule_for("weights_by_input", rewrite_rules::weights_by_input)
+            .rewrite(&(), model)?;
+        Rewriter::default()
             .with_rule_for("fuse_output_axis_op", tract_gpu::ops::fused_output::fuse_output_axis_op)
             .rewrite(&(), model)?;
         Rewriter::default()
