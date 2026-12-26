@@ -1,5 +1,4 @@
 use cudarc::cublas::CudaBlas;
-use cudarc::cublaslt::CudaBlasLT;
 use cudarc::cudnn::Cudnn;
 use cudarc::nvrtc::Ptx;
 use cudarc::runtime::result::device::get_device_prop;
@@ -19,6 +18,7 @@ use cudarc::driver::result::mem_pool;
 use cudarc::driver::sys::CUmemPool_attribute;
 use cudarc::driver::{CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream};
 
+use crate::kernels::matmul::cublaslt::CublasLt;
 use crate::kernels::{COMMON_H, LibraryName, cubin_dir};
 use crate::tensor::{CudaTensor, UploadStaging};
 
@@ -466,7 +466,7 @@ pub struct GpuProfileEntry {
 pub struct TractCudaStream {
     inner: Arc<CudaStream>,
     cublas: CudaBlas,
-    cublas_lt: std::cell::OnceCell<CudaBlasLT>,
+    cublas_lt: RefCell<Option<CublasLt>>,
     cudnn: Arc<Cudnn>,
     /// When Some, kernel launches record start/end events here.
     profile_log: RefCell<Option<Vec<GpuProfileEntry>>>,
@@ -495,7 +495,7 @@ impl TractCudaStream {
         Ok(TractCudaStream {
             inner: stream,
             cublas,
-            cublas_lt: std::cell::OnceCell::new(),
+            cublas_lt: RefCell::new(None),
             cudnn,
             profile_log: RefCell::new(None),
             current_node_id: Cell::new(0),
@@ -524,12 +524,14 @@ impl TractCudaStream {
     }
 
     /// The stream's cuBLASLt handle, with its workspace, created on first use.
-    pub fn cublas_lt(&self) -> TractResult<&CudaBlasLT> {
-        if let Some(lt) = self.cublas_lt.get() {
-            return Ok(lt);
+    pub fn cublas_lt(&self) -> TractResult<RefMut<'_, CublasLt>> {
+        let mut lt = self.cublas_lt.borrow_mut();
+        if lt.is_none() {
+            let properties = cuda_context().properties();
+            let capability = (properties.major, properties.minor);
+            *lt = Some(CublasLt::new(&self.inner, capability).context("No cuBLASLt handle")?);
         }
-        let lt = CudaBlasLT::new(self.inner.clone()).context("CudaBlasLT::new failed")?;
-        Ok(self.cublas_lt.get_or_init(|| lt))
+        Ok(RefMut::map(lt, |lt| lt.as_mut().unwrap()))
     }
 
     pub fn cudnn(&self) -> &Arc<Cudnn> {

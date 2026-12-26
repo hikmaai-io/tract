@@ -1,9 +1,9 @@
+pub(crate) mod cublaslt;
 pub(crate) mod quant_act_q8_1;
 
 use cudarc::cublas::{self, CudaBlas, Gemm};
-use cudarc::cublaslt::{Matmul, MatmulConfig};
 use cudarc::driver::sys::CUfunction_attribute;
-use cudarc::driver::{CudaView, CudaViewMut, LaunchConfig, PushKernelArg};
+use cudarc::driver::{CudaView, CudaViewMut, DevicePtr, DevicePtrMut, LaunchConfig, PushKernelArg};
 use tract_core::tract_linalg::block_quant::{BlockQuant, Q2_0_T, Q4_0, Q8_1};
 
 use num_traits::{Float, One};
@@ -15,6 +15,7 @@ use tract_gpu::utils::{as_quant_fact, get_quant_fact};
 use crate::GGML_Q_ROW_PADDING;
 use crate::context::{TractCudaStream, cuda_context};
 use crate::kernels::launch_args::TractLaunchArgs;
+use crate::kernels::matmul::cublaslt::{Batch, BiasedProduct};
 use crate::kernels::matmul::quant_act_q8_1::{QUANTIZE_BLOCK_SIZE, QUANTIZE_BLOCK_SIZE_MMQ};
 use crate::kernels::{
     LibraryName, get_cuda_view, get_cuda_view_mut, get_sliced_cuda_view, get_sliced_cuda_view_mut,
@@ -430,74 +431,8 @@ pub(crate) fn dispatch_heads_f16(
 }
 
 /// f16 or bf16 GEMM with the per-output-feature `bias` (length `n`) added by cuBLASLt's bias
-/// epilogue, in the F32 accumulator before the output is rounded. `F` is the type of the
-/// activations, weights, bias and output. The weights are `[k, n]` when `by_input`, `[n, k]`
-/// otherwise.
-#[allow(clippy::too_many_arguments)]
-fn dispatch_cublaslt_gemm_bias<F: Datum>(
-    stream: &TractCudaStream,
-    weights: &DeviceTensor,
-    by_input: bool,
-    activs: &DeviceTensor,
-    c: &DeviceTensor,
-    alpha: f32,
-    bias: &DeviceTensor,
-    params: GemmParams,
-) -> TractResult<()>
-where
-    cudarc::cublaslt::CudaBlasLT: Matmul<F>,
-{
-    ensure!(params.dts == [F::datum_type(); 3] && bias.datum_type() == F::datum_type());
-    ensure!(bias.len() == params.n);
-    let events = stream.record_profile_events()?;
-    let lt = stream.cublas_lt()?;
-    let bias_view = get_cuda_view(bias);
-    for d in CublasDispatchParams::compute_dispatch_params(&params)? {
-        let act_len = params.act_strides[0] as usize * d.act_batch * params.dts[0].size_of();
-        let w_len = params.w_strides[0] as usize * d.w_batch * params.dts[1].size_of();
-        let act_view = get_sliced_cuda_view(activs, d.act_offset, act_len)?;
-        let w_view = get_sliced_cuda_view(weights, d.w_offset, w_len)?;
-        let mut c_view = get_sliced_cuda_view_mut(
-            c,
-            d.c_offset,
-            params.out_strides[0] as usize * d.act_batch.max(d.w_batch) * params.dts[2].size_of(),
-        )?;
-        let batched = d.act_batch > 1;
-        let cfg = MatmulConfig {
-            transa: !by_input,
-            transb: false,
-            transc: false,
-            m: params.n as u64,
-            n: d.m as u64,
-            k: params.k as u64,
-            alpha,
-            lda: if by_input { params.n } else { params.k } as i64,
-            ldb: params.k as i64,
-            beta: 0.0,
-            ldc: params.n as i64,
-            stride_a: batched.then_some(params.w_strides[0] as i64),
-            stride_b: batched.then_some(params.act_strides[0] as i64),
-            stride_c: batched.then_some(params.out_strides[0] as i64),
-            stride_bias: batched.then_some(0),
-            batch_size: batched.then_some(d.act_batch as i32),
-        };
-        unsafe {
-            lt.matmul(
-                cfg,
-                &w_view.transmute::<F>(w_view.len() / size_of::<F>()).unwrap(),
-                &act_view.transmute::<F>(act_view.len() / size_of::<F>()).unwrap(),
-                &mut c_view.transmute_mut::<F>(c_view.len() / size_of::<F>()).unwrap(),
-                Some(&bias_view.transmute::<F>(params.n).unwrap()),
-                None,
-            )
-        }?;
-    }
-    if let Some((start, end)) = events {
-        stream.finish_profile_entry(start, end)?;
-    }
-    Ok(())
-}
-
+/// epilogue, in the F32 accumulator before the output is rounded. The activations, weights, bias
+/// and output share their type. The weights are `[k, n]` when `by_input`, `[n, k]` otherwise.
 #[allow(clippy::too_many_arguments)]
 fn dispatch_gemm_bias(
     stream: &TractCudaStream,
@@ -509,12 +444,39 @@ fn dispatch_gemm_bias(
     bias: &DeviceTensor,
     params: GemmParams,
 ) -> TractResult<()> {
-    let dispatch = if bias.datum_type() == DatumType::BF16 {
-        dispatch_cublaslt_gemm_bias::<bf16>
-    } else {
-        dispatch_cublaslt_gemm_bias::<f16>
-    };
-    dispatch(stream, weights, by_input, activs, c, alpha, bias, params)
+    ensure!(matches!(bias.datum_type(), DatumType::F16 | DatumType::BF16));
+    ensure!(params.dts == [bias.datum_type(); 3] && bias.len() == params.n);
+    let events = stream.record_profile_events()?;
+    let mut lt = stream.cublas_lt()?;
+    let bias_view = get_cuda_view(bias);
+    let [w_stride, act_stride, out_stride] =
+        [params.w_strides[0], params.act_strides[0], params.out_strides[0]].map(|s| s as usize);
+    for d in CublasDispatchParams::compute_dispatch_params(&params)? {
+        let act_len = act_stride * d.act_batch * params.dts[0].size_of();
+        let w_len = w_stride * d.w_batch * params.dts[1].size_of();
+        let out_len = out_stride * d.act_batch.max(d.w_batch) * params.dts[2].size_of();
+        let act_view = get_sliced_cuda_view(activs, d.act_offset, act_len)?;
+        let w_view = get_sliced_cuda_view(weights, d.w_offset, w_len)?;
+        let mut c_view = get_sliced_cuda_view_mut(c, d.c_offset, out_len)?;
+        let product = BiasedProduct {
+            dt: bias.datum_type(),
+            transa: !by_input,
+            m: params.n,
+            n: d.m,
+            k: params.k,
+            batch: (d.act_batch > 1)
+                .then_some(Batch { len: d.act_batch, strides: [w_stride, act_stride, out_stride] }),
+        };
+        let (w, _w) = w_view.device_ptr(stream);
+        let (act, _act) = act_view.device_ptr(stream);
+        let (bias, _bias) = bias_view.device_ptr(stream);
+        let (out, _out) = c_view.device_ptr_mut(stream);
+        unsafe { lt.launch(stream, product, alpha, [w, act, bias, out]) }?;
+    }
+    if let Some((start, end)) = events {
+        stream.finish_profile_entry(start, end)?;
+    }
+    Ok(())
 }
 
 fn kernel_name_ggml_q(
