@@ -10,7 +10,8 @@ use DatumType::{BF16, F16, F32};
 use tract_core::dyn_clone::clone_box;
 use tract_core::internal::*;
 use tract_core::model::translator::Translate;
-use tract_core::ops::cast::cast;
+use tract_core::ops::binary::TypedBinOp;
+use tract_core::ops::cast::{Cast, cast};
 use tract_core::ops::cnn::conv::rewrite_kernel_conv_in_oihw;
 use tract_core::ops::cnn::conv::rewrite_kernel_deconv_in_oihw;
 use tract_core::ops::cnn::{
@@ -19,6 +20,7 @@ use tract_core::ops::cnn::{
 use tract_core::ops::einsum::prefix_matmul::{
     PrefixMatMul, PrefixMatMulTarget, rewrite_einsum_to_prefix_matmul,
 };
+use tract_core::ops::element_wise::ElementWiseOp;
 use tract_core::ops::konst::Const;
 
 tract_core::declare_knob!(
@@ -42,6 +44,7 @@ use tract_gpu::ops::group_norm::{
     GpuGroupNormApply, GpuGroupNormStats, GroupNormParams, wire_gpu_group_norm,
 };
 use tract_gpu::ops::nan_replace::GpuNanReplace;
+use tract_gpu::rewrite_rules::broadcast::compute_before_broadcast;
 use tract_gpu::rewrite_rules::by_distance::index_by_distance;
 use tract_gpu::rewrite_rules::float_gather_indices::float_gather_nd_indices;
 use tract_gpu::rewrite_rules::gather_elements::read_indices_before_broadcast;
@@ -157,6 +160,12 @@ impl CudaTransform {
             .with_rule_for("nearest_upsample_to_broadcast", rewrite_nearest_upsample_to_broadcast)
             .with_rule_for("float_gather_nd_indices", float_gather_nd_indices)
             .with_rule_for("index_by_distance", index_by_distance)
+            .rewrite(&(), model)?;
+        Rewriter::default()
+            .with_rule_for("cast_before_broadcast", compute_before_broadcast::<Cast>)
+            .with_rule_for("map_before_broadcast", compute_before_broadcast::<ElementWiseOp>)
+            .with_rule_for("combine_before_broadcast", compute_before_broadcast::<TypedBinOp>)
+            .with_rule_for("select_before_broadcast", compute_before_broadcast::<Iff>)
             .rewrite(&(), model)?;
 
         Rewriter::default()
