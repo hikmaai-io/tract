@@ -2,6 +2,7 @@ use crate::fact::{DeviceFact, DeviceTypedFactExt};
 use crate::tensor::{DeviceTensor, DeviceTensorExt, IntoDevice, LazyHostStorage};
 use derive_new::new;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 use tract_core::internal::*;
@@ -10,7 +11,7 @@ use tract_core::ops::binary::TypedBinOp;
 use tract_core::ops::cast::Cast;
 use tract_core::ops::element_wise::ElementWiseOp;
 use tract_core::ops::konst::Const;
-use tract_core::ops::source::TypedSource;
+use tract_core::ops::logic::Iff;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DeviceSyncKind {
@@ -156,35 +157,30 @@ pub fn sync_inputs_if_required(
         .collect()
 }
 
-/// Wires on the host an elementwise computation, or a cumulative sum, over i64 or i32 values that
-/// are there: positions made from token ids, masks from lengths. These are about as many as the
-/// values a device would have to receive instead, and launching an operator costs more than they do.
-/// Returns `None` for anything else, a mask given as booleans included.
+/// Wires on the host a computation over i64 or i32 values that are there: positions made from token
+/// ids, masks from lengths or from ones and zeros. It gives one value for each of them, about as
+/// many as a device would have to receive instead, and launching an operator costs more than they
+/// do. Its results may be floats or booleans, but not its inputs, when the model is given them.
+/// Floats are only made there from token ids and the like, not from the pixels of an image.
+/// Returns `None` for anything else.
 pub fn wire_index_computation_on_host(
     source: &TypedModel,
     node: &TypedNode,
     target: &mut TypedModel,
     mapping: &HashMap<OutletId, OutletId>,
 ) -> TractResult<Option<TVec<OutletId>>> {
-    let is_elementwise = node.op_is::<TypedBinOp>()
-        || node.op_is::<ElementWiseOp>()
-        || node.op_is::<Cast>()
-        || node.op_is::<CumSum>();
-    rule_if!(is_elementwise && node.outputs.len() == 1);
-    let is_index = |fact: &TypedFact| {
-        fact.is_plain() && matches!(fact.datum_type, DatumType::I64 | DatumType::I32)
-    };
-    let is_index_or_bool = |fact: &TypedFact| is_index(fact) || fact.datum_type.is::<bool>();
+    rule_if!(keeps_value_count(node) && node.outputs.len() == 1);
     let output = source.outlet_fact(node.id.into())?;
-    rule_if!(is_index_or_bool(output));
+    rule_if!(output.is_plain());
+    rule_if!(is_index(output) || output.datum_type.is::<bool>() || output.datum_type.is_float());
     let mut computed = false;
     for input in &node.inputs {
         let fact = source.outlet_fact(*input)?;
-        rule_if!(fact.is_plain() && is_index_or_bool(fact));
+        rule_if!(fact.is_plain());
         if fact.konst.is_none() {
-            let on_host = target.outlet_fact(mapping[input])?.as_device_fact().is_none();
-            let is_given = target.node(mapping[input].node).op_is::<TypedSource>();
-            rule_if!(on_host && (is_index(fact) || !is_given) && fact.shape == output.shape);
+            rule_if!(node.op_is::<AxisOp>() || fact.shape == output.shape);
+            let per_token = output.datum_type.is_float();
+            rule_if!(comes_from_indices_on_host(target, mapping[input], per_token)?);
             computed = true;
         }
     }
@@ -199,6 +195,56 @@ pub fn wire_index_computation_on_host(
         });
     }
     target.wire_node(&node.name, node.op.clone(), &inputs).map(Some)
+}
+
+fn is_index(fact: &TypedFact) -> bool {
+    fact.is_plain() && matches!(fact.datum_type, DatumType::I64 | DatumType::I32)
+}
+
+/// Whether `node` gives as many values as it reads, unless it broadcasts them.
+fn keeps_value_count(node: &TypedNode) -> bool {
+    node.op_is::<TypedBinOp>()
+        || node.op_is::<ElementWiseOp>()
+        || node.op_is::<Cast>()
+        || node.op_is::<Iff>()
+        || node.op_is::<AxisOp>()
+        || node.op_is::<CumSum>()
+}
+
+/// Whether `outlet` is on the host and holds indices, or values computed there from indices only.
+/// This tells a mask from the output of an operator that a device lacks. With `per_token`, the
+/// indices must be `[batch, tokens]` before any change of axes, and not known to be many.
+fn comes_from_indices_on_host(
+    model: &TypedModel,
+    outlet: OutletId,
+    per_token: bool,
+) -> TractResult<bool> {
+    const MANY: usize = 1 << 16;
+    let mut seen = HashSet::new();
+    let mut pending = vec![outlet];
+    while let Some(outlet) = pending.pop() {
+        let fact = model.outlet_fact(outlet)?;
+        if fact.konst.is_some() || !seen.insert(outlet) {
+            continue;
+        }
+        if fact.as_device_fact().is_some() {
+            return Ok(false);
+        }
+        let node = model.node(outlet.node);
+        if !is_index(fact) {
+            if !keeps_value_count(node) {
+                return Ok(false);
+            }
+            pending.extend(&node.inputs);
+        } else if per_token && node.op_is::<AxisOp>() {
+            pending.extend(&node.inputs);
+        } else if per_token
+            && (fact.rank() > 2 || fact.shape.volume().to_usize().is_ok_and(|it| it > MANY))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Synchronizes one outlet when its fact is on the other side of the device boundary.

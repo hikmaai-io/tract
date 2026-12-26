@@ -1009,6 +1009,36 @@ mod tests {
         Ok(())
     }
 
+    /// The pixels of an image are made floats on the device, a mask of tokens on the host.
+    #[test]
+    fn only_token_masks_become_floats_on_the_host() -> TractResult<()> {
+        use tract_core::ops::cast::cast;
+        use tract_core::ops::math::sub;
+        let given = |shape: &dyn Fn(TDim) -> TVec<TDim>, axes: &[AxisOp]| -> TractResult<bool> {
+            let mut model = TypedModel::default();
+            let s = model.symbols.sym("S").to_dim();
+            let mut wire = tvec!(model.add_source("values", i32::fact(shape(s)))?);
+            for (ix, axis) in axes.iter().enumerate() {
+                wire = model.wire_node(format!("axis.{ix}"), axis.clone(), &wire)?;
+            }
+            let rank = model.outlet_fact(wire[0])?.rank();
+            let mean = model.add_const("mean", tensor0(1f32).broadcast_into_rank(rank)?)?;
+            let floats = model.wire_node("floats", cast(f32::datum_type()), &wire)?[0];
+            let centered = model.wire_node("centered", sub(), &[floats, mean])?;
+            model.select_output_outlets(&centered)?;
+            CudaTransform.transform(&mut model)?;
+            Ok(model.nodes.iter().any(|n| n.name == "floats" && n.op_is::<Cast>()))
+        };
+        let pixels = |s: TDim| tvec!(1.to_dim(), 3.to_dim(), s.clone(), s);
+        let as_text = [AxisOp::Rm(0), AxisOp::Add(0)];
+        assert!(given(&|s| tvec!(1.to_dim(), s), &[])?);
+        assert!(given(&|s| tvec!(1.to_dim(), s), &[AxisOp::Add(1), AxisOp::Add(2)])?);
+        assert!(!given(&pixels, &[])?);
+        assert!(!given(&pixels, &as_text)?);
+        assert!(!given(&|_| tvec!(1.to_dim(), (1 << 20).to_dim()), &[])?);
+        Ok(())
+    }
+
     /// The mask an attention reads is one row for all the queries, from the token ids on: positions
     /// and row are computed on the host, and nothing is broadcast.
     #[test]
@@ -1072,6 +1102,8 @@ mod tests {
         CudaTransform.transform(&mut model)?;
         assert!(model.nodes.iter().all(|n| !n.op.name().contains("Broadcast")), "{model}");
         assert!(model.nodes.iter().any(|n| n.name == "positions" && n.op_is::<CumSum>()));
+        assert!(model.nodes.iter().any(|n| n.op_is::<Iff>()), "{model}");
+        assert!(model.nodes.iter().all(|n| n.op.name() != "CudaCast"), "{model}");
         let found = model.into_runnable()?.run(inputs)?;
         found[0].close_enough(&expected[0], Approximation::Close)?;
         Ok(())
