@@ -2,6 +2,7 @@ use crate::ops::broadcast::GpuMultiBroadcastTo;
 use tract_core::broadcast::multi_broadcast;
 use tract_core::internal::*;
 use tract_core::ops::array::MultiBroadcastTo;
+use tract_core::ops::array::Slice;
 use tract_core::ops::binary::TypedBinOp;
 
 const MAX_RANK: usize = 5;
@@ -44,6 +45,35 @@ pub fn compute_before_broadcast<O: TypedOp>(
         wire = patch.wire_node(name, MultiBroadcastTo::new(output.clone()), &wire)?;
     }
     patch.shunt_outside(model, node.id.into(), wire[0])?;
+    Ok(Some(patch))
+}
+
+/// Lets a slice of an axis that a broadcast repeats read the input of the broadcast, and broadcasts
+/// it to the shape of the slice if need be. The symbols must prove the bounds of the slice, which
+/// checks them at run time otherwise.
+///
+/// Runs on the core operators, after `compute_before_broadcast`.
+pub fn slice_before_broadcast(
+    _ctx: &(),
+    model: &TypedModel,
+    node: &TypedNode,
+    name: &str,
+    op: &Slice,
+) -> TractResult<Option<TypedModelPatch>> {
+    let before = before_broadcast(model, node.inputs[0], |n| n.op_is::<MultiBroadcastTo>())?;
+    rule_if!(before != node.inputs[0]);
+    let input = &model.outlet_fact(before)?.shape;
+    let output = &model.outlet_fact(node.id.into())?.shape;
+    rule_if!(input[op.axis].is_one());
+    let len = &model.outlet_fact(node.inputs[0])?.shape[op.axis];
+    let in_bounds = [op.start.clone(), op.end.clone() - &op.start, len.clone() - &op.end];
+    rule_if!(in_bounds.iter().all(TDim::prove_positive_or_zero));
+    let mut patch = TypedModelPatch::default();
+    let mut wire = patch.tap_model(model, before)?;
+    if input != output {
+        wire = patch.wire_node(name, MultiBroadcastTo::new(output.clone()), &[wire])?[0];
+    }
+    patch.shunt_outside(model, node.id.into(), wire)?;
     Ok(Some(patch))
 }
 
@@ -103,6 +133,57 @@ mod tests {
         ensure!(model.output_fact(0)?.shape == after, "Expected {after:?}: {model}");
         let op = model.nodes().iter().find(|n| n.op_is::<TypedBinOp>()).context("No op")?;
         Ok(op.outputs[0].fact.shape == before)
+    }
+
+    /// The broadcast has another reader, and does not repeat its last axis.
+    #[test]
+    fn slices_read_a_repeated_axis_before_its_broadcast() -> TractResult<()> {
+        for (batch, axis, slices, broadcasts) in
+            [(4, 0, 0, 2), (4, 1, 0, 2), (4, 2, 1, 1), (1, 1, 0, 1)]
+        {
+            let mut model = TypedModel::default();
+            let s = model.symbols.sym("S");
+            let input = model.add_source("input", i64::fact(dims!(1, 1, s)))?;
+            let copies = MultiBroadcastTo::new(dims!(batch, 3, s).into());
+            let copies = model.wire_node("copies", copies, &[input])?[0];
+            let slice = model.wire_node("slice", Slice::new(axis, 1, 2), &[copies])?[0];
+            model.select_output_outlets(&[copies, slice])?;
+            let inputs = tvec!(tensor3(&[[[5i64, 6, 7]]]).into_tvalue());
+            let expected = model.clone().into_runnable()?.run(inputs.clone())?;
+            Rewriter::default()
+                .with_rule_for("slice", slice_before_broadcast)
+                .rewrite(&(), &mut model)?;
+            let count = |is: fn(&TypedNode) -> bool| model.nodes().iter().filter(|n| is(n)).count();
+            assert_eq!(count(|n| n.op_is::<Slice>()), slices, "{model}");
+            assert_eq!(count(|n| n.op_is::<MultiBroadcastTo>()), broadcasts, "{model}");
+            assert_eq!(model.into_runnable()?.run(inputs)?, expected);
+        }
+        Ok(())
+    }
+
+    /// The first row of a mask, which has one only if it is not empty.
+    #[test]
+    fn slices_out_of_proven_bounds_are_left() -> TractResult<()> {
+        for (assertion, end, slices) in
+            [(Some("S>=1"), 1, 0), (Some("S>=1"), 2, 1), (Some("S>=2"), 2, 0), (None, 1, 1)]
+        {
+            let mut model = TypedModel::default();
+            let s = model.symbols.sym("S");
+            if let Some(assertion) = assertion {
+                model.symbols.add_assertion(assertion)?;
+            }
+            let input = model.add_source("input", i64::fact(dims!(1, s)))?;
+            let copies = MultiBroadcastTo::new(dims!(s, s).into());
+            let copies = model.wire_node("copies", copies, &[input])?;
+            let slice = model.wire_node("slice", Slice::new(0, 0, end), &copies)?;
+            model.select_output_outlets(&slice)?;
+            Rewriter::default()
+                .with_rule_for("slice", slice_before_broadcast)
+                .rewrite(&(), &mut model)?;
+            let left = model.nodes().iter().filter(|n| n.op_is::<Slice>()).count();
+            assert_eq!(left, slices, "{assertion:?}, ..{end}: {model}");
+        }
+        Ok(())
     }
 
     #[test]

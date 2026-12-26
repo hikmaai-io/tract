@@ -45,7 +45,9 @@ use tract_gpu::ops::group_norm::{
 };
 use tract_gpu::ops::nan_replace::GpuNanReplace;
 use tract_gpu::ops::scaled_masked_softmax::GpuScaledMaskedSoftmax;
-use tract_gpu::rewrite_rules::broadcast::{compute_before_broadcast, read_mask_before_broadcast};
+use tract_gpu::rewrite_rules::broadcast::compute_before_broadcast;
+use tract_gpu::rewrite_rules::broadcast::read_mask_before_broadcast;
+use tract_gpu::rewrite_rules::broadcast::slice_before_broadcast;
 use tract_gpu::rewrite_rules::by_distance::index_by_distance;
 use tract_gpu::rewrite_rules::float_gather_indices::float_gather_nd_indices;
 use tract_gpu::rewrite_rules::gather_elements::read_indices_before_broadcast;
@@ -168,6 +170,7 @@ impl CudaTransform {
             .with_rule_for("map_before_broadcast", compute_before_broadcast::<ElementWiseOp>)
             .with_rule_for("combine_before_broadcast", compute_before_broadcast::<TypedBinOp>)
             .with_rule_for("select_before_broadcast", compute_before_broadcast::<Iff>)
+            .with_rule_for("slice_before_broadcast", slice_before_broadcast)
             .rewrite(&(), model)?;
 
         Rewriter::default()
