@@ -801,7 +801,7 @@ mod tests {
         Ok(())
     }
 
-    /// The kernels a context needs to start compile for the cards before asynchronous copies.
+    /// The kernels a context needs to start compile for the cards before sm_80.
     #[test]
     fn eager_libraries_compile_for_turing() -> TractResult<()> {
         let mut context = cuda_context().clone();

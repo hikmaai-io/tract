@@ -171,10 +171,10 @@ impl LibraryName {
         Self::Fft,
     ];
 
-    /// Whether the library compiles for a card of this major compute capability: flash attention
-    /// loads its tiles with asynchronous copies, which came with 8.0.
+    /// Whether the library compiles for a card of this major compute capability, where 7 is 7.5:
+    /// the tensor-core kernels read their tiles with `ldmatrix`, which 7.0 does not have.
     pub fn compiles_for(&self, compute_major: i32) -> bool {
-        *self != Self::FlashAttn || compute_major >= 8
+        !matches!(self, Self::FlashAttn | Self::GgmlQ(_)) || compute_major >= 7
     }
 
     pub fn content(&self) -> &str {

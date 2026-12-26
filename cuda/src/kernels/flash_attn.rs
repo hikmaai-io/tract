@@ -260,6 +260,9 @@ mod tests {
     ) -> TractResult<()> {
         ensure!(!(create_mask && is_causal));
         for dt in [DatumType::F16, DatumType::BF16] {
+            if !CudaFlashAttn::is_supported_dt(dt) {
+                continue;
+            }
             run_test_case_dt(
                 dt,
                 batch,
@@ -398,6 +401,9 @@ mod tests {
             for (dt, lowest) in
                 [(DatumType::F16, f16::MIN.to_f32()), (DatumType::BF16, bf16::MIN.to_f32())]
             {
+                if !CudaFlashAttn::is_supported_dt(dt) {
+                    continue;
+                }
                 let tensor = |shape: &[usize], value: &dyn Fn(usize) -> f32| {
                     let values: Vec<f32> = (0..shape.iter().product()).map(value).collect();
                     TractResult::Ok(
