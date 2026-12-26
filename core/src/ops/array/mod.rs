@@ -15,6 +15,7 @@ mod scatter_nd;
 mod slice;
 pub mod strided_slice;
 mod tile;
+mod toeplitz;
 mod topk;
 mod trilu;
 
@@ -36,5 +37,6 @@ pub use self::scatter_nd::{ScatterNd, ScatterReduction};
 pub use self::slice::Slice;
 pub use self::strided_slice::StridedSlice;
 pub use self::tile::{DynTile, Tile};
+pub use self::toeplitz::Toeplitz;
 pub use self::topk::Topk;
 pub use self::trilu::Trilu;
