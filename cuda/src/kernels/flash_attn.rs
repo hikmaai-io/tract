@@ -126,6 +126,9 @@ impl CudaFlashAttn {
 
         ensure!(n_qh % k.shape()[1] == 0);
         ensure!(k.shape()[0] == b);
+        if out.len() == 0 {
+            return Ok(());
+        }
 
         let head_ratio = n_qh / k.shape()[1];
         let block_q = 64;
@@ -374,6 +377,19 @@ mod tests {
                     .eval(stream, &views[0], &views[1], &views[2], None, 0.125, is_causal)?;
                 strided.to_host()?.close_enough(&*packed.to_host()?, Approximation::Exact)?;
             }
+            Ok(())
+        })
+    }
+
+    /// Q, K and V in one tensor without rows: the windows on K and V start past its end.
+    #[test]
+    fn attention_over_an_empty_sequence() -> TractResult<()> {
+        crate::with_cuda_stream(|_| {
+            let qkv = Tensor::zero::<f16>(&[1, 0, 6, 64])?.into_device()?;
+            let qkv = qkv.reshaped(tvec!(1, 6, 0, 64))?.restrided(tvec!(0, 64, 384, 1))?;
+            let output = crate::ops::CudaFlashAttention::new(0.125, false, true, true)
+                .eval(&EvalContext::out_of_plan(), tvec!(qkv.into_tensor().into_tvalue()))?;
+            assert_eq!(output[0].shape(), [1, 0, 2, 64]);
             Ok(())
         })
     }

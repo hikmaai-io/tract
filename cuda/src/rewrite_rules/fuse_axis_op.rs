@@ -30,8 +30,9 @@ fn can_fuse_move(model: &TypedModel, axis_node: &TypedNode) -> bool {
 /// Flash attention reads Q, K and V through their strides as long as the head dim stays
 /// innermost; its mask is read row-contiguous.
 fn flash_reads_move(axis_node: &TypedNode, flash: &TypedNode) -> bool {
-    let feeds_qkv = flash.inputs[..3].iter().any(|i| i.node == axis_node.id);
-    let feeds_mask = flash.inputs[3..].iter().any(|i| i.node == axis_node.id);
+    let qkv = flash.op_as::<crate::ops::CudaFlashAttention>().map_or(0, |op| op.qkv_inputs());
+    let feeds_qkv = flash.inputs[..qkv].iter().any(|i| i.node == axis_node.id);
+    let feeds_mask = flash.inputs[qkv..].iter().any(|i| i.node == axis_node.id);
     let keeps_head_dim = axis_node
         .op_as::<GpuAxisOp>()
         .is_some_and(|op| matches!(op.inner, AxisOp::Move(from, to) if from.max(to) < 3));

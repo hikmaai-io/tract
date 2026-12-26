@@ -1,0 +1,34 @@
+version 1.0;
+
+extension tract_registry tract_core;
+extension tract_registry tract_transformers;
+extension tract_symbol B;
+extension tract_symbol S;
+extension tract_assert B>=1;
+extension tract_assert S>=1;
+
+fragment heads( x: tensor<scalar>, w: tensor<scalar>, b: tensor<scalar> ) -> ( y: tensor<scalar> )
+{
+    y = transpose(reshape(add(matmul(x, w), b), shape = [0, 0, 2, 64]), axes = [0, 2, 1, 3]);
+}
+
+# The self attention of a post-norm encoder in f16: Q, K and V are three projections of the same
+# activations, and the heads go back inside the sequence for the output projection.
+graph network( x, mask ) -> ( output )
+{
+    x = tract_core_external(shape = [B, S, 16], datum_type = 'f16');
+    mask = tract_core_external(shape = [B, 1, S, S], datum_type = 'f16');
+    w_q = tract_core_cast(variable<scalar>(label = 'w_q', shape = [1, 16, 128]), to = 'f16');
+    b_q = tract_core_cast(variable<scalar>(label = 'b_q', shape = [1, 1, 128]), to = 'f16');
+    w_k = tract_core_cast(variable<scalar>(label = 'w_k', shape = [1, 16, 128]), to = 'f16');
+    b_k = tract_core_cast(variable<scalar>(label = 'b_k', shape = [1, 1, 128]), to = 'f16');
+    w_v = tract_core_cast(variable<scalar>(label = 'w_v', shape = [1, 16, 128]), to = 'f16');
+    b_v = tract_core_cast(variable<scalar>(label = 'b_v', shape = [1, 1, 128]), to = 'f16');
+    w_o = tract_core_cast(variable<scalar>(label = 'w_o', shape = [1, 128, 16]), to = 'f16');
+    b_o = tract_core_cast(variable<scalar>(label = 'b_o', shape = [1, 1, 16]), to = 'f16');
+    y = add(x, mul(x, x));
+    attention = tract_transformers_sdpa(heads(y, w_q, b_q), heads(y, w_k, b_k), heads(y, w_v, b_v), mask,
+        scale = 0.125, datum_type = 'f16', acc_datum_type = 'f32', is_causal = false);
+    merged = reshape(transpose(attention, axes = [0, 2, 1, 3]), shape = [0, 0, -1]);
+    output = add(matmul(merged, w_o), b_o);
+}

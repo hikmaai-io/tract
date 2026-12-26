@@ -12,6 +12,7 @@ pub use view::*;
 use num_traits::AsPrimitive;
 use std::ffi::c_void;
 use std::fmt::Display;
+use std::ops::Range;
 use tract_core::internal::*;
 use tract_core::tract_linalg::block_quant::BlockQuantFact;
 use tract_data::itertools::Itertools;
@@ -215,18 +216,29 @@ impl DeviceTensor {
     /// The result is strided wherever `axis` is not the outermost: a consumer
     /// has to read shape and strides rather than assume a packed tensor.
     pub fn prefix_window(&self, axis: usize, len: usize) -> TractResult<DeviceTensor> {
+        self.window(axis, 0..len)
+    }
+
+    /// The elements of `range` along `axis`, as a turn-scoped view keeping this tensor's strides.
+    /// The contract is the one of [`DeviceTensor::prefix_window`].
+    pub fn window(&self, axis: usize, range: Range<usize>) -> TractResult<DeviceTensor> {
         ensure!(axis < self.rank(), "axis {axis} out of rank {}", self.rank());
         ensure!(
-            len <= self.shape()[axis],
-            "window of {len} on axis {axis} of extent {}",
+            range.start <= range.end && range.end <= self.shape()[axis],
+            "window of {range:?} on axis {axis} of extent {}",
             self.shape()[axis]
         );
         ensure!(!self.is_exotic(), "an exotic tensor carries no shape to window");
         let mut shape: TVec<usize> = self.shape().into();
-        shape[axis] = len;
+        shape[axis] = range.len();
+        let start = if shape.contains(&0) {
+            0
+        } else {
+            range.start * usize::try_from(self.strides()[axis])? * self.datum_type().size_of()
+        };
         let (buffer, offset_bytes) = match self {
-            Self::Owned(owned) => (Arc::new(tract_core::dyn_clone::clone_box(&**owned)), 0),
-            Self::View(view) => (Arc::clone(&view.buffer), view.offset_bytes),
+            Self::Owned(owned) => (Arc::new(tract_core::dyn_clone::clone_box(&**owned)), start),
+            Self::View(view) => (Arc::clone(&view.buffer), view.offset_bytes + start),
         };
         Ok(DeviceView {
             buffer,
