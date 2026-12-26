@@ -13,7 +13,7 @@ For normal usage we recommend adopting the **`tract` facade crate** (the public 
 
 ### Errors instead of panics
 
-- **A malformed model, input or argument returns an error instead of panicking.** tract aims at being panic-free for whatever a caller controls through the `tract` facade and the C and Python bindings: a panic a model file, an input or an argument can trigger is a bug. Loaders now validate what they read:
+- **A malformed model, input or argument returns an error instead of panicking.** This is not a policy change: tract has always meant to be panic-free for whatever a caller controls through the `tract` facade and the C and Python bindings. The rule is now written down (a panic a model file, an input or an argument can trigger is a bug; invariants tract establishes itself stay assertions), and the places that strayed from it are fixed. Loaders now validate what they read:
   - ONNX: axes from attributes and constant inputs are range-checked, Squeeze and Unsqueeze refuse repeated axes, Pad and opset-1 Slice check the lengths of their pads, starts and ends, and Pow refuses operands with no common type.
   - NNEF: negative values for unsigned arguments are refused (`concat` or `unstack` with `axis = -1` panicked), and so are out-of-range reshape, pad, conv, unstack and scan arguments and a `.dat` header with no payload.
   - TFLite: every index the file holds (tensors, buffers, operator codes, operator inputs and outputs) is bounds-checked; axes, pads, slices, strides and filter sizes are range-checked; unsupported paddings and constant types are reported. An omitted optional input (`-1`) is refused.
