@@ -200,8 +200,8 @@ impl TractCudaContext {
     }
 
     pub fn compile_cubins(&self) -> TractResult<()> {
-        let compute_major = self.device_properties.major;
-        for lib in LibraryName::EAGER.into_iter().filter(|lib| lib.compiles_for(compute_major)) {
+        let capability = (self.device_properties.major, self.device_properties.minor);
+        for lib in LibraryName::EAGER.into_iter().filter(|lib| lib.compiles_for(capability)) {
             self.compile_cubin(lib)?;
         }
         Ok(())

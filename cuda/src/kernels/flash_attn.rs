@@ -22,7 +22,8 @@ impl fmt::Display for CudaFlashAttn {
 impl CudaFlashAttn {
     /// Whether the kernels compile for the card in use.
     pub fn runs_on_this_card() -> bool {
-        LibraryName::FlashAttn.compiles_for(cuda_context().properties().major)
+        let properties = cuda_context().properties();
+        LibraryName::FlashAttn.compiles_for((properties.major, properties.minor))
     }
 
     /// Shared-memory row width the kernel uses for head dim `d` (zero-padded), or `None` when

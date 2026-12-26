@@ -171,10 +171,10 @@ impl LibraryName {
         Self::Fft,
     ];
 
-    /// Whether the library compiles for a card of this major compute capability, where 7 is 7.5:
-    /// the tensor-core kernels read their tiles with `ldmatrix`, which 7.0 does not have.
-    pub fn compiles_for(&self, compute_major: i32) -> bool {
-        !matches!(self, Self::FlashAttn | Self::GgmlQ(_)) || compute_major >= 7
+    /// Whether the library compiles for a card of this compute capability, major and minor: the
+    /// tensor-core kernels read their tiles with `ldmatrix`, which came with 7.5.
+    pub fn compiles_for(&self, capability: (i32, i32)) -> bool {
+        !matches!(self, Self::FlashAttn | Self::GgmlQ(_)) || capability >= (7, 5)
     }
 
     pub fn content(&self) -> &str {
