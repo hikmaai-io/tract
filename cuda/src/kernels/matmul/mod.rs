@@ -352,6 +352,74 @@ where
     Ok(())
 }
 
+/// One f16 product per head, `activs[b, h, m, k] * weights[h, n, k]` transposed, times `alpha`, into
+/// `out[h, b * m, n]`. `activs` can be laid out in any way that leaves `k` contiguous; the batch is
+/// one more dispatch per element unless its rows follow one another.
+pub fn dispatch_heads_f16(
+    stream: &TractCudaStream,
+    activs: &DeviceTensor,
+    weights: &DeviceTensor,
+    alpha: f32,
+    out: &DeviceTensor,
+) -> TractResult<()> {
+    let &[b, h, m, k] = activs.shape() else { bail!("Activations of rank 4") };
+    let &[_, n, _] = weights.shape() else { bail!("Weights of rank 3") };
+    ensure!(weights.shape() == [h, n, k] && out.shape() == [h, b * m, n]);
+    ensure!([activs, weights, out].iter().all(|t| t.datum_type() == f16::datum_type()));
+    ensure!([weights, out].iter().all(|t| t.strides() == &*Tensor::natural_strides(t.shape())));
+    let &[by_batch, by_head, by_row, 1] = activs.strides() else {
+        bail!("Activations {:?} without contiguous rows", activs.strides())
+    };
+    let by_row = if m == 1 { by_batch } else { by_row };
+    ensure!(by_head >= 0 && (b * m == 1 || by_row >= k as isize));
+    let one_dispatch = b == 1 || m == 1 || by_batch == by_row * m as isize;
+    let (parts, rows) = if one_dispatch {
+        (tvec!(activs.clone()), b * m)
+    } else {
+        ((0..b).map(|ix| activs.window(0, ix..ix + 1)).collect::<TractResult<_>>()?, m)
+    };
+
+    let events = stream.record_profile_events()?;
+    let weight_view = get_cuda_view(weights);
+    for (ix, part) in parts.iter().enumerate() {
+        let size = f16::datum_type().size_of();
+        let out_offset = ix * m * n * size;
+        let mut out_view =
+            get_sliced_cuda_view_mut(out, out_offset, out.len() * size - out_offset)?;
+        let config = cublas::StridedBatchedConfig {
+            gemm: cublas::GemmConfig {
+                transa: cublas::sys::cublasOperation_t::CUBLAS_OP_T,
+                transb: cublas::sys::cublasOperation_t::CUBLAS_OP_N,
+                m: n as i32,
+                n: rows as i32,
+                k: k as i32,
+                alpha: f16::from_f32(alpha),
+                lda: k as i32,
+                ldb: by_row.max(k as isize) as i32,
+                beta: f16::from_f32(0.0),
+                ldc: n as i32,
+            },
+            batch_size: h as i32,
+            stride_a: (n * k) as _,
+            stride_b: by_head as _,
+            stride_c: (b * m * n) as _,
+        };
+        let activ_view = get_cuda_view(part);
+        unsafe {
+            stream.cublas().gemm_strided_batched(
+                config,
+                &weight_view.transmute::<f16>(weight_view.len() / size).unwrap(),
+                &activ_view.transmute::<f16>(activ_view.len() / size).unwrap(),
+                &mut out_view.transmute_mut::<f16>(out_view.len() / size).unwrap(),
+            )
+        }?;
+    }
+    if let Some((start, end)) = events {
+        stream.finish_profile_entry(start, end)?;
+    }
+    Ok(())
+}
+
 /// f16 or bf16 GEMM with the per-output-feature `bias` (length `n`) added by cuBLASLt's bias
 /// epilogue, in the F32 accumulator before the output is rounded. `F` is the type of the
 /// activations, weights, bias and output.

@@ -209,6 +209,9 @@ impl CudaTransform {
             .with_rule_for("fuse_layer_norm_residual", fuse_layer_norm_residual)
             .rewrite(&(), model)?;
         Rewriter::default()
+            .with_rule_for("fuse_relative_bias", rewrite_rules::fuse_relative_bias)
+            .rewrite(&(), model)?;
+        Rewriter::default()
             .with_rule_for("fuse_move_axis", rewrite_rules::fuse_move_axis)
             .rewrite(&(), model)?;
         Rewriter::default()

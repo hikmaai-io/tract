@@ -51,6 +51,7 @@ pub fn all_functions() -> Vec<String> {
     functions.extend(
         crate::kernels::CUDA_DT.into_iter().flat_map(|dt| gather_elements::kernel_name(dt).ok()),
     );
+    functions.insert(crate::kernels::relative_bias::KERNEL_NAME.to_string());
 
     functions
         .extend(crate::kernels::CUDA_DT.into_iter().flat_map(|dt| gather_nd::kernel_name(dt).ok()));

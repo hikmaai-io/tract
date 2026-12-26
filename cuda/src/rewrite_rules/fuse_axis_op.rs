@@ -23,20 +23,22 @@ fn can_fuse_move(model: &TypedModel, axis_node: &TypedNode) -> bool {
             || node.op_is::<tract_gpu::ops::pulse::GpuPulsePad>()
             || node.op_is::<tract_gpu::ops::binary::GpuBinOp>()
             || node.op_is::<crate::ops::CudaIff>()
-            || (node.op_is::<crate::ops::CudaFlashAttention>() && flash_reads_move(axis_node, node))
+            || attention_reads_move(axis_node, node)
     })
 }
 
-/// Flash attention reads Q, K and V through their strides as long as the head dim stays
-/// innermost; its mask is read row-contiguous.
-fn flash_reads_move(axis_node: &TypedNode, flash: &TypedNode) -> bool {
-    let qkv = flash.op_as::<crate::ops::CudaFlashAttention>().map_or(0, |op| op.qkv_inputs());
-    let feeds_qkv = flash.inputs[..qkv].iter().any(|i| i.node == axis_node.id);
-    let feeds_mask = flash.inputs[qkv..].iter().any(|i| i.node == axis_node.id);
+/// Flash attention and the relative biases read Q, K and V through their strides as long as the head
+/// dim stays innermost; their other inputs are read row-contiguous.
+fn attention_reads_move(axis_node: &TypedNode, node: &TypedNode) -> bool {
+    let flash = node.op_as::<crate::ops::CudaFlashAttention>().map(|op| op.qkv_inputs());
+    let bias = node.op_as::<crate::ops::CudaRelativeBias>().map(|op| op.qk_inputs());
+    let Some(strided) = flash.or(bias) else { return false };
+    let feeds_strided = node.inputs[..strided].iter().any(|i| i.node == axis_node.id);
+    let feeds_others = node.inputs[strided..].iter().any(|i| i.node == axis_node.id);
     let keeps_head_dim = axis_node
         .op_as::<GpuAxisOp>()
         .is_some_and(|op| matches!(op.inner, AxisOp::Move(from, to) if from.max(to) < 3));
-    feeds_qkv && !feeds_mask && keeps_head_dim
+    feeds_strided && !feeds_others && keeps_head_dim
 }
 
 pub fn collect_chain_of_axis_ops<'a>(

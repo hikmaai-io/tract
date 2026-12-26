@@ -14,7 +14,7 @@ use tract_gpu::tensor::DeviceTensorExt;
 use crate::kernels::nn::{cuda_sum_softmax_dispatch, is_sum_softmax_supported_dt};
 
 /// The value of a constant of one element.
-fn fill_value(model: &TypedModel, outlet: OutletId) -> TractResult<Option<Arc<Tensor>>> {
+pub(super) fn fill_value(model: &TypedModel, outlet: OutletId) -> TractResult<Option<Arc<Tensor>>> {
     rule_if_some!(konst = model.node(outlet.node).op_as::<Const>());
     rule_ensure!(konst.val().len() == 1);
     Ok(Some(match konst.val().as_device_tensor() {
@@ -24,7 +24,10 @@ fn fill_value(model: &TypedModel, outlet: OutletId) -> TractResult<Option<Arc<Te
 }
 
 /// The node behind `outlet`, if nothing else reads it.
-fn only_read_here(model: &TypedModel, outlet: OutletId) -> TractResult<Option<&TypedNode>> {
+pub(super) fn only_read_here(
+    model: &TypedModel,
+    outlet: OutletId,
+) -> TractResult<Option<&TypedNode>> {
     let node = model.node(outlet.node);
     let single = node.outputs.len() == 1 && node.outputs[0].successors.len() == 1;
     Ok(Some(node).filter(|_| single && !model.outputs.contains(&outlet)))
@@ -109,7 +112,7 @@ pub fn fuse_sum_softmax(
 }
 
 /// The sum of two tensors of type `dt` and of the shape it has at `outlet`, if only read there.
-fn addition(
+pub(super) fn addition(
     model: &TypedModel,
     outlet: OutletId,
     dt: DatumType,

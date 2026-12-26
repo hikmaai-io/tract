@@ -657,3 +657,35 @@ extern "C" __global__ void topk_chunk_keys(const unsigned long long *keys,
     topk_sort_chunk(s);
     topk_store_chunk(s, out, row, chunk, k, out_len);
 }
+
+// Relative position biases of an attention: for head h, query i and key j, the score of the query
+// at to_keys[i, j] plus that of the key at to_queries[j, i], or `fill` where `filled` holds. The
+// scores are [2 * heads, batch * len, n], those of the queries first; indices wrap and default to 0
+// as in gather above.
+static __device__ __forceinline__ float relative_score(const __half *row, int64_t k, int64_t n) {
+    k += k < 0 ? n : 0;
+    return (k < 0 || k >= n) ? 0.0f : __half2float(row[k]);
+}
+
+extern "C" __global__ void relative_bias_f16(
+    const __half *scores, const int64_t *to_keys, const int64_t *to_queries, const bool *filled,
+    __half *output, const int32_t batch, const int32_t heads, const int32_t len, const int32_t n,
+    const int64_t filled_b, const int64_t filled_h, const int64_t filled_i, const int64_t filled_j,
+    const float fill) {
+    const int32_t cols = (len + blockDim.x - 1) / blockDim.x;
+    const int64_t j = (int64_t)(blockIdx.x % cols) * blockDim.x + threadIdx.x;
+    const int64_t i = (int64_t)(blockIdx.x / cols) * blockDim.y + threadIdx.y;
+    if (i >= len || j >= len)
+        return;
+    const int64_t b = blockIdx.z, h = blockIdx.y;
+    __half *dst = output + ((b * heads + h) * len + i) * len + j;
+    if (filled[b * filled_b + h * filled_h + i * filled_i + j * filled_j]) {
+        *dst = __float2half(fill);
+        return;
+    }
+    const int64_t rows = (int64_t)batch * len;
+    const __half *query = scores + (h * rows + b * len + i) * n;
+    const __half *key = scores + ((heads + h) * rows + b * len + j) * n;
+    *dst = __float2half(relative_score(query, to_keys[i * len + j], n) +
+                        relative_score(key, to_queries[j * len + i], n));
+}

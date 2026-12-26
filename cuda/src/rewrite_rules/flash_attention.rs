@@ -84,7 +84,7 @@ fn triple_heads(
 }
 
 /// Constants of the same shape, one after the other along `axis`.
-fn stack(tensors: &[&DeviceTensor], axis: usize) -> TractResult<Const> {
+pub(super) fn stack(tensors: &[&DeviceTensor], axis: usize) -> TractResult<Const> {
     let len = tensors[0].shape()[axis];
     let mut shape: TVec<usize> = tensors[0].shape().into();
     shape[axis] = tensors.len() * len;

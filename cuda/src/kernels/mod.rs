@@ -15,6 +15,7 @@ mod iff;
 pub(crate) mod launch_args;
 pub mod matmul;
 pub mod nn;
+pub mod relative_bias;
 pub mod routing;
 pub mod silu_mul;
 pub(crate) mod utils;
