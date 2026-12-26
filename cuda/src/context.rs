@@ -9,7 +9,8 @@ use tract_gpu::tensor::{DeviceTensor, OwnedDeviceTensor};
 use std::cell::{Cell, RefCell, RefMut};
 use std::mem::MaybeUninit;
 use std::ops::Deref;
-use std::sync::{OnceLock, RwLock};
+use std::rc::Rc;
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 
 use tract_core::internal::*;
 
@@ -20,6 +21,7 @@ use cudarc::driver::{CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice
 
 use crate::kernels::matmul::cublaslt::CublasLt;
 use crate::kernels::{COMMON_H, LibraryName, cubin_dir};
+use crate::ops::ConvScratch;
 use crate::tensor::{CudaTensor, UploadStaging};
 
 use cudarc::nvrtc::result::{compile_program, destroy_program, get_program_log};
@@ -52,19 +54,107 @@ pub fn cuda_context() -> &'static TractCudaContext {
 }
 
 thread_local! {
-    static CUDA_STREAM: std::cell::OnceCell<TractCudaStream> = const { std::cell::OnceCell::new() };
+    /// The stream lent to the outermost [`with_cuda_stream`] running on this thread.
+    static LENT_STREAM: RefCell<Option<Rc<TractCudaStream>>> = const { RefCell::new(None) };
 }
 
-/// Runs `f` on this thread's stream, creating it on first use. A failed creation
-/// is returned as an error and retried on the next call.
+/// The streams nobody runs on. There are as many streams as calls ever overlapped.
+static IDLE_STREAMS: StreamPool = StreamPool(Mutex::new(Vec::new()));
+
+/// The streams lent to all threads.
+static RUNNING_STREAMS: Mutex<Vec<Arc<CudaStream>>> = Mutex::new(Vec::new());
+
+/// Runs `f` on a CUDA stream no other thread runs on. Nested calls get the same one, so a turn holds
+/// one stream from beginning to end, and two turns, on one thread or two, may get different ones.
+///
+/// The stream goes back to the pool however `f` ends, once the card is through with its work: what
+/// `f` wrote is there for any stream to read.
 pub fn with_cuda_stream<R>(f: impl FnOnce(&TractCudaStream) -> TractResult<R>) -> TractResult<R> {
-    CUDA_STREAM.with(|cell| {
-        if let Some(stream) = cell.get() {
-            return f(stream);
+    if let Some(stream) = lent_stream() {
+        return f(&stream);
+    }
+    let loan = IDLE_STREAMS.lend()?;
+    let result = lent_stream().context("No CUDA stream was lent").and_then(|stream| f(&stream))?;
+    loan.give_back()?;
+    Ok(result)
+}
+
+/// The stream this thread is running on, if any.
+fn lent_stream() -> Option<Rc<TractCudaStream>> {
+    LENT_STREAM.try_with(|stream| stream.borrow().clone()).ok().flatten()
+}
+
+/// Whether `stream` is the one this thread is running on.
+pub fn runs_on(stream: &Arc<CudaStream>) -> bool {
+    LENT_STREAM
+        .try_with(|lent| lent.borrow().as_ref().is_some_and(|it| Arc::ptr_eq(&it.inner, stream)))
+        .unwrap_or(false)
+}
+
+/// Makes `stream` wait for what the others are running now. A buffer allocated on `stream` is then
+/// safe to free: no thread takes it up any more, but a turn on another stream may have launched work
+/// on it.
+pub fn wait_for_running_streams(stream: &Arc<CudaStream>) -> TractResult<()> {
+    let running = lock(&RUNNING_STREAMS).clone();
+    for other in running.iter().filter(|it| !Arc::ptr_eq(it, stream)) {
+        stream.join(other)?;
+    }
+    Ok(())
+}
+
+/// Calls `f` on every stream this thread may touch: the one it runs on and the idle ones.
+pub fn for_streams_at_hand(f: impl Fn(&TractCudaStream)) {
+    if let Some(stream) = lent_stream() {
+        f(&stream);
+    }
+    lock(&IDLE_STREAMS.0).iter().for_each(f);
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A stack: a stream that has just run has its workspaces and its products ready.
+struct StreamPool(Mutex<Vec<TractCudaStream>>);
+
+impl StreamPool {
+    /// Lends this thread the last stream given back, or a new one, until the loan is dropped.
+    fn lend(&self) -> TractResult<StreamLoan<'_>> {
+        let idle = lock(&self.0).pop();
+        let stream = match idle {
+            Some(stream) => {
+                stream.context().bind_to_thread()?;
+                stream
+            }
+            None => TractCudaStream::new()?,
+        };
+        lock(&RUNNING_STREAMS).push(stream.inner.clone());
+        LENT_STREAM.set(Some(Rc::new(stream)));
+        Ok(StreamLoan(self))
+    }
+}
+
+struct StreamLoan<'a>(&'a StreamPool);
+
+impl StreamLoan<'_> {
+    /// Waits for the work of the stream and puts it back. A stream that fails to finish is dropped.
+    fn give_back(&self) -> TractResult<()> {
+        let Some(stream) = LENT_STREAM.take().and_then(Rc::into_inner) else { return Ok(()) };
+        stream.profile_log.take();
+        let finished = stream.synchronize();
+        lock(&RUNNING_STREAMS).retain(|it| !Arc::ptr_eq(it, &stream.inner));
+        finished.context("A CUDA stream did not finish its work")?;
+        lock(&self.0.0).push(stream);
+        Ok(())
+    }
+}
+
+impl Drop for StreamLoan<'_> {
+    fn drop(&mut self) {
+        if let Err(e) = self.give_back() {
+            log::warn!("tract-cuda: {e:?}");
         }
-        let stream = TractCudaStream::new()?;
-        f(cell.get_or_init(|| stream))
-    })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -141,9 +231,10 @@ impl TractCudaContext {
         let context =
             CudaContext::new(0).with_context(|| "Could not find system default CUDA device")?;
 
-        // Each thread runs its own stream over thread-local, per-run tensors; shared weights are
-        // read-only. cudarc's automatic cross-stream SyncOnDrop event tracking (a CudaEvent per
-        // buffer use) is therefore pure overhead — the caller owns synchronization.
+        // Each turn runs on its own stream over its own tensors; shared weights are read-only, and
+        // `with_cuda_stream` waits for the turn before another stream reads what it wrote. cudarc's
+        // automatic cross-stream SyncOnDrop event tracking (a CudaEvent per buffer use) is
+        // therefore pure overhead.
         unsafe { context.disable_event_tracking() };
         let trims_pool = context.has_async_alloc()
             && take_over_pool(&context).unwrap_or_else(|e| {
@@ -474,12 +565,18 @@ pub struct TractCudaStream {
     current_node_id: Cell<usize>,
     cudnn_workspace: RefCell<Option<CudaSlice<u8>>>,
     upload_staging: RefCell<Option<UploadStaging>>,
+    pub conv_scratch: RefCell<ConvScratch>,
 }
+
+// SAFETY: the stream comes with the handles of cuDNN and cuBLASLt made for it, and with all that
+// refers to them: products and descriptors ready to launch. None holds state of the thread that made
+// it, and NVIDIA only asks that no two threads use a handle at the same time. The pool lends a stream
+// to one thread at a time, and nothing outside it keeps a handle between two loans.
+unsafe impl Send for TractCudaStream {}
 
 impl TractCudaStream {
     fn new() -> TractResult<TractCudaStream> {
-        let stream =
-            cuda_context().new_stream().context("Could not create a per-thread CUDA stream")?;
+        let stream = cuda_context().new_stream().context("Could not create a CUDA stream")?;
         let cublas = CudaBlas::new(stream.clone()).context(
             "CudaBlas::new failed: libcublas loaded but the handle could not be created",
         )?;
@@ -488,8 +585,6 @@ impl TractCudaStream {
              Version mismatch between libcudnn and the CUDA runtime is the most common cause.",
         )?;
 
-        // Log once per stream — typically one per thread. Debug-level because the first stream's
-        // INFO-level summary already captured the versions via info_once below.
         log_library_versions_once();
 
         Ok(TractCudaStream {
@@ -501,6 +596,7 @@ impl TractCudaStream {
             current_node_id: Cell::new(0),
             cudnn_workspace: RefCell::new(None),
             upload_staging: RefCell::new(None),
+            conv_scratch: RefCell::default(),
         })
     }
 
@@ -554,7 +650,8 @@ impl TractCudaStream {
         Ok(Some(RefMut::map(ws, |ws| ws.as_mut().unwrap())))
     }
 
-    /// Enable GPU profiling. Kernel launches will record timing events.
+    /// Enable GPU profiling, until the stream goes back to the pool. Kernel launches will record
+    /// timing events.
     pub fn enable_profiling(&self) {
         *self.profile_log.borrow_mut() = Some(Vec::new());
     }
@@ -754,7 +851,7 @@ fn cuda_pkg_suffix() -> String {
 
 /// Log cuBLAS / cuDNN / cudart versions and device property summary at INFO level, exactly once
 /// per process. Called from every `TractCudaStream::new`, but the `OnceLock` guard ensures we
-/// don't spam the log when user code creates one stream per thread.
+/// don't spam the log.
 fn log_library_versions_once() {
     static ONCE: OnceLock<()> = OnceLock::new();
     ONCE.get_or_init(|| {
@@ -781,6 +878,104 @@ fn log_library_versions_once() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tract_gpu::tensor::IntoDevice;
+
+    fn lent_to(pool: &StreamPool) -> TractResult<usize> {
+        let _loan = pool.lend()?;
+        Ok(lent_stream().context("Nothing lent")?.cu_stream() as usize)
+    }
+
+    #[test]
+    fn a_stream_goes_from_one_thread_to_the_next() -> TractResult<()> {
+        cuda_context();
+        let pool = StreamPool(Mutex::new(vec![]));
+        let first = lent_to(&pool)?;
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                let other = scope.spawn(|| lent_to(&pool)).join().unwrap()?;
+                ensure!(other == first);
+            }
+            TractResult::Ok(())
+        })?;
+        let overlapping = {
+            let _loan = pool.lend()?;
+            std::thread::scope(|scope| scope.spawn(|| lent_to(&pool)).join().unwrap())?
+        };
+        assert_ne!(overlapping, first);
+        assert_eq!(lock(&pool.0).len(), 2);
+        assert_eq!(lent_to(&pool)?, first);
+        Ok(())
+    }
+
+    #[test]
+    fn a_stream_comes_back_from_an_error_and_from_a_panic() -> TractResult<()> {
+        cuda_context();
+        let nested = |fail: &dyn Fn() -> TractResult<()>| {
+            with_cuda_stream(|_| {
+                let outer = lent_stream().context("Nothing lent")?;
+                with_cuda_stream(|inner| {
+                    ensure!(Arc::ptr_eq(inner, &outer));
+                    fail()
+                })
+            })
+        };
+        assert!(nested(&|| bail!("failed")).is_err());
+        assert!(lent_stream().is_none());
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            nested(&|| panic!("a kernel panicked"))
+        }));
+        assert!(panicked.is_err());
+        assert!(lent_stream().is_none());
+        nested(&|| Ok(()))
+    }
+
+    /// A buffer one stream allocated drops while another still copies it: its memory must not serve
+    /// the next allocation of the first before the copies are over, whichever thread drops it.
+    #[test]
+    fn a_buffer_outlives_the_copies_of_another_stream() -> TractResult<()> {
+        cuda_context();
+        let (first, second) = (StreamPool(Mutex::new(vec![])), StreamPool(Mutex::new(vec![])));
+        let len = 8 << 20;
+        let on_first = |value: u8| -> TractResult<DeviceTensor> {
+            let _loan = first.lend()?;
+            tensor1(&vec![value; len]).into_device()
+        };
+        let copy = |from: &DeviceTensor| -> TractResult<DeviceTensor> {
+            let to = DeviceTensor::uninitialized_dt(from.datum_type(), from.shape())?;
+            cuda_context().copy_nd(from, 0, &[1], &to, 0, &[len], &[1])?;
+            Ok(to)
+        };
+        let twos = on_first(2)?;
+        let overwrite = || {
+            let _loan = first.lend()?;
+            copy(&twos).map(|_| ())
+        };
+        let drop_here = |state: DeviceTensor| drop(state);
+        let drop_without_a_stream = |state: DeviceTensor| {
+            std::thread::scope(|scope| scope.spawn(|| drop(state)).join().unwrap())
+        };
+        let drop_on_first = |state: DeviceTensor| {
+            let drop_in_a_loan = || {
+                let _loan = first.lend().unwrap();
+                drop(state);
+            };
+            std::thread::scope(|scope| scope.spawn(drop_in_a_loan).join().unwrap())
+        };
+        let drops: [&dyn Fn(DeviceTensor); 3] =
+            [&drop_here, &drop_without_a_stream, &drop_on_first];
+        for drop_state in drops {
+            let state = on_first(1)?;
+            let _loan = second.lend()?;
+            for _ in 0..320 {
+                copy(&state)?;
+            }
+            let copied = copy(&state)?;
+            drop_state(state);
+            std::thread::scope(|scope| scope.spawn(overwrite).join().unwrap())?;
+            ensure!(copied.to_host()?.to_plain_array_view::<u8>()?.iter().all(|it| *it == 1));
+        }
+        Ok(())
+    }
 
     /// The tests running at the same time take from the same pool between the free and the reads,
     /// far less than half of `size`.
@@ -793,8 +988,10 @@ mod tests {
         let size = 256 << 20;
         let read = |attribute| pool_attribute(context, attribute);
         let held_after_free = |freed: usize| -> TractResult<u64> {
-            drop(context.uninitialized_device_tensor(&[size], u8::datum_type())?);
-            with_cuda_stream(|stream| Ok(stream.synchronize()?))?;
+            with_cuda_stream(|stream| {
+                drop(context.uninitialized_device_tensor(&[size], u8::datum_type())?);
+                Ok(stream.synchronize()?)
+            })?;
             trim_pool(context, freed)?;
             let reserved = read(CUmemPool_attribute::CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT)?;
             let used = read(CUmemPool_attribute::CU_MEMPOOL_ATTR_USED_MEM_CURRENT)?;

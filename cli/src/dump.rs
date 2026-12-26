@@ -160,14 +160,6 @@ pub fn handle(
             #[cfg(not(all(any(target_os = "macos", target_os = "ios"), feature = "metal")))]
             let is_metal = false;
 
-            if is_cuda {
-                #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "cuda"))]
-                tract_cuda::with_cuda_stream(|s| {
-                    s.enable_profiling();
-                    Ok(())
-                })?;
-            }
-
             if is_metal {
                 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
                 tract_metal::with_metal_stream(|s| s.enable_profiling())?;
@@ -264,15 +256,27 @@ pub fn handle(
                 Box::new(|_, _| Ok(()))
             };
 
-            tract_libcli::profile::profile_gpu(
-                &params.req_runnable()?,
-                bench_limits,
-                sub_matches,
-                &mut annotations,
-                &inputs,
-                &*before_node,
-                &*after_iteration,
-            )?;
+            let runnable = params.req_runnable()?;
+            let mut profile = || {
+                tract_libcli::profile::profile_gpu(
+                    &runnable,
+                    bench_limits,
+                    sub_matches,
+                    &mut annotations,
+                    &inputs,
+                    &*before_node,
+                    &*after_iteration,
+                )
+            };
+            if is_cuda {
+                #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "cuda"))]
+                tract_cuda::with_cuda_stream(|s| {
+                    s.enable_profiling();
+                    profile()
+                })?;
+            } else {
+                profile()?;
+            }
         } else {
             tract_libcli::profile::profile(
                 &params.req_runnable()?,

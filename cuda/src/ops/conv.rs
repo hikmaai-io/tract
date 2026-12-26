@@ -1,6 +1,5 @@
 use crate::kernels::conv::{ConvDepthwiseNhwc, ConvGeneric, ConvKernel, ConvKernelScratch};
 use crate::kernels::conv_cudnn::ConvCudnn;
-use std::cell::RefCell;
 use std::collections::HashMap;
 use tract_core::internal::*;
 use tract_core::ops::cnn::Conv;
@@ -105,14 +104,13 @@ impl TypedOp for CudaConv {
     }
 }
 
-// cudnn descriptors are not Send and carry no meaning the model depends on, so
-// they are scratch the op keeps itself: a thread-local keyed by the session and
-// node the EvalContext names, emptied for a session in `drop_session`, or at
-// this thread's next eval when the session ended on another thread.
-thread_local! {
-    static CUDA_CONV_SCRATCH: RefCell<HashMap<(SessionId, usize), Box<dyn ConvKernelScratch>>> =
-        RefCell::new(HashMap::new());
-    static CUDA_CONV_REAPER: RefCell<SessionReaper> = const { RefCell::new(SessionReaper::new()) };
+/// What the convolutions of a stream keep from one turn to the next: cuDNN descriptors, bound to the
+/// cuDNN handle of that stream, by session and node. The model does not depend on them. Those of a
+/// session go in `drop_session`, or at the next convolution of a stream that was running then.
+#[derive(Default)]
+pub struct ConvScratch {
+    by_node: HashMap<(SessionId, usize), Box<dyn ConvKernelScratch>>,
+    reaper: SessionReaper,
 }
 
 impl EvalOp for CudaConv {
@@ -130,30 +128,29 @@ impl EvalOp for CudaConv {
 
         if output.len() > 0 {
             crate::with_cuda_stream(|stream| {
-                CUDA_CONV_SCRATCH.with_borrow_mut(|cache| {
-                    CUDA_CONV_REAPER.with_borrow_mut(|reaper| {
-                        reaper.reap(|live| cache.retain(|(s, _), _| live(*s)))
-                    });
-                    let scratch = cache
-                        .entry((ctx.session, ctx.node_id))
-                        .or_insert_with(|| self.kernel.state());
-                    self.kernel.dispatch(
-                        &mut **scratch,
-                        ctx.node_id,
-                        &self.op,
-                        stream,
-                        inputs[0],
-                        inputs[1],
-                        inputs.get(2).cloned(),
-                        &output,
-                    )
-                })
+                let ConvScratch { by_node, reaper } = &mut *stream.conv_scratch.borrow_mut();
+                reaper.reap(|live| by_node.retain(|(session, _), _| live(*session)));
+                let scratch = by_node
+                    .entry((ctx.session, ctx.node_id))
+                    .or_insert_with(|| self.kernel.state());
+                self.kernel.dispatch(
+                    &mut **scratch,
+                    ctx.node_id,
+                    &self.op,
+                    stream,
+                    inputs[0],
+                    inputs[1],
+                    inputs.get(2).cloned(),
+                    &output,
+                )
             })?;
         }
         Ok(tvec!(output.into_tensor().into_tvalue()))
     }
 
     fn drop_session(&self, session: SessionId, node_id: usize) {
-        CUDA_CONV_SCRATCH.with_borrow_mut(|cache| cache.remove(&(session, node_id)));
+        crate::context::for_streams_at_hand(|stream| {
+            stream.conv_scratch.borrow_mut().by_node.remove(&(session, node_id));
+        });
     }
 }

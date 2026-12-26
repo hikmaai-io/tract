@@ -8,7 +8,7 @@ mod quant_q8_1;
 pub mod relative_bias;
 mod ring_gemm;
 mod silu_mul;
-pub use conv::{CudaConv, wire_cuda_conv};
+pub use conv::{ConvScratch, CudaConv, wire_cuda_conv};
 pub use flash_attn::CudaFlashAttention;
 pub use fused_axis_op::CudaFusedAxisOp;
 pub use gather_q4_0::CudaGatherQ40;
