@@ -782,6 +782,8 @@ fn log_library_versions_once() {
 mod tests {
     use super::*;
 
+    /// The tests running at the same time take from the same pool between the free and the reads,
+    /// far less than half of `size`.
     #[test]
     fn freed_memory_is_kept_up_to_a_bound() -> TractResult<()> {
         let context = cuda_context();
@@ -798,8 +800,8 @@ mod tests {
             let used = read(CUmemPool_attribute::CU_MEMPOOL_ATTR_USED_MEM_CURRENT)?;
             Ok(reserved.saturating_sub(used))
         };
-        ensure!(held_after_free(usize::MAX)? >= size as u64);
-        ensure!(held_after_free(0)? < size as u64);
+        ensure!(held_after_free(usize::MAX)? >= size as u64 / 2);
+        ensure!(held_after_free(0)? < size as u64 / 2);
         Ok(())
     }
 
