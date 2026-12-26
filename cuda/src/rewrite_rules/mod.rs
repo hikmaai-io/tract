@@ -1,5 +1,6 @@
 mod add_matmul_broadcast;
 mod conv_nhwc;
+mod flash_attention;
 mod fold_apply_rope_casts;
 mod fuse_axis_op;
 mod fuse_gemm_bias;
@@ -13,6 +14,7 @@ mod untranspose_matmul_output;
 pub use add_matmul_broadcast::add_broadcast_pre_matmul;
 pub use conv_nhwc::nhwc_conv;
 pub use conv_nhwc::nhwc_kernel_to_ohwi;
+pub use flash_attention::write_heads_inside;
 pub use fold_apply_rope_casts::fold_apply_rope_casts;
 pub use fuse_axis_op::{fuse_axis_op, fuse_move_axis};
 pub use fuse_gemm_bias::fuse_gemm_bias;

@@ -3,16 +3,23 @@ use derive_new::new;
 use tract_core::internal::*;
 use tract_gpu::tensor::DeviceTensorExt;
 
+/// Attention in one kernel, over Q, K and V of shape `[B, H, S, D]`, then a mask if any. The output
+/// is `[B, H, S, D]`, or `[B, S, H, D]` when `heads_inside`.
 #[derive(Clone, Debug, new, PartialEq)]
 pub struct CudaFlashAttention {
-    scale: f32,
-    is_causal: bool,
+    pub scale: f32,
+    pub is_causal: bool,
+    pub heads_inside: bool,
 }
 impl Eq for CudaFlashAttention {}
 
 impl Op for CudaFlashAttention {
     fn name(&self) -> StaticName {
         "CudaFlashAttention".into()
+    }
+
+    fn info(&self) -> TractResult<Vec<String>> {
+        Ok(vec![format!("heads inside: {}", self.heads_inside)])
     }
 
     op_as_typed_op!();
@@ -29,11 +36,19 @@ impl EvalOp for CudaFlashAttention {
             let k = inputs[1].to_device_tensor()?;
             let v = inputs[2].to_device_tensor()?;
             let mask = inputs.get(3).map(|m| m.to_device_tensor()).transpose()?;
-            let output = tract_gpu::turn_handler::make_tensor_for_node(
-                ctx,
-                q.datum_type(),
-                &CudaFlashAttn.output_shape(q.shape(), k.shape(), v.shape())?,
-            )?;
+            let shape = CudaFlashAttn.output_shape(q.shape(), k.shape(), v.shape())?;
+            let mut shape_out = shape.clone();
+            if self.heads_inside {
+                shape_out.swap(1, 2);
+            }
+            let output =
+                tract_gpu::turn_handler::make_tensor_for_node(ctx, q.datum_type(), &shape_out)?;
+            let mut by_heads = output.clone();
+            if self.heads_inside {
+                let mut strides: TVec<isize> = output.strides().into();
+                strides.swap(1, 2);
+                by_heads = by_heads.reshaped(shape)?.restrided(strides)?;
+            }
             CudaFlashAttn.dispatch_eval(
                 stream,
                 q,
@@ -41,7 +56,7 @@ impl EvalOp for CudaFlashAttention {
                 v,
                 mask,
                 self.scale,
-                &output,
+                &by_heads,
                 self.is_causal,
             )?;
             Ok(tvec!(output.into_tensor().into_tvalue()))
@@ -56,8 +71,11 @@ impl TypedOp for CudaFlashAttention {
             let dt = facts[0].datum_type;
 
             ensure!(facts.iter().all(|f| f.rank() == 4));
-            let shape =
+            let mut shape =
                 CudaFlashAttn.output_shape(&facts[0].shape, &facts[1].shape, &facts[2].shape)?;
+            if self.heads_inside {
+                shape.swap(1, 2);
+            }
             let fact = dt.fact(shape);
             Ok(tvec!(fact))
         })

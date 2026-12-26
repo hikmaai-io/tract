@@ -155,7 +155,7 @@ impl CudaFlashAttn {
         let m_view = mask.map(get_cuda_view).unwrap_or_else(|| null_ptr.as_view());
         let o_view = get_cuda_view(out);
 
-        let qkv_strides = |t: &DeviceTensor, what: &str| -> TractResult<[i64; 3]> {
+        let outer_strides = |t: &DeviceTensor, what: &str| -> TractResult<[i64; 3]> {
             let strides = t.strides();
             let segment = 16 / dt.size_of() as isize;
             ensure!(
@@ -167,7 +167,12 @@ impl CudaFlashAttn {
             );
             Ok([strides[0] as i64, strides[1] as i64, strides[2] as i64])
         };
-        let strides = [qkv_strides(q, "Q")?, qkv_strides(k, "K")?, qkv_strides(v, "V")?];
+        let strides = [
+            outer_strides(q, "Q")?,
+            outer_strides(k, "K")?,
+            outer_strides(v, "V")?,
+            outer_strides(out, "an output")?,
+        ];
 
         let mask_strides = if let Some(m) = mask {
             let strides = compute_broadcast_strides(m.shape(), m.strides())?;

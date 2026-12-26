@@ -42,12 +42,13 @@ static __device__ inline void cp_async_cg_16B_pred(uint32_t dst, const void *src
 #endif
 }
 
-// Batch, head and sequence strides of Q, K and V, in elements. The head dim is
+// Batch, head and sequence strides of Q, K, V and the output, in elements. The head dim is
 // contiguous; every stride is a multiple of 8 elements (whole 16B segments).
-struct QkvStrides {
+struct AttnStrides {
     int64_t q[3];
     int64_t k[3];
     int64_t v[3];
+    int64_t o[3];
 };
 
 // ============================================================================
@@ -359,9 +360,9 @@ static __device__ void attention_kernel(const T *__restrict__ Q, // [bs, qh, len
                                         const T *__restrict__ K, // [bs, kvh, len_kv, DIM]
                                         const T *__restrict__ V, // [bs, kvh, len_kv, DIM]
                                         const T *__restrict__ M, // [bs, len_q, len_kv]
-                                        T *__restrict__ O,       // [bs, qh, len_q, DIM], packed
+                                        T *__restrict__ O,       // [bs, qh, len_q, DIM]
                                         int32_t bs, int32_t qh, int32_t head_ratio, int32_t len_q,
-                                        int32_t len_kv, const QkvStrides strides,
+                                        int32_t len_kv, const AttnStrides strides,
                                         int32_t mask_b_stride, int32_t mask_h_stride,
                                         int32_t mask_q_stride, float scale) {
     constexpr int TB_SIZE = NUM_WARPS * WARP_SIZE;
@@ -384,14 +385,14 @@ static __device__ void attention_kernel(const T *__restrict__ Q, // [bs, qh, len
     const int q_valid = max(0, min(BLOCK_Q, (int)len_q - q_block_base));
     const int past = len_kv - len_q; // causal base
 
-    const int q_heads = qh;
     const int kv_head_id = hid / head_ratio;
 
     const T *Qptr =
         Q + bid * strides.q[0] + hid * strides.q[1] + (int64_t)q_block_base * strides.q[2];
     const T *Kptr = K + bid * strides.k[0] + kv_head_id * strides.k[1];
     const T *Vptr = V + bid * strides.v[0] + kv_head_id * strides.v[1];
-    T *Optr = O + (((size_t)bid * q_heads + hid) * (size_t)len_q + q_block_base) * DIM;
+    T *Optr =
+        O + bid * strides.o[0] + hid * strides.o[1] + (int64_t)q_block_base * strides.o[2];
 
     const T *__restrict__ MaskBase = nullptr;
     if constexpr (MASK_MODE == mask) {
@@ -623,8 +624,8 @@ static __device__ void attention_kernel(const T *__restrict__ Q, // [bs, qh, len
         T2 v0 = AttnType<T>::pack(regs[0], regs[1]);
         T2 v1 = AttnType<T>::pack(regs[2], regs[3]);
 
-        T2 *p0 = reinterpret_cast<T2 *>(Optr + (row0 + 0) * DIM + col);
-        T2 *p1 = reinterpret_cast<T2 *>(Optr + (row0 + 8) * DIM + col);
+        T2 *p0 = reinterpret_cast<T2 *>(Optr + (row0 + 0) * strides.o[2] + col);
+        T2 *p1 = reinterpret_cast<T2 *>(Optr + (row0 + 8) * strides.o[2] + col);
 
         if constexpr (Q_TILE_MODE == fullq) {
             // No predicates in full Q tiles
@@ -646,9 +647,11 @@ static __device__ void attention_kernel(const T *__restrict__ Q, // [bs, qh, len
                   const T *__restrict__ M, T *__restrict__ O,                                      \
                   int32_t bs, int32_t qh, int32_t head_ratio, int32_t len_q, int32_t len_kv,       \
                   int64_t q_b, int64_t q_h, int64_t q_s, int64_t k_b, int64_t k_h, int64_t k_s,    \
-                  int64_t v_b, int64_t v_h, int64_t v_s, int32_t mask_b_stride,                    \
-                  int32_t mask_h_stride, int32_t mask_q_stride, float scale) {                     \
-        const QkvStrides strides = {{q_b, q_h, q_s}, {k_b, k_h, k_s}, {v_b, v_h, v_s}};             \
+                  int64_t v_b, int64_t v_h, int64_t v_s, int64_t o_b, int64_t o_h, int64_t o_s,    \
+                  int32_t mask_b_stride, int32_t mask_h_stride, int32_t mask_q_stride,             \
+                  float scale) {                                                                   \
+        const AttnStrides strides = {                                                              \
+            {q_b, q_h, q_s}, {k_b, k_h, k_s}, {v_b, v_h, v_s}, {o_b, o_h, o_s}};                   \
         attention_kernel<T, BLOCK_Q, BLOCK_KV, D, PADDED_D, 4, mask_mode, q_tile_mode>(            \
             Q, K, V, M, O, bs, qh, head_ratio, len_q, len_kv, strides, mask_b_stride,              \
             mask_h_stride, mask_q_stride, scale);                                                  \
