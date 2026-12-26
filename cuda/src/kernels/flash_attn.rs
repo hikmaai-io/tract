@@ -132,6 +132,9 @@ impl CudaFlashAttn {
 
         ensure!(n_qh % k.shape()[1] == 0);
         ensure!(k.shape()[0] == b);
+        ensure!(
+            mask.is_none_or(|m| { m.shape()[3] == len_kv && (len_kv <= 1 || m.strides()[3] == 1) })
+        );
         if out.len() == 0 {
             return Ok(());
         }
