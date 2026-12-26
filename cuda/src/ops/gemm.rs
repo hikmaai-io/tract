@@ -11,7 +11,7 @@ use tract_gpu::tensor::DeviceTensorExt;
 pub struct CudaGgmlGemm {
     /// Multiplies the product, before the bias if there is one.
     pub scale: Option<Arc<Tensor>>,
-    /// The weights are `[.., k, n]` rather than `[.., n, k]`. For a product with a bias only.
+    /// The weights are `[.., k, n]` rather than `[.., n, k]`. For f16 or bf16 only.
     pub weights_by_input: bool,
 }
 
@@ -47,24 +47,24 @@ impl CudaGgmlGemm {
         &self,
         inputs: &[&TypedFact],
     ) -> TractResult<TVec<TypedFact>> {
-        ensure!(!self.weights_by_input || inputs.len() == 3, "Weights by input without a bias");
-        let by_output;
-        let (a, b) = match inputs {
-            [a, b] => (a, *b),
-            [a, b, bias] => {
-                let b = if self.weights_by_input {
-                    by_output = by_output_fact(b)?;
-                    &by_output
-                } else {
-                    *b
-                };
-                ensure!(matches!(bias.datum_type, DatumType::F16 | DatumType::BF16));
-                ensure!(a.datum_type == bias.datum_type);
-                ensure!(bias.shape.iter().product::<TDim>() == b.shape[b.rank() - 2]);
-                (a, b)
-            }
+        let (a, b, bias) = match inputs {
+            [a, b] => (a, *b, None),
+            [a, b, bias] => (a, *b, Some(bias)),
             _ => bail!("Expects 2 inputs, or 3 with a bias"),
         };
+        let by_output;
+        let b = if self.weights_by_input {
+            ensure!(matches!(b.datum_type, DatumType::F16 | DatumType::BF16));
+            by_output = by_output_fact(b)?;
+            &by_output
+        } else {
+            b
+        };
+        if let Some(bias) = bias {
+            ensure!(matches!(bias.datum_type, DatumType::F16 | DatumType::BF16));
+            ensure!(a.datum_type == bias.datum_type);
+            ensure!(bias.shape.iter().product::<TDim>() == b.shape[b.rank() - 2]);
+        }
 
         if a.datum_type.is_number() && b.datum_type.is_number() && a.is_plain() && b.is_plain() {
             ensure!(a.rank() == b.rank());
@@ -128,7 +128,6 @@ impl EvalOp for CudaGgmlGemm {
 
         crate::with_cuda_stream(|stream| {
             if self.weights_by_input {
-                let bias = bias.context("Weights by input without a bias")?;
                 GgmlGemm.dispatch_by_input(stream, activs, weights, self.alpha(), bias, &out)
             } else {
                 GgmlGemm.dispatch_eval(stream, activs, weights, self.alpha(), bias, &out)

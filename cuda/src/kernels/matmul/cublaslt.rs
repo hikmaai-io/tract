@@ -1,4 +1,4 @@
-//! Products by cuBLASLt with a bias, and the choice among the algorithms it proposes for them.
+//! Products by cuBLASLt, with a bias or not, and the choice among the algorithms it proposes for them.
 
 use std::collections::HashMap;
 use std::ffi::c_int;
@@ -29,16 +29,17 @@ const LARGE_PRODUCT: usize = 1_500_000;
 /// Products kept ready to launch. Inputs of varying sizes make them grow without a bound.
 const MAX_READY: usize = 1024;
 
-/// The product `D[m, n] = alpha * op(A)[m, k] * B[k, n] + bias[m]`, column-major. `A` is
+/// The product `D[m, n] = alpha * op(A)[m, k] * B[k, n] [+ bias[m]]`, column-major. `A` is
 /// transposed when `transa`. In a batch, one bias serves all its items.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct BiasedProduct {
+pub struct Product {
     pub dt: DatumType,
     pub transa: bool,
     pub m: usize,
     pub n: usize,
     pub k: usize,
     pub batch: Option<Batch>,
+    pub bias: bool,
 }
 
 /// Items of a batch and the elements between two of them in A, B and D.
@@ -48,7 +49,7 @@ pub struct Batch {
     pub strides: [usize; 3],
 }
 
-impl BiasedProduct {
+impl Product {
     /// Which of the `proposed` algorithms to run, best ranked first, on a card of this compute
     /// capability.
     ///
@@ -187,16 +188,16 @@ impl ReadyProduct {
         handle: sys::cublasLtHandle_t,
         capability: (i32, i32),
         workspace: usize,
-        product: &BiasedProduct,
-        bias: CUdeviceptr,
+        product: &Product,
+        bias: Option<CUdeviceptr>,
     ) -> TractResult<ReadyProduct> {
         use sys::cublasLtMatmulDescAttributes_t::*;
         let dt = match product.dt {
             DatumType::F16 => sys::cudaDataType_t::CUDA_R_16F,
             DatumType::BF16 => sys::cudaDataType_t::CUDA_R_16BF,
-            dt => bail!("No cuBLASLt product with a bias in {dt:?}"),
+            dt => bail!("No cuBLASLt product in {dt:?}"),
         };
-        let &BiasedProduct { transa, m, n, k, .. } = product;
+        let &Product { transa, m, n, k, .. } = product;
         let batch = |ix: usize| product.batch.as_ref().map(|b| (b.len, b.strides[ix]));
         let a = Layout::new(dt, if transa { [k, m] } else { [m, k] }, batch(0))?;
         let b = Layout::new(dt, [k, n], batch(1))?;
@@ -208,11 +209,13 @@ impl ReadyProduct {
         let transa =
             if transa { cublasOperation_t::CUBLAS_OP_T } else { cublasOperation_t::CUBLAS_OP_N };
         description.set(CUBLASLT_MATMUL_DESC_TRANSA, transa)?;
-        description
-            .set(CUBLASLT_MATMUL_DESC_EPILOGUE, sys::cublasLtEpilogue_t::CUBLASLT_EPILOGUE_BIAS)?;
-        description.set(CUBLASLT_MATMUL_DESC_BIAS_POINTER, bias)?;
-        if product.batch.is_some() {
-            description.set(CUBLASLT_MATMUL_DESC_BIAS_BATCH_STRIDE, 0i64)?;
+        if let Some(bias) = bias {
+            let epilogue = sys::cublasLtEpilogue_t::CUBLASLT_EPILOGUE_BIAS;
+            description.set(CUBLASLT_MATMUL_DESC_EPILOGUE, epilogue)?;
+            description.set(CUBLASLT_MATMUL_DESC_BIAS_POINTER, bias)?;
+            if product.batch.is_some() {
+                description.set(CUBLASLT_MATMUL_DESC_BIAS_BATCH_STRIDE, 0i64)?;
+            }
         }
         let preference = Preference(result::create_matmul_pref()?);
         unsafe {
@@ -260,8 +263,8 @@ pub struct CublasLt {
     handle: sys::cublasLtHandle_t,
     capability: (i32, i32),
     workspace: CudaSlice<u8>,
-    /// By product and alignment of the bias, which the algorithms proposed depend on.
-    ready: HashMap<(BiasedProduct, u32), ReadyProduct>,
+    /// By product and alignment of the bias, if any, which the algorithms proposed depend on.
+    ready: HashMap<(Product, u32), ReadyProduct>,
 }
 
 impl Drop for CublasLt {
@@ -281,18 +284,20 @@ impl CublasLt {
         Ok(CublasLt { handle, capability, workspace, ready: HashMap::new() })
     }
 
-    /// Launch `product` on `stream`.
+    /// Launch `product` on `stream`, with the bias it calls for.
     ///
     /// # Safety
     /// The pointers must be to live buffers of the card that hold the operands of `product`.
     pub unsafe fn launch(
         &mut self,
         stream: &Arc<CudaStream>,
-        product: BiasedProduct,
+        product: Product,
         alpha: f32,
-        [a, b, bias, d]: [CUdeviceptr; 4],
+        [a, b, d]: [CUdeviceptr; 3],
+        bias: Option<CUdeviceptr>,
     ) -> TractResult<()> {
-        let key = (product, bias.trailing_zeros().min(8));
+        ensure!(product.bias == bias.is_some());
+        let key = (product, bias.map_or(0, |bias| bias.trailing_zeros().min(8)));
         if !self.ready.contains_key(&key) {
             let workspace = self.workspace.len();
             let ready = ReadyProduct::new(self.handle, self.capability, workspace, &key.0, bias)?;
@@ -302,9 +307,10 @@ impl CublasLt {
             self.ready.insert(key.clone(), ready);
         }
         let ready = &self.ready[&key];
-        ready
-            .description
-            .set(sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_BIAS_POINTER, bias)?;
+        if let Some(bias) = bias {
+            let pointer = sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_BIAS_POINTER;
+            ready.description.set(pointer, bias)?;
+        }
         let (workspace, _guard) = self.workspace.device_ptr(stream);
         let beta = 0f32;
         unsafe {
@@ -339,8 +345,16 @@ mod tests {
         Algorithm { tile, splits, reduction: 3 }
     }
 
-    fn product(n: usize) -> BiasedProduct {
-        BiasedProduct { dt: f16::datum_type(), transa: false, m: 3072, n, k: 1024, batch: None }
+    fn product(n: usize) -> Product {
+        Product {
+            dt: f16::datum_type(),
+            transa: false,
+            m: 3072,
+            n,
+            k: 1024,
+            batch: None,
+            bias: true,
+        }
     }
 
     #[test]

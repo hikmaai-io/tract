@@ -15,7 +15,7 @@ use tract_gpu::utils::{as_quant_fact, get_quant_fact};
 use crate::GGML_Q_ROW_PADDING;
 use crate::context::{TractCudaStream, cuda_context};
 use crate::kernels::launch_args::TractLaunchArgs;
-use crate::kernels::matmul::cublaslt::{Batch, BiasedProduct};
+use crate::kernels::matmul::cublaslt::{Batch, Product};
 use crate::kernels::matmul::quant_act_q8_1::{QUANTIZE_BLOCK_SIZE, QUANTIZE_BLOCK_SIZE_MMQ};
 use crate::kernels::{
     LibraryName, get_cuda_view, get_cuda_view_mut, get_sliced_cuda_view, get_sliced_cuda_view_mut,
@@ -432,25 +432,25 @@ pub(crate) fn dispatch_heads_f16(
     Ok(())
 }
 
-/// f16 or bf16 GEMM with the per-output-feature `bias` (length `n`) added by cuBLASLt's bias
-/// epilogue, in the F32 accumulator before the output is rounded. The activations, weights, bias
-/// and output share their type. The weights are `[k, n]` when `by_input`, `[n, k]` otherwise.
+/// f16 or bf16 GEMM by cuBLASLt. The per-output-feature `bias` (length `n`), if any, is added in
+/// the F32 accumulator before the output is rounded. All the tensors share their type. The weights are `[k, n]` when `by_input`, `[n, k]` otherwise.
 #[allow(clippy::too_many_arguments)]
-fn dispatch_gemm_bias(
+fn dispatch_cublaslt_gemm(
     stream: &TractCudaStream,
     weights: &DeviceTensor,
     by_input: bool,
     activs: &DeviceTensor,
     c: &DeviceTensor,
     alpha: f32,
-    bias: &DeviceTensor,
+    bias: Option<&DeviceTensor>,
     params: GemmParams,
 ) -> TractResult<()> {
-    ensure!(matches!(bias.datum_type(), DatumType::F16 | DatumType::BF16));
-    ensure!(params.dts == [bias.datum_type(); 3] && bias.len() == params.n);
+    let dt = params.dts[0];
+    ensure!(matches!(dt, DatumType::F16 | DatumType::BF16) && params.dts == [dt; 3]);
+    ensure!(bias.is_none_or(|bias| bias.datum_type() == dt && bias.len() == params.n));
     let events = stream.record_profile_events()?;
     let mut lt = stream.cublas_lt()?;
-    let bias_view = get_cuda_view(bias);
+    let bias_view = bias.map(get_cuda_view);
     let [w_stride, act_stride, out_stride] =
         [params.w_strides[0], params.act_strides[0], params.out_strides[0]].map(|s| s as usize);
     for d in CublasDispatchParams::compute_dispatch_params(&params)? {
@@ -460,20 +460,21 @@ fn dispatch_gemm_bias(
         let act_view = get_sliced_cuda_view(activs, d.act_offset, act_len)?;
         let w_view = get_sliced_cuda_view(weights, d.w_offset, w_len)?;
         let mut c_view = get_sliced_cuda_view_mut(c, d.c_offset, out_len)?;
-        let product = BiasedProduct {
-            dt: bias.datum_type(),
+        let product = Product {
+            dt,
             transa: !by_input,
             m: params.n,
             n: d.m,
             k: params.k,
             batch: (d.act_batch > 1)
                 .then_some(Batch { len: d.act_batch, strides: [w_stride, act_stride, out_stride] }),
+            bias: bias.is_some(),
         };
         let (w, _w) = w_view.device_ptr(stream);
         let (act, _act) = act_view.device_ptr(stream);
-        let (bias, _bias) = bias_view.device_ptr(stream);
+        let (bias, _bias) = bias_view.as_ref().map(|view| view.device_ptr(stream)).unzip();
         let (out, _out) = c_view.device_ptr_mut(stream);
-        unsafe { lt.launch(stream, product, alpha, [w, act, bias, out]) }?;
+        unsafe { lt.launch(stream, product, alpha, [w, act, out], bias) }?;
         stream.count_launch()?;
     }
     if let Some((start, end)) = events {
@@ -841,7 +842,7 @@ impl GgmlGemm {
 
         if let Some(bias) = bias {
             ensure!(get_ggml_q_fact(weights).is_none());
-            dispatch_gemm_bias(stream, weights, false, activs, out, alpha, bias, params)?;
+            dispatch_cublaslt_gemm(stream, weights, false, activs, out, alpha, Some(bias), params)?;
         } else if let Some(bqf) = get_ggml_q_fact(weights) {
             ensure!(alpha == 1., "Scaled GEMM with block-quantized weights");
             let act_view = get_cuda_view(activs);
@@ -888,14 +889,14 @@ impl GgmlGemm {
     }
 
     /// `alpha` times the product of `activs`, `[.., m, k]`, by plain `weights`, `[.., k, n]`, plus
-    /// a `bias` of `n` elements.
+    /// a `bias` of `n` elements if any.
     pub fn dispatch_by_input(
         &self,
         stream: &TractCudaStream,
         activs: &DeviceTensor,
         weights: &DeviceTensor,
         alpha: f32,
-        bias: &DeviceTensor,
+        bias: Option<&DeviceTensor>,
         out: &DeviceTensor,
     ) -> TractResult<()> {
         ensure!(!activs.is_exotic() && !weights.is_exotic());
@@ -910,8 +911,8 @@ impl GgmlGemm {
         }
         let dts = [activs.datum_type(), weights.datum_type(), out.datum_type()];
         let params = GemmParams::compute_gemm_params(dts, &w_shape, activs.shape(), out.shape())?;
-        ensure!(params.k > 0, "GEMM with an empty contraction and a bias");
-        dispatch_gemm_bias(stream, weights, true, activs, out, alpha, bias, params)
+        ensure!(params.k > 0, "GEMM by cuBLASLt with an empty contraction");
+        dispatch_cublaslt_gemm(stream, weights, true, activs, out, alpha, bias, params)
     }
 }
 
@@ -1223,14 +1224,17 @@ mod tests {
                 let by_input = by_output.clone().permute_axes(&[0, 2, 1])?.into_device()?;
                 let by_output = by_output.into_device()?;
                 let bias = values(&[n], 3)?.into_device()?;
-                let output = || DeviceTensor::uninitialized_dt(f16::datum_type(), &[batch, m, n]);
-                let (expected, found) = (output()?, output()?);
-                let gemm = GgmlGemm;
-                gemm.dispatch_eval(stream, &activs, &by_output, 0.5, Some(&bias), &expected)?;
-                gemm.dispatch_by_input(stream, &activs, &by_input, 0.5, &bias, &found)?;
-                stream.synchronize()?;
-                let (expected, found) = (expected.to_host()?, found.to_host()?);
-                found.close_enough(&expected, Approximation::Close)?;
+                for bias in [Some(&bias), None] {
+                    let output =
+                        || DeviceTensor::uninitialized_dt(f16::datum_type(), &[batch, m, n]);
+                    let (expected, found) = (output()?, output()?);
+                    let gemm = GgmlGemm;
+                    gemm.dispatch_eval(stream, &activs, &by_output, 0.5, bias, &expected)?;
+                    gemm.dispatch_by_input(stream, &activs, &by_input, 0.5, bias, &found)?;
+                    stream.synchronize()?;
+                    let (expected, found) = (expected.to_host()?, found.to_host()?);
+                    found.close_enough(&expected, Approximation::Close)?;
+                }
             }
             Ok(())
         })

@@ -25,10 +25,12 @@ pub fn kernel_names() -> Vec<String> {
 }
 
 /// The warps that hold a row, one 16-byte vector per lane, when the rows are contiguous, short
-/// enough for a block, and every row, the scale and the bias start on a 16-byte boundary.
+/// enough for a block, and every row, the offset, the scale and the bias start on a 16-byte
+/// boundary.
 fn warps_per_row(
     input: &DeviceTensor,
     residual: Option<&DeviceTensor>,
+    offset: Option<&DeviceTensor>,
     affine: Option<(&DeviceTensor, &DeviceTensor)>,
     output: &DeviceTensor,
     shape_nd3: &[usize],
@@ -43,6 +45,7 @@ fn warps_per_row(
         && warps * WARP_SIZE <= MAX_THREADS
         && aligned(input)
         && residual.is_none_or(aligned)
+        && offset.is_none_or(aligned)
         && affine.is_none_or(|(scale, bias)| aligned(scale) && aligned(bias))
         && aligned(output))
     .then_some(warps)
@@ -51,6 +54,7 @@ fn warps_per_row(
 pub fn cuda_layer_norm_dispatch(
     input: &DeviceTensor,
     residual: Option<&DeviceTensor>,
+    offset: Option<&DeviceTensor>,
     affine: Option<(&DeviceTensor, &DeviceTensor)>,
     axis: usize,
     eps: f32,
@@ -60,6 +64,9 @@ pub fn cuda_layer_norm_dispatch(
     ensure!(output.shape() == input.shape() && output.datum_type() == input.datum_type());
     if let Some(residual) = residual {
         ensure!(residual.shape() == input.shape() && residual.datum_type() == input.datum_type());
+    }
+    if let Some(offset) = offset {
+        ensure!(offset.len() == input.shape()[axis] && offset.datum_type() == input.datum_type());
     }
     if let Some((scale, bias)) = affine {
         for t in [scale, bias] {
@@ -75,18 +82,21 @@ pub fn cuda_layer_norm_dispatch(
         let shape_nd3 = utils::reshape_to_rank_3(input.shape(), axis);
         let i_view = get_cuda_view(input);
         let r_view = residual.map(get_cuda_view);
+        let f_view = offset.map(get_cuda_view);
         let o_view = get_cuda_view(output);
         let s_view = affine.map(|(s, _)| get_cuda_view(s)).unwrap_or_else(|| get_cuda_view(output));
         let b_view = affine.map(|(_, b)| get_cuda_view(b)).unwrap_or_else(|| get_cuda_view(output));
-        if let Some(warps) = warps_per_row(input, residual, affine, output, &shape_nd3) {
+        if let Some(warps) = warps_per_row(input, residual, offset, affine, output, &shape_nd3) {
             let rows_per_block = (MIN_WARPS_PER_BLOCK / warps).max(1);
             let func = cuda_context()
                 .load_pipeline(LibraryName::NN, format!("layer_norm_rows{aname}_{tname}"))?;
             let mut args = TractLaunchArgs::new(stream, &func);
             args.push_view(&i_view);
-            match &r_view {
-                Some(view) => args.push_view(view),
-                None => args.push_null_ptr(),
+            for view in [&r_view, &f_view] {
+                match view {
+                    Some(view) => args.push_view(view),
+                    None => args.push_null_ptr(),
+                }
             }
             args.push_view(&s_view);
             args.push_view(&b_view);
@@ -107,9 +117,11 @@ pub fn cuda_layer_norm_dispatch(
                 .load_pipeline(LibraryName::NN, format!("layer_norm{aname}_{bname}{tname}"))?;
             let mut args = TractLaunchArgs::new(stream, &func);
             args.push_view(&i_view);
-            match &r_view {
-                Some(view) => args.push_view(view),
-                None => args.push_null_ptr(),
+            for view in [&r_view, &f_view] {
+                match view {
+                    Some(view) => args.push_view(view),
+                    None => args.push_null_ptr(),
+                }
             }
             args.push_view(&s_view);
             args.push_view(&b_view);
@@ -134,6 +146,7 @@ crate::register_cuda_op!(tract_core::ops::nn::LayerNorm, |source, node, op| {
         axis: op.axis,
         eps: op.eps.clone(),
         has_residual: false,
+        has_offset: false,
         backend_name: "Cuda",
         dispatch: cuda_layer_norm_dispatch,
     })))
@@ -149,7 +162,7 @@ mod tests {
             for shape in [[2, 0], [0, 64]] {
                 let input = DeviceTensor::uninitialized_dt(f32::datum_type(), &shape)?;
                 let output = DeviceTensor::uninitialized_dt(f32::datum_type(), &shape)?;
-                cuda_layer_norm_dispatch(&input, None, None, 1, 1e-5, &output)?;
+                cuda_layer_norm_dispatch(&input, None, None, None, 1, 1e-5, &output)?;
             }
             Ok(())
         })

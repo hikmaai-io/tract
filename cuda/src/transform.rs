@@ -241,6 +241,9 @@ impl CudaTransform {
             .with_rule_for("weights_by_input", rewrite_rules::weights_by_input)
             .rewrite(&(), model)?;
         Rewriter::default()
+            .with_rule_for("add_bias_in_layer_norm", rewrite_rules::add_bias_in_layer_norm)
+            .rewrite(&(), model)?;
+        Rewriter::default()
             .with_rule_for("fuse_output_axis_op", tract_gpu::ops::fused_output::fuse_output_axis_op)
             .rewrite(&(), model)?;
         Rewriter::default()
@@ -1185,6 +1188,73 @@ mod tests {
                     t.slice(2, rows.start, rows.end)?.cast_to_dt(F16).map(|t| t.into_owned())
                 });
                 found?.close_enough(&expected?, Approximation::Approximate)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The products of a feed-forward block leave their bias to the norm that reads them, and keep it
+    /// for any other reader.
+    #[test]
+    fn readers_of_a_product_add_its_bias() -> TractResult<()> {
+        use tract_core::ops::einsum::EinSum;
+        use tract_core::ops::math::{add, mul};
+        use tract_core::ops::nn::LayerNorm;
+        use tract_core::ops::nn::gelu_exact::gelu_exact;
+        let dt = f16::datum_type();
+        let tensor = |shape: &[usize], seed: usize| -> TractResult<Tensor> {
+            let values: Vec<f32> = (0..shape.iter().product())
+                .map(|i| ((i * 37 + seed) % 101) as f32 / 101. - 0.5)
+                .collect();
+            Ok(Tensor::from_shape(shape, &values)?.cast_to_dt(dt)?.into_owned())
+        };
+        for (seq, read_twice, swap) in
+            [(1, false, false), (7, false, false), (7, false, true), (7, true, false)]
+        {
+            let mut model = TypedModel::default();
+            let s = model.symbols.sym("S");
+            let input = model.add_source("input", dt.fact(dims!(1, s, 64)))?;
+            // In f16 the large value drowns the product: the residual cancels all of their sum.
+            let large = |tensor: Tensor, value: f32| -> TractResult<Tensor> {
+                let mut tensor = tensor.cast_to::<f32>()?.into_owned();
+                tensor.to_plain_array_view_mut::<f32>()?[[0, 0, 5]] = value;
+                Ok(tensor.cast_to_dt(dt)?.into_owned())
+            };
+            let dense = |model: &mut TypedModel, name: &str, x, from: usize, to: usize| {
+                let weights =
+                    model.add_const(format!("{name}.weights"), tensor(&[from, to], 3)?)?;
+                let bias = large(tensor(&[1, 1, to], 13)?, if to == 64 { 49152. } else { 0. })?;
+                let bias = model.add_const(format!("{name}.bias"), bias)?;
+                let product = EinSum::new("bsk,kn->bsn".parse()?, dt);
+                let wire = model.wire_node(format!("{name}.product"), product, &[x, weights])?[0];
+                TractResult::Ok(model.wire_node(name, add(), &[wire, bias])?[0])
+            };
+            let up = dense(&mut model, "up", input, 64, 256)?;
+            let gelu = model.wire_node("gelu", gelu_exact(), &[up])?[0];
+            let down = dense(&mut model, "down", gelu, 256, 64)?;
+            let residual = model.add_const("large", large(tensor(&[1, 1, 64], 7)?, -49152.)?)?;
+            let residual = model.wire_node("residual", add(), &[input, residual])?[0];
+            let terms = if swap { [residual, down] } else { [down, residual] };
+            let sum = model.wire_node("sum", add(), &terms)?[0];
+            let norm = LayerNorm { axis: 2, eps: rctensor0(1e-5f32) };
+            let mut wire = model.wire_node("norm", norm, &[sum])?;
+            for (name, op) in [("scale", mul()), ("offset", add())] {
+                let factor = model.add_const(format!("{name}.values"), tensor(&[1, 1, 64], 29)?)?;
+                wire = model.wire_node(name, op, &[wire[0], factor])?;
+            }
+            if read_twice {
+                wire.extend([up, down]);
+            }
+            model.select_output_outlets(&wire)?;
+            let inputs = tvec!(tensor(&[1, seq, 64], 0)?.into_tvalue());
+            let expected = model.clone().into_runnable()?.run(inputs.clone())?;
+            CudaTransform.transform(&mut model)?;
+            let norm = model.nodes.iter().find(|n| n.op.name() == "CudaLayerNorm").unwrap();
+            let offset = norm.op.info()?.iter().any(|info| info.contains("with offset"));
+            assert_eq!(offset, !read_twice, "{model}");
+            let found = model.into_runnable()?.run(inputs)?;
+            for (found, expected) in found.iter().zip(&expected) {
+                found.close_enough(expected, Approximation::VeryApproximate)?;
             }
         }
         Ok(())

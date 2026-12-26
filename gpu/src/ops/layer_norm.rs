@@ -1,9 +1,10 @@
 use crate::tensor::{DeviceTensor, DeviceTensorExt};
 use tract_core::internal::*;
 
-/// (input, residual?, (scale, bias)?, axis, eps, output)
+/// (input, residual?, offset?, (scale, bias)?, axis, eps, output)
 pub type DispatchLayerNormFn = fn(
     &DeviceTensor,
+    Option<&DeviceTensor>,
     Option<&DeviceTensor>,
     Option<(&DeviceTensor, &DeviceTensor)>,
     usize,
@@ -13,12 +14,15 @@ pub type DispatchLayerNormFn = fn(
 
 /// GPU form of core's `LayerNorm`: inputs `[input]`, or `[input, scale, bias]` with F32 rank-1
 /// scale and bias along `axis`. With `has_residual`, a second tensor of the shape and type of the
-/// input comes right after it, and the op normalizes their sum, rounded to that type.
+/// input comes right after it, and the op normalizes their sum. With `has_offset`, a vector along
+/// `axis` of the type of the input comes next, added to the input first. Each sum is rounded to
+/// that type.
 #[derive(Clone)]
 pub struct GpuLayerNorm {
     pub axis: usize,
     pub eps: Arc<Tensor>,
     pub has_residual: bool,
+    pub has_offset: bool,
     pub backend_name: &'static str,
     pub dispatch: DispatchLayerNormFn,
 }
@@ -35,6 +39,7 @@ impl PartialEq for GpuLayerNorm {
             && self.axis == other.axis
             && self.eps == other.eps
             && self.has_residual == other.has_residual
+            && self.has_offset == other.has_offset
     }
 }
 
@@ -46,6 +51,7 @@ impl std::hash::Hash for GpuLayerNorm {
         self.axis.hash(state);
         self.eps.hash(state);
         self.has_residual.hash(state);
+        self.has_offset.hash(state);
     }
 }
 
@@ -56,10 +62,18 @@ impl Op for GpuLayerNorm {
 
     fn info(&self) -> TractResult<Vec<String>> {
         let residual = if self.has_residual { ", with residual" } else { "" };
-        Ok(vec![format!("axis: {}, eps: {:?}{residual}", self.axis, self.eps)])
+        let offset = if self.has_offset { ", with offset" } else { "" };
+        Ok(vec![format!("axis: {}, eps: {:?}{residual}{offset}", self.axis, self.eps)])
     }
 
     op_as_typed_op!();
+}
+
+impl GpuLayerNorm {
+    /// How many of the inputs, the first ones, add up to what is normalized.
+    pub fn addends(&self) -> usize {
+        1 + self.has_residual as usize + self.has_offset as usize
+    }
 }
 
 impl EvalOp for GpuLayerNorm {
@@ -68,7 +82,10 @@ impl EvalOp for GpuLayerNorm {
     fn eval(&self, ctx: &EvalContext, inputs: TVec<TValue>) -> TractResult<TVec<TValue>> {
         let input = inputs[0].to_device_tensor()?;
         let residual = if self.has_residual { Some(inputs[1].to_device_tensor()?) } else { None };
-        let affine = match &inputs[1 + self.has_residual as usize..] {
+        let addends = self.addends();
+        let offset =
+            if self.has_offset { Some(inputs[addends - 1].to_device_tensor()?) } else { None };
+        let affine = match &inputs[addends..] {
             [] => None,
             [scale, bias] => Some((scale.to_device_tensor()?, bias.to_device_tensor()?)),
             _ => bail!("Expects a scale and a bias, or none"),
@@ -76,7 +93,7 @@ impl EvalOp for GpuLayerNorm {
         let output =
             crate::turn_handler::make_tensor_for_node(ctx, input.datum_type(), input.shape())?;
         let eps = self.eps.cast_to_scalar::<f32>()?;
-        (self.dispatch)(input, residual, affine, self.axis, eps, &output)?;
+        (self.dispatch)(input, residual, offset, affine, self.axis, eps, &output)?;
         Ok(tvec!(output.into_tensor().into_tvalue()))
     }
 }
@@ -84,11 +101,16 @@ impl EvalOp for GpuLayerNorm {
 impl TypedOp for GpuLayerNorm {
     fn output_facts(&self, inputs: &[&TypedFact]) -> TractResult<TVec<TypedFact>> {
         crate::utils::facts_to_device_facts(inputs, |facts| {
-            let addends = 1 + self.has_residual as usize;
+            let addends = self.addends();
             ensure!(facts.len() == addends || facts.len() == addends + 2);
             if self.has_residual {
                 ensure!(facts[1].datum_type == facts[0].datum_type);
                 ensure!(facts[1].shape == facts[0].shape);
+            }
+            if self.has_offset {
+                let offset = facts[addends - 1];
+                ensure!(offset.datum_type == facts[0].datum_type);
+                ensure!(offset.shape.volume() == facts[0].shape[self.axis]);
             }
             Ok(tvec!(facts[0].datum_type.fact(facts[0].shape.clone())))
         })

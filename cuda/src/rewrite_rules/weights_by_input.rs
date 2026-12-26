@@ -23,23 +23,42 @@ pub fn weights_by_input(
 ) -> TractResult<Option<TypedModelPatch>> {
     rule_if!(!op.weights_by_input);
     rule_if!(node.inputs.len() == 3);
-    let weights = model.node(node.inputs[1].node);
-    rule_if!(model.outlet_successors(node.inputs[1]).len() == 1);
-    rule_if!(!model.outputs.contains(&node.inputs[1]));
-    rule_if_some!(konst = weights.op_as::<Const>());
-    rule_if_some!(by_output = konst.val().as_device_tensor());
-    rule_ensure!(!by_output.is_exotic());
-    rule_if_some!((nk, batch) = by_output.shape().split_last_chunk::<2>().map(|(b, nk)| (nk, b)));
-    rule_ensure!(nk[0] != nk[1] && batch.iter().all(|d| *d == 1));
+    rule_if_some!(by_output = plain_weights(model, node)?);
+    let nk = &by_output.shape()[by_output.rank() - 2..];
+    rule_ensure!(nk[0] != nk[1]);
 
     let mut patch = TypedModelPatch::default();
     let mut inputs = patch.taps(model, &node.inputs)?;
-    let by_input = computed_const(swap_last_axes(by_output)?)?;
-    inputs[1] = patch.wire_node(format!("{}.by_input", weights.name), by_input, &[])?[0];
+    inputs[1] = wire_by_input(model, &mut patch, node, by_output)?;
     let op = CudaGgmlGemm { weights_by_input: true, ..op.clone() };
     let wire = patch.wire_node(&node.name, op, &inputs)?;
     patch.shunt_outside(model, node.id.into(), wire[0])?;
     Ok(Some(patch))
+}
+
+/// The weights of `gemm`, if constant, plain, without a batch and read by nothing else.
+pub(super) fn plain_weights<'a>(
+    model: &'a TypedModel,
+    gemm: &TypedNode,
+) -> TractResult<Option<&'a DeviceTensor>> {
+    rule_if!(model.outlet_successors(gemm.inputs[1]).len() == 1);
+    rule_if!(!model.outputs.contains(&gemm.inputs[1]));
+    rule_if_some!(konst = model.node(gemm.inputs[1].node).op_as::<Const>());
+    rule_if_some!(weights = konst.val().as_device_tensor());
+    rule_ensure!(!weights.is_exotic() && weights.rank() >= 2);
+    rule_ensure!(weights.shape()[..weights.rank() - 2].iter().all(|d| *d == 1));
+    Ok(Some(weights))
+}
+
+/// The `weights` of `gemm`, `[.., n, k]`, as a constant `[.., k, n]`.
+pub(super) fn wire_by_input(
+    model: &TypedModel,
+    patch: &mut TypedModelPatch,
+    gemm: &TypedNode,
+    weights: &DeviceTensor,
+) -> TractResult<OutletId> {
+    let name = format!("{}.by_input", model.node(gemm.inputs[1].node).name);
+    Ok(patch.wire_node(name, computed_const(swap_last_axes(weights)?)?, &[])?[0])
 }
 
 fn swap_last_axes(tensor: &DeviceTensor) -> TractResult<DeviceTensor> {

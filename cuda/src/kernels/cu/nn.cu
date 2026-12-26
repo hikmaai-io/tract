@@ -986,13 +986,28 @@ __device__ void rms_norm_body(const InT *x, const InT *residual, const float *sc
     INSTANTIATE_RMS_NORM_SCALED(_rbf16, __nv_bfloat16, iname, InT, oname, OutT, \
                                 bname, block_size)
 
+// a[j] += b[j], for the elements of a 16-byte vector, two at a time in f16.
+template <typename T, int VEC>
+__device__ __forceinline__ void add_vector(T *a, const T *b) {
+    if constexpr (cuda::std::is_same_v<T, __half>) {
+        _Pragma("unroll") for (int j = 0; j < VEC; j += 2) {
+            __half2 *pair = reinterpret_cast<__half2 *>(a + j);
+            *pair = __hadd2(*pair, *reinterpret_cast<const __half2 *>(b + j));
+        }
+    } else {
+        _Pragma("unroll") for (int j = 0; j < VEC; j++) {
+            a[j] = a[j] + b[j];
+        }
+    }
+}
+
 // Layer norm over contiguous rows, one 16-byte vector per lane: `warps` warps hold a row, so it is
 // read once, its variance taken from the centered values, and written once. Requires rows of at
-// most warps * 32 whole vectors, 16-byte aligned like the scale and the bias.
+// most warps * 32 whole vectors, 16-byte aligned like the offset, the scale and the bias.
 template <typename T, bool AFFINE>
-__device__ void layer_norm_rows(const T *x, const T *residual, const float *scale,
-                                const float *bias, T *dst, const int32_t rows, const int32_t cols,
-                                const int32_t warps, const float eps) {
+__device__ void layer_norm_rows(const T *x, const T *residual, const T *offset,
+                                const float *scale, const float *bias, T *dst, const int32_t rows,
+                                const int32_t cols, const int32_t warps, const float eps) {
     constexpr int VEC = 16 / sizeof(T);
     __shared__ float s_sum[MAX_THREADS / WARP_SIZE];
     __shared__ float s_sq[MAX_THREADS / WARP_SIZE];
@@ -1033,12 +1048,16 @@ __device__ void layer_norm_rows(const T *x, const T *residual, const float *scal
         }
         alignas(16) T e[VEC];
         *reinterpret_cast<uint4 *>(e) = *reinterpret_cast<const uint4 *>(x + at);
+        alignas(16) T r[VEC], o[VEC];
         if (residual) {
-            alignas(16) T r[VEC];
             *reinterpret_cast<uint4 *>(r) = *reinterpret_cast<const uint4 *>(residual + at);
-            _Pragma("unroll") for (int j = 0; j < VEC; j++) {
-                e[j] = e[j] + r[j];
-            }
+        }
+        if (offset) {
+            *reinterpret_cast<uint4 *>(o) = *reinterpret_cast<const uint4 *>(offset + c);
+            add_vector<T, VEC>(e, o);
+        }
+        if (residual) {
+            add_vector<T, VEC>(e, r);
         }
         _Pragma("unroll") for (int j = 0; j < VEC; j++) {
             v[j] = (float)e[j];
@@ -1084,8 +1103,8 @@ __device__ __forceinline__ float layer_norm_block_sum(float v, float *shared) {
 // Layer norm over the middle axis of a (shape_0, shape_1, shape_2) view, one block per
 // normalized row, any strides.
 template <typename T, int BLOCK_SIZE, bool AFFINE>
-__device__ void layer_norm_strided(const T *x, const T *residual, const float *scale,
-                                   const float *bias, T *dst,
+__device__ void layer_norm_strided(const T *x, const T *residual, const T *offset,
+                                   const float *scale, const float *bias, T *dst,
                                    const int32_t shape_0, const int32_t shape_1,
                                    const int32_t shape_2, const int32_t strides_0,
                                    const int32_t strides_1, const int32_t strides_2,
@@ -1096,7 +1115,8 @@ __device__ void layer_norm_strided(const T *x, const T *residual, const float *s
         (blockIdx.x % shape_2) * strides_2 + (blockIdx.x / shape_2) * strides_0;
     const auto load = [&](int i) {
         const int idx = base_idx + i * strides_1;
-        return (float)(residual ? (T)(x[idx] + residual[idx]) : x[idx]);
+        const T v = offset ? (T)(x[idx] + offset[i]) : x[idx];
+        return (float)(residual ? (T)(v + residual[idx]) : v);
     };
     float sum = 0.0f;
     for (int i = threadIdx.x; i < shape_1; i += blockDim.x) {
@@ -1120,23 +1140,23 @@ __device__ void layer_norm_strided(const T *x, const T *residual, const float *s
 
 #define INSTANTIATE_LAYER_NORM_ROWS(tname, T, affine, aname)                    \
     extern "C" __global__ void layer_norm_rows##aname##_##tname(                \
-        const T *x, const T *residual, const float *scale, const float *bias,   \
-        T *dst, const int32_t rows, const int32_t cols, const int32_t warps,    \
-        const float eps) {                                                      \
-        layer_norm_rows<T, affine>(x, residual, scale, bias, dst, rows, cols,   \
-                                   warps, eps);                                 \
+        const T *x, const T *residual, const T *offset, const float *scale,     \
+        const float *bias, T *dst, const int32_t rows, const int32_t cols,      \
+        const int32_t warps, const float eps) {                                 \
+        layer_norm_rows<T, affine>(x, residual, offset, scale, bias, dst, rows, \
+                                   cols, warps, eps);                           \
     }
 
 #define INSTANTIATE_LAYER_NORM_STRIDED(tname, T, bname, block_size, affine,     \
                                        aname)                                   \
     extern "C" __global__ void layer_norm##aname##_##bname##tname(              \
-        const T *x, const T *residual, const float *scale, const float *bias,   \
-        T *dst,                                                                 \
+        const T *x, const T *residual, const T *offset, const float *scale,     \
+        const float *bias, T *dst,                                              \
         const int32_t shape_0, const int32_t shape_1, const int32_t shape_2,    \
         const int32_t strides_0, const int32_t strides_1,                       \
         const int32_t strides_2, const float eps) {                             \
         layer_norm_strided<T, block_size, affine>(                              \
-            x, residual, scale, bias, dst, shape_0, shape_1, shape_2,           \
+            x, residual, offset, scale, bias, dst, shape_0, shape_1, shape_2,   \
             strides_0, strides_1, strides_2, eps);                              \
     }
 
