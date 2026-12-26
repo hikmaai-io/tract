@@ -218,8 +218,23 @@ static __device__ __forceinline__ float scale_and_mask(float score, float scale,
     return m > AttnType<T>::LOWEST ? fmaf(score, scale, m) : m;
 }
 
-enum MaskMode { nomask = 0, mask = 1, causal = 2 };
+// `maskrow` is a mask that is the same for every query.
+enum MaskMode { nomask = 0, mask = 1, causal = 2, maskrow = 3 };
 enum QTileMode { fullq = 0, tailq = 1 };
+
+// Reads the mask of a tile of keys. Called a tile ahead, it leaves the reads in flight meanwhile.
+// An index past the end reads the last key: branches around the reads would have the block wait for
+// them one after the other.
+template <int BLOCK_KV, typename T>
+static __device__ __forceinline__ void
+read_mask_row(const T *__restrict__ MaskBase, const int len_kv, const int kv_tile_base,
+              const int lane_id, T (&M_rmem)[BLOCK_KV / 8][2]) {
+    _Pragma("unroll") for (int kvt = 0; kvt < BLOCK_KV / 8; ++kvt) {
+        const int j = kv_tile_base + kvt * 8 + ((lane_id & 3) << 1);
+        M_rmem[kvt][0] = MaskBase[min(j, len_kv - 1)];
+        M_rmem[kvt][1] = MaskBase[min(j + 1, len_kv - 1)];
+    }
+}
 
 // ======= kv_iter_body (invariants hoisted, tight scopes) =====================
 template <int BLOCK_Q, int BLOCK_KV, int DIM, int PADDED_DIM, int NUM_WARPS, MaskMode MASK_MODE,
@@ -228,6 +243,7 @@ static __device__ __forceinline__ void
 kv_iter_body(const int kv_tile_base, const int len_q, const int len_kv, const int past,
              const int q_block_base, const int warp_id, const int lane_id, float scale,
              const T *__restrict__ MaskBase, const int mask_q_stride,
+             const T (&M_rmem)[BLOCK_KV / 8][2],
              float S_rmem[(BLOCK_Q / NUM_WARPS) / 16][BLOCK_KV / 8][4],
              uint32_t (&P_rmem)[(BLOCK_Q / NUM_WARPS) / 16][BLOCK_KV / 16][4],
              float (&O_rmem)[(BLOCK_Q / NUM_WARPS) / 16][PADDED_DIM / 8][4],
@@ -263,7 +279,10 @@ kv_iter_body(const int kv_tile_base, const int len_q, const int len_kv, const in
 
         _Pragma("unroll") for (int kvt = 0; kvt < BLOCK_KV / MMA_N; ++kvt) {
             float *r = S_rmem[qi][kvt];
-            if constexpr (MASK_MODE != mask) {
+            if constexpr (MASK_MODE == maskrow) {
+                _Pragma("unroll") for (int i = 0; i < 4; ++i)
+                    r[i] = scale_and_mask(r[i], scale, M_rmem[kvt][i % 2]);
+            } else if constexpr (MASK_MODE != mask) {
                 r[0] *= scale;
                 r[1] *= scale;
                 r[2] *= scale;
@@ -440,7 +459,7 @@ static __device__ void attention_kernel(const T *__restrict__ Q, // [bs, qh, len
         O + bid * strides.o[0] + hid * strides.o[1] + (int64_t)q_block_base * strides.o[2];
 
     const T *__restrict__ MaskBase = nullptr;
-    if constexpr (MASK_MODE == mask) {
+    if constexpr (MASK_MODE == mask || MASK_MODE == maskrow) {
         if (M) {
             MaskBase =
                 M + (size_t)(q_block_base * mask_q_stride + mask_b_stride * bid +
@@ -482,6 +501,7 @@ static __device__ void attention_kernel(const T *__restrict__ Q, // [bs, qh, len
     uint32_t K_rmem[BLOCK_KV / MMA_N][PADDED_DIM / MMA_K][2];
     uint32_t V_rmem[BLOCK_KV / MMA_K][PADDED_DIM / MMA_N][2];
     uint32_t P_rmem[WARP_Q / MMA_M][BLOCK_KV / MMA_K][4];
+    T M_rmem[BLOCK_KV / MMA_N][2];
     // Softmax accumulators
     float O_rmem[WARP_Q / MMA_M][PADDED_DIM / MMA_N][4] = {};
     float rowmax[WARP_Q / MMA_M][2];
@@ -516,6 +536,8 @@ static __device__ void attention_kernel(const T *__restrict__ Q, // [bs, qh, len
     const T *Kcur = Kptr;
     const T *Vcur = Vptr;
 
+    if constexpr (MASK_MODE == maskrow)
+        read_mask_row<BLOCK_KV>(MaskBase, len_kv, 0, lane_id, M_rmem);
     if (kv_full_iters > 0) {
         global_to_shared_swizzle_pad<BLOCK_KV, DIM, PADDED_DIM, TB_SIZE>(K_smem + 0, Kcur, strides.k[2], tid,
                                                                          BLOCK_KV);
@@ -566,8 +588,10 @@ static __device__ void attention_kernel(const T *__restrict__ Q, // [bs, qh, len
 
             kv_iter_body<BLOCK_Q, BLOCK_KV, DIM, PADDED_DIM, NUM_WARPS, MASK_MODE, Q_TILE_MODE,
                          false>(kv_tile_base, len_q, len_kv, past, q_block_base, warp_id, lane_id,
-                                scale, MaskBase, mask_q_stride, S_rmem, P_rmem, O_rmem, rowmax,
-                                rowsumexp);
+                                scale, MaskBase, mask_q_stride, M_rmem, S_rmem, P_rmem, O_rmem,
+                                rowmax, rowsumexp);
+            if constexpr (MASK_MODE == maskrow)
+                read_mask_row<BLOCK_KV>(MaskBase, len_kv, kv_tile_base + BLOCK_KV, lane_id, M_rmem);
         }
 
         // Wait V, load V and do O += P@V
@@ -632,8 +656,8 @@ static __device__ void attention_kernel(const T *__restrict__ Q, // [bs, qh, len
 
             kv_iter_body<BLOCK_Q, BLOCK_KV, DIM, PADDED_DIM, NUM_WARPS, MASK_MODE, Q_TILE_MODE,
                          true>(kv_tile_base, len_q, len_kv, past, q_block_base, warp_id, lane_id,
-                               scale, MaskBase, mask_q_stride, S_rmem, P_rmem, O_rmem, rowmax,
-                               rowsumexp);
+                               scale, MaskBase, mask_q_stride, M_rmem, S_rmem, P_rmem, O_rmem,
+                               rowmax, rowsumexp);
         }
         // Wait V and finish O += P@V (tail)
         wait_loads();
@@ -706,6 +730,7 @@ static __device__ void attention_kernel(const T *__restrict__ Q, // [bs, qh, len
 #define INSTANTIATE_FLASH_ATTN_FOR_D(T, tname, block_q, block_kv, D, PADDED_D)                     \
     INSTANTIATE_FLASH_ATTN_FOR_MASK_STRATEGY(T, tname, block_q, block_kv, D, PADDED_D, nomask)     \
     INSTANTIATE_FLASH_ATTN_FOR_MASK_STRATEGY(T, tname, block_q, block_kv, D, PADDED_D, mask)       \
+    INSTANTIATE_FLASH_ATTN_FOR_MASK_STRATEGY(T, tname, block_q, block_kv, D, PADDED_D, maskrow)    \
     INSTANTIATE_FLASH_ATTN_FOR_MASK_STRATEGY(T, tname, block_q, block_kv, D, PADDED_D, causal)
 
 // Head dim 80 pads to 128.

@@ -147,14 +147,6 @@ impl CudaFlashAttn {
             .with_context(|| format!("No CUDA flash attention kernel for head dim {d}"))?;
         let smem_size = block_q.max(block_kv * 3) * padded_d * dt.size_of();
 
-        let mask_mode = if is_causal {
-            "causal"
-        } else if mask.is_some() {
-            "mask"
-        } else {
-            "nomask"
-        };
-
         let null_ptr = stream.null()?;
 
         let q_view = get_cuda_view(q);
@@ -187,6 +179,14 @@ impl CudaFlashAttn {
             (strides[0], strides[1], strides[2])
         } else {
             (0, 0, 0)
+        };
+
+        let mask_mode = if is_causal {
+            "causal"
+        } else if mask.is_some() {
+            if mask_strides.2 == 0 { "maskrow" } else { "mask" }
+        } else {
+            "nomask"
         };
 
         let kernel_launcher = |suffix: &str, num_q_blocks: usize| -> TractResult<()> {
@@ -425,6 +425,37 @@ mod tests {
                             .with_context(|| format!("queries {start}..{end} of {ql}"))?;
                     }
                 }
+            }
+            Ok(())
+        })
+    }
+
+    /// A mask of one row gives the output of that row repeated for each query.
+    #[test]
+    fn queries_share_a_mask_row() -> TractResult<()> {
+        if !CudaFlashAttn::runs_on_this_card() {
+            return Ok(());
+        }
+        crate::with_cuda_stream(|stream| {
+            let (b, h, d) = (2, 3, 64);
+            for (ql, kl) in [(100, 90), (64, 64), (20, 20), (5, 33)] {
+                let tensor = |shape: &[usize], off: usize| {
+                    let len = shape.iter().product();
+                    let values = (0..len).map(|i| ((i * 7919 + off) % 10007) as f32 * 2e-4 - 1.);
+                    Tensor::from_shape(shape, &values.map(f16::from_f32).collect::<Vec<_>>())
+                };
+                let q = tensor(&[b, h, ql, d], 0)?.into_device()?;
+                let k = tensor(&[b, h, kl, d], 1)?.into_device()?;
+                let v = tensor(&[b, h, kl, d], 2)?.into_device()?;
+                let row = tensor(&[b, 1, 1, kl], 3)?;
+                let repeated = row.broadcast_to_shape(&[b, 1, ql, kl])?;
+                let [shared, repeated] = [row, repeated].map(|mask| {
+                    let mask = mask.into_device()?;
+                    CudaFlashAttn.eval(stream, &q, &k, &v, Some(&mask), 0.1234567, false)?.to_host()
+                });
+                shared?
+                    .close_enough(&*repeated?, Approximation::Exact)
+                    .with_context(|| format!("{ql} queries, {kl} keys"))?;
             }
             Ok(())
         })
