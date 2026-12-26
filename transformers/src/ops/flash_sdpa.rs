@@ -43,6 +43,7 @@ impl TypedOp for FlashSdpaOp {
         ensure!(v.datum_type.is_float(), "V must be floating point");
         if let Some(m) = opt_m {
             ensure!(m.datum_type.is_float(), "Mask must be floating point");
+            ensure!(!self.causal, "Mask cannot be provided if causal=true");
         }
 
         // rank checks
@@ -100,6 +101,7 @@ impl EvalOp for FlashSdpaOp {
 
     fn eval(&self, _ctx: &EvalContext, inputs: TVec<TValue>) -> TractResult<TVec<TValue>> {
         ensure!(inputs.len() == 3 || inputs.len() == 4);
+        ensure!(inputs.len() == 3 || !self.causal, "Mask cannot be provided if causal=true");
         let [q, k, v] = &inputs[0..3] else {
             bail!("Expects 3 or 4 inptus (Q, K, V, optional mask)")
         };
@@ -473,6 +475,8 @@ mod tests {
                 .into_iter()
                 .map(|t| Ok(t.cast_to_dt(dt)?.into_owned().into_tvalue()))
                 .collect::<TractResult<TVec<_>>>()?;
+            let causal = FlashSdpaOp { causal: true, scale: Some(4.0) };
+            ensure!(causal.eval(&EvalContext::out_of_plan(), inputs.clone()).is_err());
             let op = FlashSdpaOp { causal: false, scale: Some(4.0) };
             let output = op.eval(&EvalContext::out_of_plan(), inputs.clone())?.remove(0);
             for (row, kept) in kept.into_iter().enumerate() {
