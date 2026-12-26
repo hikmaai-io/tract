@@ -55,10 +55,14 @@ impl Test for TileProblem {
         let wire = model.add_source("input", TypedFact::shape_and_dt_of(&input))?;
         let mut inputs = tvec![input.into_tvalue()];
         let mut multipliers: TVec<TDim> = self.multipliers.iter().map(|m| m.to_dim()).collect();
+        let mut hints = SymbolValues::default();
         if self.symbolic {
             multipliers = (0..multipliers.len())
                 .map(|ax| model.symbols.sym(&format!("M{ax}")).into())
                 .collect();
+            for (ax, m) in self.multipliers.iter().enumerate() {
+                hints = hints.with(&model.symbols.sym(&format!("M{ax}")), *m as i64);
+            }
             // Its shape is what tells the multipliers.
             model.add_source("extents", f32::fact(multipliers.clone()))?;
             inputs.push(Tensor::zero::<f32>(&self.multipliers)?.into_tvalue());
@@ -66,7 +70,8 @@ impl Test for TileProblem {
         let op = Tile::new(multipliers);
         let output = model.wire_node("tile", op, &[wire])?;
         model.select_output_outlets(&output)?;
-        let prepared = runtime.prepare(model)?;
+        let options = RunOptions { memory_sizing_hints: Some(hints), ..RunOptions::default() };
+        let prepared = runtime.prepare_with_options(model, &options)?;
         let mut output = prepared.run(inputs)?;
         let output = output.remove(0).into_tensor();
         output.close_enough(&reference, approx)
