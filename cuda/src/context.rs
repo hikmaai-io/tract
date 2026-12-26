@@ -153,7 +153,6 @@ impl StreamLoan<'_> {
     fn give_back(&self) -> TractResult<()> {
         let Some(stream) = LENT_STREAM.take().and_then(Rc::into_inner) else { return Ok(()) };
         stream.profile_log.take();
-        stream.turn.launches.take();
         let finished = stream.synchronize();
         lock(&RUNNING_STREAMS).retain(|it| !Arc::ptr_eq(it, &stream.inner));
         finished.context("A CUDA stream did not finish its work")?;
@@ -597,6 +596,15 @@ struct TurnProgress {
     is_wake_ahead: Cell<bool>,
 }
 
+/// Leaves the turn when dropped, whether it ends, fails or panics.
+struct StopCounting<'a>(&'a TurnProgress);
+
+impl Drop for StopCounting<'_> {
+    fn drop(&mut self) {
+        self.0.launches.set(None);
+    }
+}
+
 // SAFETY: the stream comes with the handles of cuDNN and cuBLASLt made for it, and with all that
 // refers to them: products and descriptors ready to launch. None holds state of the thread that made
 // it, and NVIDIA only asks that no two threads use a handle at the same time. The pool lends a stream
@@ -643,11 +651,11 @@ impl TractCudaStream {
         let lead = TRACT_CUDA_WAKE_LEAD.get();
         let expected = launches.load(Ordering::Relaxed);
         self.turn.wake_after.set((lead > 0 && expected / 4 >= lead).then(|| expected - lead));
+        self.turn.is_wake_ahead.set(false);
         self.turn.launches.set(Some(0));
-        let result = turn();
-        let made = self.turn.launches.take();
-        result?;
-        launches.store(made.unwrap_or(0), Ordering::Relaxed);
+        let _count = StopCounting(&self.turn);
+        turn()?;
+        launches.store(self.turn.launches.get().unwrap_or(0), Ordering::Relaxed);
         Ok(())
     }
 
@@ -1025,6 +1033,17 @@ mod tests {
                     stream.synchronize()?;
                     ensure!(!stream.turn.is_wake_ahead.get());
                 }
+                let failed = stream.run_turn(&expected, || {
+                    (0..70).try_for_each(|_| stream.count_launch())?;
+                    bail!("failed")
+                });
+                ensure!(failed.is_err() && stream.turn.is_wake_ahead.get());
+                ensure!(expected.load(Ordering::Relaxed) == 80);
+                let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    stream.run_turn(&expected, || panic!("a kernel panicked"))
+                }));
+                ensure!(panicked.is_err());
+                ensure!(!stream.turn.is_wake_ahead.get() && stream.turn.launches.get().is_none());
                 Ok(())
             })
         })
