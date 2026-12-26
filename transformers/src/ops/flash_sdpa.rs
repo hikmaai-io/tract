@@ -141,11 +141,13 @@ impl EvalOp for FlashSdpaOp {
         let v4 = v.to_shape((batch_size, num_kv_heads, kv_len, head_dim))?;
 
         let m = if let Some(m) = inputs.get(3) {
-            Some(
-                m.cast_to::<f32>()?.into_owned().into_plain_array::<f32>()?.into_shape_with_order(
-                    (m.shape()[0], if m.rank() == 3 { 1 } else { m.shape()[1] }, query_len, kv_len),
-                )?,
-            )
+            let mut mask = m.cast_to::<f32>()?.into_owned().into_plain_array::<f32>()?;
+            if m.datum_type() != f32::datum_type() && m.datum_type().is_float() {
+                let lowest = m.datum_type().min_value().cast_to_scalar::<f32>()?;
+                mask.mapv_inplace(|x| if x == lowest { f32::MIN } else { x });
+            }
+            let heads = if m.rank() == 3 { 1 } else { m.shape()[1] };
+            Some(mask.into_shape_with_order((m.shape()[0], heads, query_len, kv_len))?)
         } else {
             None
         };
@@ -335,6 +337,15 @@ impl FlashSdpaOp {
                 m.copy_from_slice(&m_new);
             }
         }
+        if let Some(mask) = mask {
+            // Every score of such a row is the lowest number, whichever blocks were skipped.
+            let attends_alike =
+                |row: usize| mask.slice(s!(mb, mh, row, ..)).iter().all(|x| *x == f32::MIN);
+            for row in (0..q_len).filter(|&row| kv_len > 0 && attends_alike(row)) {
+                let mean = v.slice(s!(b, kvh, .., ..)).mean_axis(tract_ndarray::Axis(0)).unwrap();
+                out.row_mut(row).assign(&mean);
+            }
+        }
         out
     }
 }
@@ -436,6 +447,47 @@ mod tests {
         let max_abs =
             got.iter().zip(via_f16.iter()).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
         ensure!(max_abs < 5e-3, "f16 flash eval diverges from f32: {max_abs}");
+        Ok(())
+    }
+
+    /// The lowest mask value takes a key out whatever its score, and a row it fills attends to every
+    /// key alike, including those of the blocks left out.
+    #[test]
+    fn the_lowest_mask_value_absorbs_the_score() -> TractResult<()> {
+        let (sq, sk, d) = (3, 40, 8);
+        let q = Tensor::from_shape(&[1, 1, sq, d], &rng(sq * d, 7))?;
+        let k = Tensor::from_shape(&[1, 1, sk, d], &rng(sk * d, 8))?;
+        let v = Tensor::from_shape(&[1, 1, sk, d], &rng(sk * d, 9))?;
+        // Rows attending to every key, to the first five, to none.
+        let kept = [sk, 5, 0];
+        for dt in [DatumType::F32, DatumType::F16, DatumType::BF16] {
+            let lowest = dt.min_value().cast_to_scalar::<f32>()?;
+            let mask =
+                Array4::from_shape_fn(
+                    (1, 1, sq, sk),
+                    |(_, _, i, j)| {
+                        if j < kept[i] { 0f32 } else { lowest }
+                    },
+                );
+            let inputs = [&q, &k, &v, &mask.into_tensor()]
+                .into_iter()
+                .map(|t| Ok(t.cast_to_dt(dt)?.into_owned().into_tvalue()))
+                .collect::<TractResult<TVec<_>>>()?;
+            let op = FlashSdpaOp { causal: false, scale: Some(4.0) };
+            let output = op.eval(&EvalContext::out_of_plan(), inputs.clone())?.remove(0);
+            for (row, kept) in kept.into_iter().enumerate() {
+                let (keys, scale) = if kept == 0 { (sk, 0.0) } else { (kept, 4.0) };
+                let alone = FlashSdpaOp { causal: false, scale: Some(scale) }.eval(
+                    &EvalContext::out_of_plan(),
+                    tvec!(
+                        inputs[0].slice(2, row, row + 1)?.into_tvalue(),
+                        inputs[1].slice(2, 0, keys)?.into_tvalue(),
+                        inputs[2].slice(2, 0, keys)?.into_tvalue(),
+                    ),
+                )?;
+                output.slice(2, row, row + 1)?.close_enough(&alone[0], Approximation::Close)?;
+            }
+        }
         Ok(())
     }
 

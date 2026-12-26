@@ -1,9 +1,10 @@
 use std::str::FromStr;
 
 use tract_core::ops::array::{MultiBroadcastTo, TypedConcat};
+use tract_core::ops::binary::TypedBinOp;
 use tract_core::ops::cast::Cast;
 use tract_core::ops::einsum::EinSum;
-use tract_core::ops::logic::Iff;
+use tract_core::ops::logic::{Iff, comp_eq};
 use tract_core::ops::source::TypedSource;
 use tract_core::ops::{change_axes, math};
 use tract_nnef::internal::*;
@@ -95,7 +96,9 @@ fn deser_spda(builder: &mut ModelBuilder, invocation: &ResolvedInvocation) -> Tr
     builder.wire(Sdpa { scale: scale.map(tensor0), out_dt, compute_dt, is_causal }, &inputs)
 }
 
-/// Scaled dot-product attention over Q, K, V and an optional additive or bool mask.
+/// Scaled dot-product attention over Q, K, V and an optional additive or bool mask. The lowest number
+/// of the type of an additive mask absorbs the score, as it does in that type: a row filled with it
+/// attends to every key alike.
 /// A fifth input supplies one f32 sink logit per query head; it contributes
 /// only to the softmax denominator and requires a rank-4 query and a mask.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -294,7 +297,19 @@ impl Sdpa {
         if let Some(m) = &mut mask {
             let mdt = graph.outlet_fact(*m)?.datum_type;
             if mdt != compute_dt && mdt != bool::datum_type() {
-                *m = graph.wire_node("cast_mask", Cast::new(compute_dt), &[*m])?[0];
+                let cast = graph.wire_node("cast_mask", Cast::new(compute_dt), &[*m])?[0];
+                *m = if mdt == f16::datum_type() && compute_dt == f32::datum_type() {
+                    let shape = tvec!(1; graph.outlet_fact(cast)?.rank());
+                    let lowest = tensor0(f16::MIN).into_shape(&shape)?;
+                    let lowest = graph.add_const("mask_lowest", lowest)?;
+                    let absorbing = tensor0(f32::MIN).into_shape(&shape)?;
+                    let absorbing = graph.add_const("mask_absorbing", absorbing)?;
+                    let equal = TypedBinOp(comp_eq(), None);
+                    let is_lowest = graph.wire_node("mask_is_lowest", equal, &[*m, lowest])?[0];
+                    graph.wire_node("mask_absorbs", Iff, &[is_lowest, absorbing, cast])?[0]
+                } else {
+                    cast
+                };
             }
         }
 

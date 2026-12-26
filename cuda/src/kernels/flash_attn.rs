@@ -381,6 +381,54 @@ mod tests {
         })
     }
 
+    /// The lowest mask value takes a key out whatever its score, and a row it fills attends to every
+    /// key alike.
+    #[test]
+    fn the_lowest_mask_value_absorbs_the_score() -> TractResult<()> {
+        crate::with_cuda_stream(|stream| {
+            let (s, d, kept) = (70, 64, 40);
+            for (dt, lowest) in
+                [(DatumType::F16, f16::MIN.to_f32()), (DatumType::BF16, bf16::MIN.to_f32())]
+            {
+                let tensor = |shape: &[usize], value: &dyn Fn(usize) -> f32| {
+                    let values: Vec<f32> = (0..shape.iter().product()).map(value).collect();
+                    TractResult::Ok(
+                        Tensor::from_shape(shape, &values)?.cast_to_dt(dt)?.into_owned(),
+                    )
+                };
+                let ramp = |off: usize| {
+                    tensor(&[1, 1, s, d], &|i| (((i * 7 + off) % 23) as f32 - 11.0) / 8.0)
+                };
+                let (q, k, v) = (ramp(0)?, ramp(1)?, ramp(2)?);
+                let mask = tensor(&[1, 1, s, s], &|i| {
+                    if i / s < kept && i % s < kept { 0.0 } else { lowest }
+                })?;
+                let [dq, dk, dv] = [&q, &k, &v].map(|t| t.clone().into_device());
+                let mask = mask.into_device()?;
+                let output = CudaFlashAttn
+                    .eval(stream, &dq?, &dk?, &dv?, Some(&mask), 0.125, false)?
+                    .to_host()?
+                    .into_tensor();
+
+                let sdpa = |scale: f32, rows: std::ops::Range<usize>, keys: usize| {
+                    let scale = Some(scale.into());
+                    let compute_dt = Some(DatumType::F32);
+                    let inputs = tvec!(
+                        q.slice(2, rows.start, rows.end)?.into_tvalue(),
+                        k.slice(2, 0, keys)?.into_tvalue(),
+                        v.slice(2, 0, keys)?.into_tvalue(),
+                    );
+                    Sdpa { scale, out_dt: dt, compute_dt, is_causal: false }
+                        .eval(&EvalContext::out_of_plan(), inputs)
+                };
+                let approx = Approximation::Approximate;
+                output.slice(2, 0, kept)?.close_enough(&sdpa(0.125, 0..kept, kept)?[0], approx)?;
+                output.slice(2, kept, s)?.close_enough(&sdpa(0.0, kept..s, s)?[0], approx)?;
+            }
+            Ok(())
+        })
+    }
+
     /// Q, K and V in one tensor without rows: the windows on K and V start past its end.
     #[test]
     fn attention_over_an_empty_sequence() -> TractResult<()> {
