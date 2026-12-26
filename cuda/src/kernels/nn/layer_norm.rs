@@ -30,6 +30,7 @@ pub fn kernel_names() -> Vec<String> {
 /// sit in registers, and every row starts on a 16-byte boundary.
 fn vectors_per_lane(
     input: &DeviceTensor,
+    residual: Option<&DeviceTensor>,
     output: &DeviceTensor,
     shape_nd3: &[usize],
 ) -> Option<usize> {
@@ -42,12 +43,14 @@ fn vectors_per_lane(
         && cols.is_multiple_of(vec)
         && nv <= MAX_VECTORS_PER_LANE
         && aligned(input)
+        && residual.is_none_or(aligned)
         && aligned(output))
     .then_some(nv)
 }
 
 pub fn cuda_layer_norm_dispatch(
     input: &DeviceTensor,
+    residual: Option<&DeviceTensor>,
     affine: Option<(&DeviceTensor, &DeviceTensor)>,
     axis: usize,
     eps: f32,
@@ -55,6 +58,9 @@ pub fn cuda_layer_norm_dispatch(
 ) -> TractResult<()> {
     ensure!(is_supported_dt(input.datum_type()));
     ensure!(output.shape() == input.shape() && output.datum_type() == input.datum_type());
+    if let Some(residual) = residual {
+        ensure!(residual.shape() == input.shape() && residual.datum_type() == input.datum_type());
+    }
     if let Some((scale, bias)) = affine {
         for t in [scale, bias] {
             ensure!(t.datum_type() == DatumType::F32 && t.len() == input.shape()[axis]);
@@ -65,14 +71,19 @@ pub fn cuda_layer_norm_dispatch(
         let aname = if affine.is_some() { "_affine" } else { "" };
         let shape_nd3 = utils::reshape_to_rank_3(input.shape(), axis);
         let i_view = get_cuda_view(input);
+        let r_view = residual.map(get_cuda_view);
         let o_view = get_cuda_view(output);
         let s_view = affine.map(|(s, _)| get_cuda_view(s)).unwrap_or_else(|| get_cuda_view(output));
         let b_view = affine.map(|(_, b)| get_cuda_view(b)).unwrap_or_else(|| get_cuda_view(output));
-        if let Some(nv) = vectors_per_lane(input, output, &shape_nd3) {
+        if let Some(nv) = vectors_per_lane(input, residual, output, &shape_nd3) {
             let func = cuda_context()
                 .load_pipeline(LibraryName::NN, format!("layer_norm_rows{nv}{aname}_{tname}"))?;
             let mut args = TractLaunchArgs::new(stream, &func);
             args.push_view(&i_view);
+            match &r_view {
+                Some(view) => args.push_view(view),
+                None => args.push_null_ptr(),
+            }
             args.push_view(&s_view);
             args.push_view(&b_view);
             args.push_view(&o_view);
@@ -91,6 +102,10 @@ pub fn cuda_layer_norm_dispatch(
                 .load_pipeline(LibraryName::NN, format!("layer_norm{aname}_{bname}{tname}"))?;
             let mut args = TractLaunchArgs::new(stream, &func);
             args.push_view(&i_view);
+            match &r_view {
+                Some(view) => args.push_view(view),
+                None => args.push_null_ptr(),
+            }
             args.push_view(&s_view);
             args.push_view(&b_view);
             args.push_view(&o_view);
@@ -113,6 +128,7 @@ crate::register_cuda_op!(tract_core::ops::nn::LayerNorm, |source, node, op| {
     Ok(Some(Box::new(tract_gpu::ops::layer_norm::GpuLayerNorm {
         axis: op.axis,
         eps: op.eps.clone(),
+        has_residual: false,
         backend_name: "Cuda",
         dispatch: cuda_layer_norm_dispatch,
     })))
