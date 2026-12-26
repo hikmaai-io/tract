@@ -392,8 +392,14 @@ mod tests {
             return Ok(());
         }
         crate::with_cuda_stream(|stream| {
-            let (b, h, kl, d) = (2, 3, 90, 64);
-            for (ql, masked) in [(65, false), (100, true), (127, false), (130, true), (192, true)] {
+            let (b, h, d) = (2, 3, 64);
+            for (ql, kl, masked) in [
+                (65, 90, false),
+                (100, 90, true),
+                (127, 20, false),
+                (130, 90, true),
+                (192, 20, true),
+            ] {
                 let tensor = |shape: &[usize], off: usize| {
                     let len = shape.iter().product();
                     let values = (0..len).map(|i| ((i * 7919 + off) % 10007) as f32 * 2e-4 - 1.);
@@ -411,11 +417,13 @@ mod tests {
                     Ok(out.to_host()?.into_tensor())
                 };
                 let whole = rows(0, ql)?;
-                for start in (0..ql).step_by(48) {
-                    let end = ql.min(start + 48);
-                    rows(start, end)?
-                        .close_enough(&whole.slice(2, start, end)?, Approximation::Exact)
-                        .with_context(|| format!("queries {start}..{end} of {ql}"))?;
+                for piece in [48, 32, 5] {
+                    for start in (0..ql).step_by(piece) {
+                        let end = ql.min(start + piece);
+                        rows(start, end)?
+                            .close_enough(&whole.slice(2, start, end)?, Approximation::Exact)
+                            .with_context(|| format!("queries {start}..{end} of {ql}"))?;
+                    }
                 }
             }
             Ok(())
