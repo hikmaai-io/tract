@@ -184,7 +184,7 @@ impl CudaFlashAttn {
         let mask_mode = if is_causal {
             "causal"
         } else if mask.is_some() {
-            if mask_strides.2 == 0 { "maskrow" } else { "mask" }
+            if mask_strides.2 == 0 && k.shape()[2] > 0 { "maskrow" } else { "mask" }
         } else {
             "nomask"
         };
@@ -438,7 +438,7 @@ mod tests {
         }
         crate::with_cuda_stream(|stream| {
             let (b, h, d) = (2, 3, 64);
-            for (ql, kl) in [(100, 90), (64, 64), (20, 20), (5, 33)] {
+            for (ql, kl) in [(100, 90), (64, 64), (20, 20), (5, 33), (5, 0)] {
                 let tensor = |shape: &[usize], off: usize| {
                     let len = shape.iter().product();
                     let values = (0..len).map(|i| ((i * 7919 + off) % 10007) as f32 * 2e-4 - 1.);
