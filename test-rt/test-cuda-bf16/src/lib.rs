@@ -29,7 +29,7 @@ impl DeviceTestBackend for CudaBf16Backend {
         memory_hint: &SymbolValues,
     ) -> TractResult<TypedSimplePlan> {
         let arena = tract_gpu::turn_handler::DeviceTurnHandler::from_plan(&plan, memory_hint)?;
-        Ok(plan.with_turn_handler(tract_cuda::CudaTurnHandler { arena: Some(arena) }))
+        Ok(plan.with_turn_handler(tract_cuda::CudaTurnHandler::new(Some(arena))))
     }
 
     fn check(&self) -> TractResult<()> {

@@ -1,3 +1,6 @@
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+
 use tract_core::internal::*;
 use tract_gpu::turn_handler::DeviceTurnHandler;
 
@@ -5,6 +8,13 @@ use tract_gpu::turn_handler::DeviceTurnHandler;
 #[derive(Debug, Clone)]
 pub struct CudaTurnHandler {
     pub arena: Option<DeviceTurnHandler>,
+    launches: Arc<AtomicUsize>,
+}
+
+impl CudaTurnHandler {
+    pub fn new(arena: Option<DeviceTurnHandler>) -> CudaTurnHandler {
+        CudaTurnHandler { arena, launches: Arc::default() }
+    }
 }
 
 impl TurnStateHandler for CudaTurnHandler {
@@ -17,6 +27,6 @@ impl TurnStateHandler for CudaTurnHandler {
     }
 
     fn around_plan_eval(&self, turn: &mut dyn FnMut() -> TractResult<()>) -> TractResult<()> {
-        crate::with_cuda_stream(|_| turn())
+        crate::with_cuda_stream(|stream| stream.run_turn(&self.launches, turn))
     }
 }

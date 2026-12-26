@@ -369,6 +369,7 @@ impl ConvKernel for ConvCudnn {
                 }
             }
         }
+        stream.count_launch()?;
         if let Some((start, end)) = events {
             stream.finish_profile_entry(start, end)?;
         }

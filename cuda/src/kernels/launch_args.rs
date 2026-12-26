@@ -92,6 +92,6 @@ impl<'a> TractLaunchArgs<'a> {
                 self.inner.launch(cfg)?;
             }
         }
-        Ok(())
+        self.stream.count_launch()
     }
 }

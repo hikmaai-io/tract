@@ -10,13 +10,14 @@ use std::cell::{Cell, RefCell, RefMut};
 use std::mem::MaybeUninit;
 use std::ops::Deref;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 
 use tract_core::internal::*;
 
 use cudarc::driver::result;
 use cudarc::driver::result::mem_pool;
-use cudarc::driver::sys::CUmemPool_attribute;
+use cudarc::driver::sys::{CUevent_flags, CUmemPool_attribute};
 use cudarc::driver::{CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream};
 
 use crate::kernels::matmul::cublaslt::CublasLt;
@@ -42,6 +43,15 @@ tract_core::declare_knob!(
      synchronized, rather than giving them back to the driver, where other processes find them. \
      0 leaves the pool to CUDA, which keeps none. Without a bound, inputs of varying sizes make the \
      memory kept grow."
+);
+
+tract_core::declare_knob!(
+    global TRACT_CUDA_WAKE_LEAD,
+    usize,
+    0,
+    "Launches ahead of the end of a turn at which the thread waiting for it wakes up. It sleeps \
+     until then, and holds its processor from there to the end. 0 holds the processor all along, \
+     which ends long turns sooner."
 );
 
 pub fn cuda_context() -> &'static TractCudaContext {
@@ -143,6 +153,7 @@ impl StreamLoan<'_> {
     fn give_back(&self) -> TractResult<()> {
         let Some(stream) = LENT_STREAM.take().and_then(Rc::into_inner) else { return Ok(()) };
         stream.profile_log.take();
+        stream.turn.launches.take();
         let finished = stream.synchronize();
         lock(&RUNNING_STREAMS).retain(|it| !Arc::ptr_eq(it, &stream.inner));
         finished.context("A CUDA stream did not finish its work")?;
@@ -504,7 +515,7 @@ impl DeviceContext for TractCudaContext {
     }
 
     fn synchronize(&self) -> TractResult<()> {
-        with_cuda_stream(|stream| stream.synchronize().map_err(|e| e.into()))?;
+        with_cuda_stream(|stream| stream.synchronize())?;
         if self.trims_pool {
             trim_pool(self, TRACT_CUDA_POOL_RELEASE_THRESHOLD.get())?;
         }
@@ -572,6 +583,18 @@ pub struct TractCudaStream {
     cudnn_workspace: RefCell<Option<CudaSlice<u8>>>,
     upload_staging: RefCell<Option<UploadStaging>>,
     pub(crate) conv_scratch: RefCell<ConvScratch>,
+    turn: TurnProgress,
+}
+
+/// How far the launches of the turn a stream runs are.
+#[derive(Default)]
+struct TurnProgress {
+    /// None out of a turn.
+    launches: Cell<Option<usize>>,
+    /// The launch after which a waiting thread wakes up.
+    wake_after: Cell<Option<usize>>,
+    wake: RefCell<Option<CudaEvent>>,
+    is_wake_ahead: Cell<bool>,
 }
 
 // SAFETY: the stream comes with the handles of cuDNN and cuBLASLt made for it, and with all that
@@ -603,7 +626,55 @@ impl TractCudaStream {
             cudnn_workspace: RefCell::new(None),
             upload_staging: RefCell::new(None),
             conv_scratch: RefCell::default(),
+            turn: TurnProgress::default(),
         })
+    }
+
+    /// Runs a turn expected to make as many launches as `launches` holds, and leaves there how many
+    /// it made. A turn within another one is part of it.
+    pub(crate) fn run_turn(
+        &self,
+        launches: &AtomicUsize,
+        turn: impl FnOnce() -> TractResult<()>,
+    ) -> TractResult<()> {
+        if self.turn.launches.get().is_some() {
+            return turn();
+        }
+        let lead = TRACT_CUDA_WAKE_LEAD.get();
+        let expected = launches.load(Ordering::Relaxed);
+        self.turn.wake_after.set((lead > 0 && expected / 4 >= lead).then(|| expected - lead));
+        self.turn.launches.set(Some(0));
+        let result = turn();
+        let made = self.turn.launches.take();
+        result?;
+        launches.store(made.unwrap_or(0), Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// To call after each launch.
+    pub(crate) fn count_launch(&self) -> TractResult<()> {
+        let Some(launches) = self.turn.launches.get().map(|it| it + 1) else { return Ok(()) };
+        self.turn.launches.set(Some(launches));
+        if self.turn.wake_after.get() == Some(launches) {
+            let mut wake = self.turn.wake.borrow_mut();
+            if wake.is_none() {
+                let flags = Some(CUevent_flags::CU_EVENT_BLOCKING_SYNC);
+                *wake = Some(self.inner.context().new_event(flags)?);
+            }
+            wake.as_ref().unwrap().record(&self.inner)?;
+            self.turn.is_wake_ahead.set(true);
+        }
+        Ok(())
+    }
+
+    /// Waits for all that was launched, asleep as long as [`TRACT_CUDA_WAKE_LEAD`] allows.
+    pub fn synchronize(&self) -> TractResult<()> {
+        if self.turn.is_wake_ahead.take()
+            && let Some(wake) = &*self.turn.wake.borrow()
+        {
+            wake.synchronize()?;
+        }
+        Ok(self.inner.synchronize()?)
     }
 
     /// The pinned buffers weights are uploaded through, allocated on first use and kept until
@@ -933,6 +1004,30 @@ mod tests {
         assert!(panicked.is_err());
         assert!(lent_stream().is_none());
         nested(&|| Ok(()))
+    }
+
+    /// A turn records its wake-up when it goes on at least as long as the one before, less the lead.
+    #[test]
+    fn a_turn_wakes_its_thread_ahead_of_the_end() -> TractResult<()> {
+        let scope = tract_core::knobs::KnobScope::for_tests([("TRACT_CUDA_WAKE_LEAD", "16")])?;
+        scope.enter(|| {
+            with_cuda_stream(|stream| {
+                let expected = AtomicUsize::new(0);
+                for (launches, wakes) in
+                    [(80, false), (80, true), (70, true), (40, false), (80, false), (80, true)]
+                {
+                    stream.run_turn(&expected, || {
+                        stream.run_turn(&AtomicUsize::new(80), || Ok(()))?;
+                        (0..launches).try_for_each(|_| stream.count_launch())
+                    })?;
+                    ensure!(expected.load(Ordering::Relaxed) == launches);
+                    ensure!(stream.turn.is_wake_ahead.get() == wakes);
+                    stream.synchronize()?;
+                    ensure!(!stream.turn.is_wake_ahead.get());
+                }
+                Ok(())
+            })
+        })
     }
 
     /// A buffer one stream allocated drops while another still copies it: its memory must not serve

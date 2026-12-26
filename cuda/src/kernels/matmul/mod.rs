@@ -346,6 +346,7 @@ where
                 &mut c_view.transmute_mut::<F>(c_view.len() / size_of::<F>()).unwrap(),
             )
         }?;
+        stream.count_launch()?;
     }
 
     if let Some((start, end)) = events {
@@ -423,6 +424,7 @@ pub(crate) fn dispatch_heads_f16(
                 &mut out_view.transmute_mut::<f16>(out_view.len() / size).unwrap(),
             )
         }?;
+        stream.count_launch()?;
     }
     if let Some((start, end)) = events {
         stream.finish_profile_entry(start, end)?;
@@ -472,6 +474,7 @@ fn dispatch_gemm_bias(
         let (bias, _bias) = bias_view.device_ptr(stream);
         let (out, _out) = c_view.device_ptr_mut(stream);
         unsafe { lt.launch(stream, product, alpha, [w, act, bias, out]) }?;
+        stream.count_launch()?;
     }
     if let Some((start, end)) = events {
         stream.finish_profile_entry(start, end)?;

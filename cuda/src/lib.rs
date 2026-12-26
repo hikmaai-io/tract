@@ -55,7 +55,7 @@ impl CudaRuntime {
             &runnable,
             options.memory_sizing_hints.as_ref(),
         )?;
-        runnable = runnable.with_turn_handler(CudaTurnHandler { arena });
+        runnable = runnable.with_turn_handler(CudaTurnHandler::new(arena));
 
         // Constants are uploaded to the device here via async copies. Event tracking is disabled,
         // so nothing else orders those uploads before the streams that later read the constants;
