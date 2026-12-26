@@ -4,10 +4,23 @@ use tract_core::tract_data::itertools::Itertools;
 use tract_gpu::device::get_context;
 use tract_gpu::fact::DeviceFact;
 use tract_gpu::ops::change_axes::GpuAxisOp;
+use tract_gpu::rewrite_rules::broadcast::read_mask_before_broadcast;
 use tract_gpu::rule_ensure;
 use tract_gpu::tensor::{DeviceTensor, DeviceTensorExt};
 
 use crate::ops::{CudaFlashAttention, CudaGgmlGemm, CudaRelativeBias};
+
+/// Lets a flash attention read its mask, if any, before the broadcast over the queries or the heads.
+pub fn read_mask(
+    ctx: &(),
+    model: &TypedModel,
+    node: &TypedNode,
+    name: &str,
+    op: &CudaFlashAttention,
+) -> TractResult<Option<TypedModelPatch>> {
+    rule_if!(node.inputs.len() > op.qkv_inputs());
+    read_mask_before_broadcast(ctx, model, node, name, op)
+}
 
 /// One of Q, K and V as a flash attention gets it: a GEMM and the axis ops that follow.
 struct Projection<'a> {

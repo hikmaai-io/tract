@@ -44,7 +44,8 @@ use tract_gpu::ops::group_norm::{
     GpuGroupNormApply, GpuGroupNormStats, GroupNormParams, wire_gpu_group_norm,
 };
 use tract_gpu::ops::nan_replace::GpuNanReplace;
-use tract_gpu::rewrite_rules::broadcast::compute_before_broadcast;
+use tract_gpu::ops::scaled_masked_softmax::GpuScaledMaskedSoftmax;
+use tract_gpu::rewrite_rules::broadcast::{compute_before_broadcast, read_mask_before_broadcast};
 use tract_gpu::rewrite_rules::by_distance::index_by_distance;
 use tract_gpu::rewrite_rules::float_gather_indices::float_gather_nd_indices;
 use tract_gpu::rewrite_rules::gather_elements::read_indices_before_broadcast;
@@ -212,6 +213,11 @@ impl CudaTransform {
             .with_rule_for("fuse_sum_softmax", rewrite_rules::fuse_sum_softmax)
             .with_rule_for("fold_apply_rope_casts", rewrite_rules::fold_apply_rope_casts)
             .with_rule_for("read_indices_before_broadcast", read_indices_before_broadcast)
+            .with_rule_for(
+                "read_softmax_mask",
+                read_mask_before_broadcast::<GpuScaledMaskedSoftmax>,
+            )
+            .with_rule_for("read_attention_mask", rewrite_rules::read_mask)
             .rewrite(&(), model)?;
         // After elementwise fusion: only residual adds that stayed standalone
         // dispatches are worth absorbing into their norm consumer.

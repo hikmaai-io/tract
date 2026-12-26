@@ -1,3 +1,4 @@
+use crate::ops::broadcast::GpuMultiBroadcastTo;
 use tract_core::broadcast::multi_broadcast;
 use tract_core::internal::*;
 use tract_core::ops::array::MultiBroadcastTo;
@@ -30,7 +31,7 @@ pub fn compute_before_broadcast<O: TypedOp>(
     let mut shapes = tvec!();
     let mut moved = false;
     for input in &node.inputs {
-        let before = before_broadcast(model, *input)?;
+        let before = before_broadcast(model, *input, |n| n.op_is::<MultiBroadcastTo>())?;
         shapes.push(model.outlet_fact(before)?.shape.to_tvec());
         inputs.push(patch.tap_model(model, before)?);
         moved |= before != *input;
@@ -46,10 +47,34 @@ pub fn compute_before_broadcast<O: TypedOp>(
     Ok(Some(patch))
 }
 
+/// Lets an attention, whose last input is a mask it can broadcast, read this mask before the
+/// broadcast that copies it over the queries or the heads. `O` must take any axis of the mask but
+/// the last one as a unit axis.
+pub fn read_mask_before_broadcast<O: TypedOp>(
+    _ctx: &(),
+    model: &TypedModel,
+    node: &TypedNode,
+    _name: &str,
+    _op: &O,
+) -> TractResult<Option<TypedModelPatch>> {
+    let mask = *node.inputs.last().context("An attention without inputs")?;
+    let before = before_broadcast(model, mask, |n| n.op_is::<GpuMultiBroadcastTo>())?;
+    rule_if!(before != mask);
+    let last = |outlet| Ok::<_, TractError>(model.outlet_fact(outlet)?.shape.last().cloned());
+    rule_if!(last(before)? == last(mask)?);
+    let mut inputs = node.inputs.clone();
+    *inputs.last_mut().unwrap() = before;
+    TypedModelPatch::replace_single_op(model, node, &inputs, node.op.clone()).map(Some)
+}
+
 /// What the broadcast behind `outlet` copies, if it keeps the rank, else `outlet`.
-fn before_broadcast(model: &TypedModel, outlet: OutletId) -> TractResult<OutletId> {
+fn before_broadcast(
+    model: &TypedModel,
+    outlet: OutletId,
+    is_broadcast: impl Fn(&TypedNode) -> bool,
+) -> TractResult<OutletId> {
     let node = model.node(outlet.node);
-    if !node.op_is::<MultiBroadcastTo>() {
+    if !is_broadcast(node) {
         return Ok(outlet);
     }
     let same_rank = model.outlet_fact(node.inputs[0])?.rank() == model.outlet_fact(outlet)?.rank();
