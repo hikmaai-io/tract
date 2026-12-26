@@ -1,5 +1,7 @@
+use super::gather_elements::{has_i64_twin, i64_twin};
 use super::{MultiBroadcastTo, Slice};
 use crate::internal::*;
+use crate::ops::cast::Cast;
 use crate::ops::einsum::block_quant_aware_input_shape;
 use crate::ops::matmul::pack::OptSimpleMatMulPack;
 use ndarray::*;
@@ -328,14 +330,24 @@ impl TypedOp for Gather {
         ))
     }
 
-    /// Reads one element with a slice, whether it is wanted once or for a whole tensor of equal
-    /// indices.
+    /// Computes TDim indices in i64, as [`GatherElements`](super::GatherElements) does, and reads
+    /// one element with a slice, whether it is wanted once or for a whole tensor of equal indices.
     fn declutter(
         &self,
         model: &TypedModel,
         node: &TypedNode,
     ) -> TractResult<Option<TypedModelPatch>> {
         let (input_fact, indices_fact) = args_2!(model.node_input_facts(node.id)?);
+        if indices_fact.konst.is_none()
+            && let Some(indices) = computed_in_tdim(model, node.inputs[1])?
+        {
+            let mut patch = TypedModelPatch::new("indices in i64");
+            let data = patch.tap_model(model, node.inputs[0])?;
+            let indices = i64_twin(model, &mut patch, indices, &mut HashMap::new())?;
+            let gathered = patch.wire_node(&node.name, self.clone(), &[data, indices])?[0];
+            patch.shunt_outside(model, node.id.into(), gathered)?;
+            return Ok(Some(patch));
+        }
         if let Some(indices) = indices_fact.konst.as_ref()
             && indices.rank() <= 1
             && indices.len() == 1
@@ -386,6 +398,14 @@ impl TypedOp for Gather {
         }
         Ok(None)
     }
+}
+
+/// The TDim wire behind the indices at `outlet`, or behind their cast, if it can be computed in i64.
+fn computed_in_tdim(model: &TypedModel, outlet: OutletId) -> TractResult<Option<OutletId>> {
+    let node = model.node(outlet.node);
+    let outlet = if node.op_is::<Cast>() { node.inputs[0] } else { outlet };
+    let computed = model.outlet_fact(outlet)?.datum_type.is_tdim() && has_i64_twin(model, outlet)?;
+    Ok(computed.then_some(outlet))
 }
 
 impl EvalOp for Gather {
@@ -451,6 +471,23 @@ mod tests {
             [&decluttered, &model].map(|m| m.clone().into_runnable()?.run(inputs.clone()));
         found?[0].close_enough(&expected?[0], Approximation::Exact)?;
         Ok((model, decluttered))
+    }
+
+    #[test]
+    fn computed_indices_are_not_tdims() -> TractResult<()> {
+        use crate::ops::cast::cast;
+        use crate::ops::math::add;
+        let (before, after) = gather_rows(|model, ids| {
+            let ids = model.wire_node("cast", cast(TDim::datum_type()), &[ids])?[0];
+            let one = model.add_const("one", tensor2(&[[1.to_dim()]]))?;
+            let next = model.wire_node("next", add(), &[ids, one])?;
+            Ok(model.wire_node("indices", cast(i64::datum_type()), &next)?[0])
+        })?;
+        let has_tdims = |model: &TypedModel| {
+            model.nodes().iter().any(|n| n.outputs.iter().any(|o| o.fact.datum_type.is_tdim()))
+        };
+        assert!(has_tdims(&before) && !has_tdims(&after), "{after}");
+        Ok(())
     }
 
     #[test]

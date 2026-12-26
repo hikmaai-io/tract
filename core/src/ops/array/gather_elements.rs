@@ -422,7 +422,7 @@ impl OptGatherElements {
 
 /// Wires the TDim computation behind `outlet` again in i64, from the first values that are not
 /// TDim. A step this does not know is computed as it is, then cast.
-fn i64_twin(
+pub(super) fn i64_twin(
     model: &TypedModel,
     patch: &mut TypedModelPatch,
     outlet: OutletId,
@@ -446,9 +446,7 @@ fn i64_twin(
         }
     } else if node.op_is::<Identity>() {
         i64_twin(model, patch, node.inputs[0], wired)?
-    } else if is_the_same_in_i64(node)
-        && model.node_input_facts(node.id)?.iter().all(|f| f.datum_type.is_tdim())
-    {
+    } else if is_the_same_in_i64(model, node)? {
         let inputs = node
             .inputs
             .iter()
@@ -484,8 +482,17 @@ fn wire_once(
     Ok(patch.wire_node(name, op, inputs)?[0])
 }
 
-fn is_the_same_in_i64(node: &TypedNode) -> bool {
-    if let Some(op) = node.op_as::<TypedBinOp>() {
+/// Whether [`i64_twin`] computes the TDim values at `outlet` again, rather than casting them.
+pub(super) fn has_i64_twin(model: &TypedModel, outlet: OutletId) -> TractResult<bool> {
+    let node = model.node(outlet.node);
+    let from_integers =
+        node.op_is::<Cast>() && !model.outlet_fact(node.inputs[0])?.datum_type.is_tdim();
+    Ok(from_integers || node.op_is::<Identity>() || is_the_same_in_i64(model, node)?)
+}
+
+fn is_the_same_in_i64(model: &TypedModel, node: &TypedNode) -> TractResult<bool> {
+    let from_tdims = model.node_input_facts(node.id)?.iter().all(|f| f.datum_type.is_tdim());
+    let same = if let Some(op) = node.op_as::<TypedBinOp>() {
         op.1.is_none() && matches!(op.0.name(), "Add" | "Sub" | "Mul" | "Max" | "Min")
     } else if let Some(op) = node.op_as::<ElementWiseOp>() {
         op.1.is_none() && op.0.is::<Neg>()
@@ -494,7 +501,8 @@ fn is_the_same_in_i64(node: &TypedNode) -> bool {
             || node.op_is::<MultiBroadcastTo>()
             || node.op_is::<Slice>()
             || node.op_is::<TypedConcat>()
-    }
+    };
+    Ok(from_tdims && same)
 }
 
 impl EvalOp for GatherElements {
