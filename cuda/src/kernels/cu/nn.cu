@@ -1022,7 +1022,15 @@ __device__ void layer_norm_rows(const T *x, const T *residual, const float *scal
     };
 
     float v[VEC] = {};
+    // Read ahead of the sums, for the memory to answer meanwhile.
+    alignas(16) float s[VEC], b[VEC];
     if (held) {
+        if constexpr (AFFINE) {
+            _Pragma("unroll") for (int j = 0; j < VEC; j += 4) {
+                *reinterpret_cast<float4 *>(s + j) = *reinterpret_cast<const float4 *>(scale + c + j);
+                *reinterpret_cast<float4 *>(b + j) = *reinterpret_cast<const float4 *>(bias + c + j);
+            }
+        }
         alignas(16) T e[VEC];
         *reinterpret_cast<uint4 *>(e) = *reinterpret_cast<const uint4 *>(x + at);
         if (residual) {
@@ -1047,13 +1055,6 @@ __device__ void layer_norm_rows(const T *x, const T *residual, const float *scal
     const float inv = rsqrtf(row_sum(sq, s_sq) / cols + eps);
     if (held) {
         alignas(16) T e[VEC];
-        alignas(16) float s[VEC], b[VEC];
-        if constexpr (AFFINE) {
-            _Pragma("unroll") for (int j = 0; j < VEC; j += 4) {
-                *reinterpret_cast<float4 *>(s + j) = *reinterpret_cast<const float4 *>(scale + c + j);
-                *reinterpret_cast<float4 *>(b + j) = *reinterpret_cast<const float4 *>(bias + c + j);
-            }
-        }
         _Pragma("unroll") for (int j = 0; j < VEC; j++) {
             float y = v[j] * inv;
             if constexpr (AFFINE) {
