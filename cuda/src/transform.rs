@@ -428,7 +428,7 @@ fn convert_matmul_to_cuda(
 /// `CudaFlashAttn::padded_head_dim`). Everything else is exploded into primitives by
 /// `flatten_unfused_sdpa` instead.
 fn cuda_flash_attn_supported(facts: &[&TypedFact], op: &Sdpa) -> bool {
-    if !kernels::LibraryName::FlashAttn.compiles_for(cuda_context().properties().major) {
+    if !kernels::flash_attn::CudaFlashAttn::runs_on_this_card() {
         return false;
     }
     if !matches!(facts.len(), 3 | 4) {
@@ -1052,6 +1052,9 @@ mod tests {
     /// even too low for the type of the attention, and gives NaN when it is minus infinity.
     #[test]
     fn overwritten_scores_keep_their_meaning_in_f16() -> TractResult<()> {
+        if !kernels::flash_attn::CudaFlashAttn::runs_on_this_card() {
+            return Ok(());
+        }
         let (s, d) = (70, 64);
         for (dt, fill) in [(F16, f32::MIN), (F16, f32::NEG_INFINITY), (F32, f32::MIN)] {
             let mut model = TypedModel::default();
@@ -1219,6 +1222,9 @@ mod tests {
 
     #[test]
     fn kv_cache_feeding_flash_attention_windows_its_output() -> TractResult<()> {
+        if !kernels::flash_attn::CudaFlashAttn::runs_on_this_card() {
+            return Ok(());
+        }
         let cuda = CudaTransform.transform_into(kv_cache_sdpa_model(64, false)?)?;
         let windowing = caches_window_their_output(&cuda);
         assert_eq!(windowing.len(), 2, "expected the K and V caches to survive");
@@ -1228,6 +1234,9 @@ mod tests {
 
     #[test]
     fn transposed_value_cache_feeding_flash_attention_windows_its_output() -> TractResult<()> {
+        if !kernels::flash_attn::CudaFlashAttn::runs_on_this_card() {
+            return Ok(());
+        }
         let cuda = CudaTransform.transform_into(kv_cache_sdpa_model(64, true)?)?;
         let windowing = caches_window_their_output(&cuda);
         assert_eq!(windowing.len(), 2, "expected the K and V caches to survive");
@@ -1249,6 +1258,9 @@ mod tests {
 
     #[test]
     fn sdpa_at_supported_head_dim_routes_to_flash_attention() -> TractResult<()> {
+        if !kernels::flash_attn::CudaFlashAttn::runs_on_this_card() {
+            return Ok(());
+        }
         let (model, _) = sdpa_model(64)?;
         let cuda = CudaTransform.transform_into(model)?;
         assert!(
@@ -1278,8 +1290,12 @@ mod tests {
         Tensor::from_shape(shape, &values)?.cast_to_dt(DatumType::BF16).map(|t| t.into_owned())
     }
 
+    /// cuDNN refuses bf16 on the cards without bf16 tensor cores, those before 8.0.
     #[test]
     fn bf16_conv_over_a_unit_spatial_axis_runs_in_two_dimensions() -> TractResult<()> {
+        if cuda_context().properties().major < 8 {
+            return Ok(());
+        }
         use tract_core::ops::cnn::{KernelFormat, PaddingSpec, PoolSpec};
         use tract_core::ops::nn::DataFormat;
         let mut model = TypedModel::default();

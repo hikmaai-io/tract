@@ -20,6 +20,11 @@ impl fmt::Display for CudaFlashAttn {
 }
 
 impl CudaFlashAttn {
+    /// Whether the kernels compile for the card in use.
+    pub fn runs_on_this_card() -> bool {
+        LibraryName::FlashAttn.compiles_for(cuda_context().properties().major)
+    }
+
     /// Shared-memory row width the kernel uses for head dim `d` (zero-padded), or `None` when
     /// there is no kernel for `d`. Head dims 40 and 160 only have an unmasked, non-causal kernel.
     pub fn padded_head_dim(d: usize, masked_or_causal: bool) -> Option<usize> {
@@ -336,13 +341,13 @@ mod tests {
         })
     }
 
-    /// K and V as the live prefix of a buffer with spare capacity: what a KV
-    /// cache growing in place offers. The answer must not change, and the
-    /// garbage filling the tail must not reach it.
     /// Q, K and V handed over as [B, H, L, D] views of [B, L, H, D] buffers, as a head
     /// split fused into the attention leaves them, give the same result as packed inputs.
     #[test]
     fn attention_over_sequence_major_heads() -> TractResult<()> {
+        if !CudaFlashAttn::runs_on_this_card() {
+            return Ok(());
+        }
         crate::with_cuda_stream(|stream| {
             for (d, is_causal) in [(128, false), (128, true), (80, false)] {
                 let (b, qh, kvh, ql, kl) = (2, 4, 2, 70, 100);
@@ -385,6 +390,9 @@ mod tests {
     /// key alike.
     #[test]
     fn the_lowest_mask_value_absorbs_the_score() -> TractResult<()> {
+        if !CudaFlashAttn::runs_on_this_card() {
+            return Ok(());
+        }
         crate::with_cuda_stream(|stream| {
             let (s, d, kept) = (70, 64, 40);
             for (dt, lowest) in
@@ -442,8 +450,14 @@ mod tests {
         })
     }
 
+    /// K and V as the live prefix of a buffer with spare capacity: what a KV
+    /// cache growing in place offers. The answer must not change, and the
+    /// garbage filling the tail must not reach it.
     #[test]
     fn attention_over_a_kv_cache_with_spare_capacity() -> TractResult<()> {
+        if !CudaFlashAttn::runs_on_this_card() {
+            return Ok(());
+        }
         crate::with_cuda_stream(|stream| {
             let (b, qh, kvh, ql, kl, d, capacity) = (2, 4, 2, 1, 70, 64, 128);
             let f16s = |n: usize, off: usize| {
@@ -489,6 +503,9 @@ mod tests {
 
     #[test]
     fn test_nernst_fattn() -> TractResult<()> {
+        if !CudaFlashAttn::runs_on_this_card() {
+            return Ok(());
+        }
         run_test_case(1, 1, 1, 64, 1, 128, 1.0f32, false, false)?;
         run_test_case(1, 2, 1, 64, 1, 128, 1.0f32, false, true)?;
         run_test_case(1, 2, 2, 0, 1, 64, 1.0f32, false, false)?;
@@ -503,6 +520,9 @@ mod tests {
 
     #[test]
     fn padded_head_dims() -> TractResult<()> {
+        if !CudaFlashAttn::runs_on_this_card() {
+            return Ok(());
+        }
         for d in [40, 80, 160, 256] {
             run_test_case(2, 4, 4, 0, 100, d, 0.125, false, false)?;
             run_test_case(1, 2, 1, 37, 64, d, 0.125, false, false)?;
