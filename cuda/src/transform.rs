@@ -234,6 +234,7 @@ impl CudaTransform {
             .rewrite(&(), model)?;
         Rewriter::default()
             .with_rule_for("pack_qkv", rewrite_rules::pack_qkv)
+            .with_rule_for("pack_kv", rewrite_rules::pack_kv)
             .with_rule_for("write_heads_inside", rewrite_rules::write_heads_inside)
             .rewrite(&(), model)?;
         Rewriter::default()
@@ -636,7 +637,7 @@ fn convert_sdpa_to_cuda_flash_attn(
         .as_ref()
         .map(|s| *s.try_as_plain_ram().unwrap().to_scalar::<f32>().unwrap())
         .unwrap_or(1.0 / (out_dim as f32).sqrt());
-    let sdpa = ops::CudaFlashAttention::new(scale, op.is_causal, false, false);
+    let sdpa = ops::CudaFlashAttention::new(scale, op.is_causal, ops::Packing::Apart, false);
 
     let mut out = target.wire_node(node.name.clone(), sdpa, inputs)?;
 

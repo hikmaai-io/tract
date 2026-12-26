@@ -524,8 +524,9 @@ mod tests {
         crate::with_cuda_stream(|_| {
             let qkv = Tensor::zero::<f16>(&[1, 0, 6, 64])?.into_device()?;
             let qkv = qkv.reshaped(tvec!(1, 6, 0, 64))?.restrided(tvec!(0, 64, 384, 1))?;
-            let output = crate::ops::CudaFlashAttention::new(0.125, false, true, true)
-                .eval(&EvalContext::out_of_plan(), tvec!(qkv.into_tensor().into_tvalue()))?;
+            let output =
+                crate::ops::CudaFlashAttention::new(0.125, false, crate::ops::Packing::All, true)
+                    .eval(&EvalContext::out_of_plan(), tvec!(qkv.into_tensor().into_tvalue()))?;
             assert_eq!(output[0].shape(), [1, 0, 2, 64]);
             Ok(())
         })

@@ -14,7 +14,7 @@ fragment heads( x: tensor<scalar>, w: tensor<scalar>, b: tensor<scalar> ) -> ( y
 
 # The self attention of a post-norm encoder in f16: Q, K and V are three projections of the same
 # activations, and the heads go back inside the sequence for the output projection.
-graph network( x, mask ) -> ( output )
+graph network( x, mask ) -> ( output, first )
 {
     x = tract_core_external(shape = [B, S, 16], datum_type = 'f16');
     mask = tract_core_external(shape = [B, 1, S, S], datum_type = 'f16');
@@ -31,4 +31,11 @@ graph network( x, mask ) -> ( output )
         scale = 0.125, datum_type = 'f16', acc_datum_type = 'f32', is_causal = false);
     merged = reshape(transpose(attention, axes = [0, 2, 1, 3]), shape = [0, 0, -1]);
     output = add(matmul(merged, w_o), b_o);
+    # Only the first row asks: Q reads other activations than K and V.
+    z = mul(x, y);
+    z_first = slice(z, axes = [1], begin = [0], end = [1]);
+    mask_first = slice(mask, axes = [2], begin = [0], end = [1]);
+    attention_first = tract_transformers_sdpa(heads(z_first, w_q, b_q), heads(z, w_k, b_k), heads(z, w_v, b_v), mask_first,
+        scale = 0.125, datum_type = 'f16', acc_datum_type = 'f32', is_causal = false);
+    first = add(matmul(reshape(transpose(attention_first, axes = [0, 2, 1, 3]), shape = [0, 0, -1]), w_o), b_o);
 }

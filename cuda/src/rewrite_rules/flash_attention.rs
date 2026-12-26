@@ -8,7 +8,7 @@ use tract_gpu::rewrite_rules::broadcast::read_mask_before_broadcast;
 use tract_gpu::rule_ensure;
 use tract_gpu::tensor::{DeviceTensor, DeviceTensorExt};
 
-use crate::ops::{CudaFlashAttention, CudaGgmlGemm, CudaRelativeBias};
+use crate::ops::{CudaFlashAttention, CudaGgmlGemm, CudaRelativeBias, Packing};
 
 /// Lets a flash attention read its mask, if any, before the broadcast over the queries or the heads.
 pub fn read_mask(
@@ -72,14 +72,15 @@ fn activations(model: &TypedModel, gemm: &TypedNode) -> (OutletId, TVec<GpuAxisO
 }
 
 /// `axis_ops`, which take a GEMM output of rank `rank` and split its last axis of `n` into heads
-/// on axis 1 and head dim on axis 3, rewritten to take an output of `3 * n` and give three times
+/// on axis 1 and head dim on axis 3, rewritten to take an output of `times * n` and give `times`
 /// the heads.
-fn triple_heads(
+fn multiply_heads(
     axis_ops: &[GpuAxisOp],
     rank: usize,
     n: usize,
+    times: usize,
 ) -> TractResult<Option<TVec<GpuAxisOp>>> {
-    let mut tripled = tvec!();
+    let mut multiplied = tvec!();
     let mut features = rank - 1;
     let mut split = None;
     for axis_op in axis_ops {
@@ -88,9 +89,9 @@ fn triple_heads(
         {
             rule_if!(from.len() == 1 && to.len() == 2);
             rule_if!(from[0] == n.to_dim());
-            let heads = tvec!(to[0].clone() * 3, to[1].clone());
-            let reshape = AxisOp::Reshape(*at, tvec!(n.to_dim() * 3), heads);
-            tripled.push(GpuAxisOp::new(reshape));
+            let heads = tvec!(to[0].clone() * times, to[1].clone());
+            let reshape = AxisOp::Reshape(*at, tvec!(n.to_dim() * times), heads);
+            multiplied.push(GpuAxisOp::new(reshape));
             split = Some((*at, at + 1));
             continue;
         }
@@ -106,9 +107,10 @@ fn triple_heads(
                 None
             }
         };
-        tripled.push(axis_op.clone());
+        multiplied.push(axis_op.clone());
     }
-    Ok(Some(tripled).filter(|_| split == Some((1, 3))))
+    rule_if!(split == Some((1, 3)));
+    Ok(Some(multiplied))
 }
 
 /// Constants of the same shape, one after the other along `axis`.
@@ -132,10 +134,76 @@ pub(super) fn computed_const(tensor: DeviceTensor) -> TractResult<Const> {
     Const::new_with_exotic_fact(tensor.into_tensor().into_arc_tensor(), Box::new(fact))
 }
 
+/// Several GEMMs of the same activations, scale and shape with constant weights and bias, each
+/// split into heads by the same axis ops, to be computed by one.
+struct Stack<'a> {
+    first: &'a TypedNode,
+    /// The weights, then the biases if any, and the axis to stack them along.
+    constants: TVec<(TVec<&'a DeviceTensor>, usize)>,
+    axis_ops: TVec<GpuAxisOp>,
+}
+
+impl<'a> Stack<'a> {
+    fn new(model: &'a TypedModel, parts: &[&Projection<'a>]) -> TractResult<Option<Stack<'a>>> {
+        rule_ensure!(parts.iter().map(|p| p.gemm.id).all_unique());
+        let (first, axis_ops) = (parts[0].gemm, &parts[0].axis_ops);
+        let from = activations(model, first);
+        for other in &parts[1..] {
+            rule_ensure!(other.gemm.op == first.op && other.axis_ops == *axis_ops);
+            rule_ensure!(other.gemm.inputs.len() == first.inputs.len());
+            rule_ensure!(activations(model, other.gemm) == from);
+        }
+        let mut constants = tvec!();
+        for slot in 1..first.inputs.len() {
+            let mut tensors = tvec!();
+            for part in parts {
+                rule_if_some!(konst = model.node(part.gemm.inputs[slot].node).op_as::<Const>());
+                rule_if_some!(tensor = konst.val().as_device_tensor());
+                rule_ensure!(!tensor.is_exotic());
+                tensors.push(tensor);
+            }
+            let (shape, dt) = (tensors[0].shape(), tensors[0].datum_type());
+            rule_ensure!(tensors.iter().all(|t| t.shape() == shape && t.datum_type() == dt));
+            // Weights are `[.., n, k]`, a bias has `n` elements.
+            let axis = if slot == 1 { shape.len() - 2 } else { shape.len() - 1 };
+            rule_ensure!(shape[..axis].iter().all(|d| *d == 1));
+            constants.push((tensors, axis));
+        }
+        let n = constants[0].0[0].shape()[constants[0].1];
+        rule_ensure!(constants.iter().all(|(tensors, axis)| tensors[0].shape()[*axis] == n));
+        let rank = model.outlet_fact(first.id.into())?.rank();
+        rule_if_some!(axis_ops = multiply_heads(axis_ops, rank, n, parts.len())?);
+        Ok(Some(Stack { first, constants, axis_ops }))
+    }
+
+    fn wire_gemm(&self, model: &TypedModel, patch: &mut TypedModelPatch) -> TractResult<OutletId> {
+        let name = &self.first.name;
+        let mut inputs = tvec!(patch.tap_model(model, self.first.inputs[0])?);
+        for (slot, (tensors, axis)) in self.constants.iter().enumerate() {
+            let name = format!("{name}.packed.{slot}");
+            inputs.push(patch.wire_node(name, stack(tensors, *axis)?, &[])?[0]);
+        }
+        Ok(patch.wire_node(format!("{name}.packed"), self.first.op.clone(), &inputs)?[0])
+    }
+
+    /// The heads of `gemm` for one `reader`: a chain of axis ops of its own, to be fused into it.
+    fn wire_heads(
+        &self,
+        patch: &mut TypedModelPatch,
+        gemm: OutletId,
+        reader: &str,
+    ) -> TractResult<OutletId> {
+        self.axis_ops.iter().enumerate().try_fold(gemm, |wire, (ix, axis_op)| {
+            let name = format!("{reader}.packed.axis_{ix}");
+            Ok(patch.wire_node(name, axis_op.clone(), &[wire])?[0])
+        })
+    }
+}
+
 /// Search pattern => FLASH_ATTENTION(Q, K, V [, MASK]) where Q, K and V are three GEMMs of the
 /// same activations, scale and shape with constant weights and bias, each split into heads by
-/// the same axis ops. Rewrites to one GEMM, its weights and bias stacked, and the `packed` form
-/// of the attention. When the mask is the RELATIVE_BIAS(Q, K, ..) of the same Q and K, it reads
+/// the same axis ops. Rewrites to one GEMM, its weights and bias stacked, and the attention over
+/// its output. When the mask is the RELATIVE_BIAS(Q, K, ..) of the same Q and K, it reads
 /// them from this GEMM too.
 ///
 /// Runs after `fuse_gemm_bias` and before the axis-op fusions wrap the GEMMs.
@@ -146,7 +214,7 @@ pub fn pack_qkv(
     _node_name: &str,
     op: &CudaFlashAttention,
 ) -> TractResult<Option<TypedModelPatch>> {
-    rule_ensure!(!op.packed);
+    rule_ensure!(op.packing == Packing::Apart);
     let bias = node.inputs.get(3).map(|mask| model.node(mask.node)).filter(|bias| {
         bias.op_as::<CudaRelativeBias>().is_some_and(|op| !op.packed)
             && only_read_by(model, bias.id.into(), &[node.id])
@@ -162,59 +230,49 @@ pub fn pack_qkv(
             rule_ensure!(biased.axis_ops == attended.axis_ops);
         }
     }
-    rule_ensure!([&q, &k, &v].iter().map(|p| p.gemm.id).all_unique());
-    let from = activations(model, q.gemm);
-    for other in [&k, &v] {
-        rule_ensure!(other.gemm.op == q.gemm.op && other.axis_ops == q.axis_ops);
-        rule_ensure!(other.gemm.inputs.len() == q.gemm.inputs.len());
-        rule_ensure!(activations(model, other.gemm) == from);
-    }
-
-    let mut stacked = tvec!();
-    for slot in 1..q.gemm.inputs.len() {
-        let mut tensors = tvec!();
-        for gemm in [q.gemm, k.gemm, v.gemm] {
-            rule_if_some!(konst = model.node(gemm.inputs[slot].node).op_as::<Const>());
-            rule_if_some!(tensor = konst.val().as_device_tensor());
-            rule_ensure!(!tensor.is_exotic());
-            tensors.push(tensor);
-        }
-        let (shape, dt) = (tensors[0].shape(), tensors[0].datum_type());
-        rule_ensure!(tensors.iter().all(|t| t.shape() == shape && t.datum_type() == dt));
-        // Weights are `[.., n, k]`, a bias has `n` elements.
-        let axis = if slot == 1 { shape.len() - 2 } else { shape.len() - 1 };
-        rule_ensure!(shape[..axis].iter().all(|d| *d == 1));
-        stacked.push((tensors, axis));
-    }
-    let n = stacked[0].0[0].shape()[stacked[0].1];
-    rule_ensure!(stacked.iter().all(|(tensors, axis)| tensors[0].shape()[*axis] == n));
-    let rank = model.outlet_fact(q.gemm.id.into())?.rank();
-    rule_if_some!(axis_ops = triple_heads(&q.axis_ops, rank, n)?);
+    rule_if_some!(stack = Stack::new(model, &[&q, &k, &v])?);
 
     let mut patch = TypedModelPatch::default();
-    let mut inputs = tvec!(patch.tap_model(model, q.gemm.inputs[0])?);
-    for (slot, (tensors, axis)) in stacked.iter().enumerate() {
-        let name = format!("{}.packed.{slot}", q.gemm.name);
-        inputs.push(patch.wire_node(name, stack(tensors, *axis)?, &[])?[0]);
-    }
-    let gemm = patch.wire_node(format!("{}.packed", q.gemm.name), q.gemm.op.clone(), &inputs)?;
-    // One chain of axis ops for each reader, to be fused into it.
-    let heads = |patch: &mut TypedModelPatch, reader: &str| {
-        axis_ops.iter().enumerate().try_fold(gemm.clone(), |wire, (ix, axis_op)| {
-            patch.wire_node(format!("{reader}.packed.axis_{ix}"), axis_op.clone(), &wire)
-        })
-    };
-    let mut wire = heads(&mut patch, &node.name)?;
+    let gemm = stack.wire_gemm(model, &mut patch)?;
+    let mut wire = tvec!(stack.wire_heads(&mut patch, gemm, &node.name)?);
     if let Some(bias) = bias {
         let op = bias.op_as::<CudaRelativeBias>().unwrap();
-        let mut inputs = heads(&mut patch, &bias.name)?;
+        let mut inputs = tvec!(stack.wire_heads(&mut patch, gemm, &bias.name)?);
         inputs.extend(patch.taps(model, &bias.inputs[op.qk_inputs()..])?);
         let packed = CudaRelativeBias { packed: true, ..op.clone() };
         wire.extend(patch.wire_node(&bias.name, packed, &inputs)?);
     } else {
         wire.extend(patch.taps(model, &node.inputs[3..])?);
     }
-    let packed = CudaFlashAttention { packed: true, ..op.clone() };
+    let packed = CudaFlashAttention { packing: Packing::All, ..op.clone() };
+    let output = patch.wire_node(&node.name, packed, &wire)?;
+    patch.shunt_outside(model, node.id.into(), output[0])?;
+    Ok(Some(patch))
+}
+
+/// Search pattern => FLASH_ATTENTION(Q, K, V [, MASK]) where K and V alone are GEMMs `pack_qkv`
+/// would take: Q asks from other activations, or from some of the rows. Rewrites to one GEMM for
+/// the two, and the attention over Q and its output.
+///
+/// Runs after `pack_qkv`, under the same constraints.
+pub fn pack_kv(
+    _ctx: &(),
+    model: &TypedModel,
+    node: &TypedNode,
+    _node_name: &str,
+    op: &CudaFlashAttention,
+) -> TractResult<Option<TypedModelPatch>> {
+    rule_ensure!(op.packing == Packing::Apart);
+    rule_if_some!(k = projection(model, node.inputs[1], &[node.id])?);
+    rule_if_some!(v = projection(model, node.inputs[2], &[node.id])?);
+    rule_if_some!(stack = Stack::new(model, &[&k, &v])?);
+
+    let mut patch = TypedModelPatch::default();
+    let q = patch.tap_model(model, node.inputs[0])?;
+    let gemm = stack.wire_gemm(model, &mut patch)?;
+    let mut wire = tvec!(q, stack.wire_heads(&mut patch, gemm, &node.name)?);
+    wire.extend(patch.taps(model, &node.inputs[3..])?);
+    let packed = CudaFlashAttention { packing: Packing::KeysValues, ..op.clone() };
     let output = patch.wire_node(&node.name, packed, &wire)?;
     patch.shunt_outside(model, node.id.into(), output[0])?;
     Ok(Some(patch))

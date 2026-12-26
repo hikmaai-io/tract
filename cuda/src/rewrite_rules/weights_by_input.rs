@@ -12,8 +12,8 @@ use crate::ops::CudaGgmlGemm;
 /// read here and not square. Rewrites to the same GEMM with W as `[.., k, n]`, the layout for
 /// which cuBLASLt has the faster kernels.
 ///
-/// Runs after `pack_qkv`, which stacks weights along `n`, and before the axis-op fusions wrap the
-/// GEMM.
+/// Runs after `pack_qkv` and `pack_kv`, which stack weights along `n`, and before the axis-op fusions
+/// wrap the GEMM.
 pub fn weights_by_input(
     _ctx: &(),
     model: &TypedModel,
