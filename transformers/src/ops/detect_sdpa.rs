@@ -269,17 +269,29 @@ fn is_float_cast(model: &TypedModel, node: &TypedNode) -> TractResult<bool> {
         && model.outlet_fact(node.inputs[0])?.datum_type.is_float())
 }
 
-/// What lies between the score einsum and the softmax: a scalar scale, and at most one additive
-/// mask with the score shape where it is added.
+/// What lies between the score einsum and the softmax: a scalar scale, at most one additive mask,
+/// then at most one `Iff(condition, fill, scores)`. The masks come with the score shape where they
+/// apply.
 #[derive(Clone, Debug)]
 struct ScoreChain {
     scale: f32,
     scaled: bool,
     mask: Option<(OutletId, ShapeFact)>,
+    fill: Option<(OutletId, ShapeFact, Arc<Tensor>)>,
 }
 
-/// Walk from the softmax input up to the score einsum, through head axis ops, float casts, scalar
-/// `Mul`s and one mask `Add` (which must come after every scale). Returns the einsum node.
+/// Whether adding `fill` to a score gives `fill` back: minus infinity, or the lowest number of its
+/// type.
+fn absorbs_scores(fill: &Tensor) -> TractResult<bool> {
+    let dt = fill.datum_type();
+    Ok(dt.is_float()
+        && fill.len() == 1
+        && fill.cast_to_scalar::<f64>()? <= dt.min_value().cast_to_scalar::<f64>()?)
+}
+
+/// Walk from the softmax input up to the score einsum, through head axis ops, float casts, one
+/// `Iff` that masks scores, one mask `Add` and scalar `Mul`s, met in this order. Returns the einsum
+/// node.
 fn walk_scores_up(
     model: &TypedModel,
     mut outlet: OutletId,
@@ -300,9 +312,18 @@ fn walk_scores_up(
             outlet = node.inputs[0];
             continue;
         }
+        let shape = &node.outputs[0].fact.shape;
+        if node.op_is::<Iff>() {
+            rule_if!(chain.fill.is_none() && chain.mask.is_none() && !chain.scaled);
+            rule_if_some!(fill = model.outlet_fact(node.inputs[1])?.konst.clone());
+            rule_if!(absorbs_scores(&fill)?);
+            rule_if!(&model.outlet_fact(node.inputs[2])?.shape == shape);
+            chain.fill = Some((node.inputs[0], shape.clone(), fill));
+            outlet = node.inputs[2];
+            continue;
+        }
         rule_if_some!(bin = node.op_as::<TypedBinOp>());
         rule_if!(node.inputs.len() == 2);
-        let shape = &node.outputs[0].fact.shape;
         if bin.0.is::<Mul>() {
             let consts = model.collect_const_inputs(node);
             rule_if!(consts.len() == 1 && consts[0].val().len() == 1);
@@ -442,6 +463,40 @@ fn simplify_axis_ops(mut ops: TVec<AxisOp>) -> TVec<AxisOp> {
     ops
 }
 
+/// Axis ops bringing a mask that applies to scores of shape `scores` (leading axes, rows, keys) to
+/// `[B or 1, H or 1, rows, keys]`. `None` when it broadcasts over a part of the heads, the rows or
+/// the keys.
+fn canonical_mask_ops(
+    mask: &[TDim],
+    scores: &[TDim],
+    batch: Option<&TDim>,
+    heads: &TDim,
+) -> Option<TVec<AxisOp>> {
+    let (mr, sr) = (mask.len(), scores.len());
+    if mr < 2 || mr > sr || mask[mr - 2..] != scores[sr - 2..] {
+        return None;
+    }
+    let lead: TVec<TDim> = mask[..mr - 2].into();
+    let mut ops = tvec![];
+    if lead.iter().all(|d| d.is_one()) {
+        ops.extend(lead.iter().map(|_| AxisOp::Rm(0)));
+        ops.extend([AxisOp::Add(0), AxisOp::Add(0)]);
+    } else if lead[..] == scores[..sr - 2] {
+        let to = tvec![batch.cloned().unwrap_or_else(|| 1.to_dim()), heads.clone()];
+        if lead != to {
+            ops.push(AxisOp::Reshape(0, lead, to));
+        }
+    } else {
+        let batch = batch?;
+        if mr != sr || &lead[0] != batch || lead[1..].iter().any(|d| !d.is_one()) {
+            return None;
+        }
+        ops.extend(lead[1..].iter().map(|_| AxisOp::Rm(1)));
+        ops.push(AxisOp::Add(1));
+    }
+    Some(simplify_axis_ops(ops))
+}
+
 /// `[1, h*r, s, d]` built as `Reshape(MultiBroadcastTo(AddAxis(2)))` of `[1, h, s, d]`: the head
 /// repeat of grouped-query attention. Returns the unrepeated outlet and `r`.
 fn peel_head_repeat(
@@ -548,7 +603,7 @@ pub fn detect_sdpa_chain_rule(
     rule_if!(softmax.kind == SoftmaxKind::Softmax && softmax.quant_output_dt.is_none());
     let sm_rank = node.outputs[0].fact.rank();
     rule_if!(sm_rank >= 2 && *softmax.axes == [sm_rank - 1]);
-    let chain = ScoreChain { scale: 1.0, scaled: false, mask: None };
+    let chain = ScoreChain { scale: 1.0, scaled: false, mask: None, fill: None };
     rule_if_some!((qk_id, chain) = walk_scores_up(model, node.inputs[0], chain)?);
     rule_if_some!((pv_id, probs, probs_chain) = walk_probs_down(model, node.id.into())?);
     let (qk_node, pv_node) = (model.node(qk_id), model.node(pv_id));
@@ -749,38 +804,39 @@ pub fn detect_sdpa_chain_rule(
     }
 
     let mut inputs = tvec![q, k, v];
-    if let Some((mask, score_shape)) = &chain.mask {
-        let m_shape = &model.outlet_fact(*mask)?.shape;
-        let (mr, sr) = (m_shape.rank(), score_shape.rank());
-        rule_if!(mr >= 2 && mr <= sr);
-        rule_if!(m_shape[mr - 2..] == score_shape[sr - 2..]);
-        let mut ops = tvec![];
-        if m_shape[..mr - 2].iter().all(|d| d.is_one()) {
-            ops.extend((0..mr - 2).map(|_| AxisOp::Rm(0)));
-            ops.extend([AxisOp::Add(0), AxisOp::Add(0)]);
-        } else if let Some(batch) = batch {
-            rule_if!(mr == sr && mr >= 3 && &m_shape[0] == batch && &score_shape[0] == batch);
-            let heads: TVec<TDim> = m_shape[1..mr - 2].into();
-            rule_if!(heads.iter().all(|d| d.is_one()) || *heads == score_shape[1..sr - 2]);
-            match heads.len() {
-                0 => ops.push(AxisOp::Add(1)),
-                1 => (),
-                _ => ops.push(AxisOp::Reshape(1, heads.clone(), tvec![heads.iter().product()])),
-            }
-        } else {
-            rule_if!(mr == sr && m_shape[..mr - 2] == score_shape[..sr - 2]);
-            if mr > 3 {
-                let dims: TVec<TDim> = m_shape[..mr - 2].into();
-                ops.push(AxisOp::Reshape(0, dims.clone(), tvec![dims.iter().product()]));
-            }
-            ops.push(AxisOp::Add(0));
+    let mut wire_mask = |name: &str, mask: OutletId, scores: &[TDim]| {
+        let shape = &model.outlet_fact(mask)?.shape;
+        rule_if_some!(ops = canonical_mask_ops(shape, scores, batch, &hq));
+        let mut wire = patch.tap_model(model, mask)?;
+        for (ix, op) in ops.into_iter().enumerate() {
+            wire = patch.wire_node(format!("{node_name}.{name}.{ix}"), op, &[wire])?[0];
         }
-        let mut wire = patch.tap_model(model, *mask)?;
-        for (ix, op) in simplify_axis_ops(ops).into_iter().enumerate() {
-            wire = patch.wire_node(format!("{node_name}.mask.{ix}"), op, &[wire])?[0];
-        }
-        inputs.push(slice_rows(&mut patch, "mask", wire)?);
+        slice_rows(&mut patch, name, wire).map(Some)
+    };
+    let mut mask = None;
+    if let Some((bias, scores)) = &chain.mask {
+        rule_if_some!(wire = wire_mask("mask", *bias, scores)?);
+        mask = Some(wire);
     }
+    if let Some((condition, scores, fill)) = &chain.fill {
+        rule_if_some!(condition = wire_mask("masked", *condition, scores)?);
+        let fill_dt = fill.datum_type();
+        let fill = fill.clone().into_tensor().into_shape(&[1, 1, 1, 1])?;
+        let fill = patch.add_const(format!("{node_name}.masked.fill"), fill)?;
+        let bias = match mask {
+            Some(bias) => {
+                rule_if!(patch.outlet_fact(bias)?.datum_type == fill_dt);
+                bias
+            }
+            None => {
+                let zero = Tensor::zero_dt(fill_dt, &[1, 1, 1, 1])?;
+                patch.add_const(format!("{node_name}.masked.zero"), zero)?
+            }
+        };
+        let name = format!("{node_name}.masked.bias");
+        mask = Some(patch.wire_node(name, Iff, &[condition, fill, bias])?[0]);
+    }
+    inputs.extend(mask);
 
     let sdpa = Sdpa {
         scale: Some(tensor0(chain.scale * q_scale * k_scale)),
@@ -977,6 +1033,54 @@ mod tests {
             let sdpa = fused.nodes().iter().find(|n| n.op_is::<Sdpa>()).unwrap();
             let heads = &fused.outlet_fact(sdpa.inputs[1])?.shape[1];
             ensure!(heads == &kv.to_dim(), "K is repeated: {fused}");
+        }
+        Ok(())
+    }
+
+    /// Attention with relative position biases, as in DeBERTa: the biases are added over heads folded
+    /// into the batch, then an `Iff` overwrites the masked scores, here all those of some rows.
+    /// Without the biases, the `Iff` is the whole mask.
+    #[test]
+    fn biases_then_overwritten_scores() -> TractResult<()> {
+        let (b, h, s, d) = (2, 3, 5, 8);
+        let (f16, f32) = (f16::datum_type(), f32::datum_type());
+        for (biased, dt) in [(true, f32), (false, f32), (true, f16), (false, f16)] {
+            let mut model = TypedModel::default();
+            let batch = model.symbols.sym("B").to_dim();
+            let all_heads = batch.clone() * h;
+            let q = model.add_source("q", dt.fact(dims!(batch, s, h, d)))?;
+            let k = model.add_source("k", dt.fact(dims!(batch, s, h, d)))?;
+            let v = model.add_source("v", dt.fact(dims!(batch, s, h, d)))?;
+            let bias = model.add_source("bias", dt.fact(dims!(all_heads, s, s)))?;
+            let masked = model.add_source("masked", bool::fact(dims!(batch, 1, s, s)))?;
+            let scalar = |t: Tensor| t.cast_to_dt(dt)?.into_owned().broadcast_into_rank(4);
+            let scale = model.add_const("scale", scalar(tensor0(0.35f32))?)?;
+            let k = model.wire_node("k.scaled", mul(), &[k, scale])?[0];
+            let mut scores = model.wire_node("qk", einsum("bmhk,bnhk->bhmn", dt), &[q, k])?[0];
+            if biased {
+                let (split, folded) = (tvec!(batch.clone(), h.to_dim()), tvec!(all_heads));
+                let fold = AxisOp::Reshape(0, split.clone(), folded.clone());
+                scores = model.wire_node("qk.fold", fold, &[scores])?[0];
+                scores = model.wire_node("scores.biased", add(), &[scores, bias])?[0];
+                let unfold = AxisOp::Reshape(0, folded, split);
+                scores = model.wire_node("qk.unfold", unfold, &[scores])?[0];
+            }
+            let fill = model.add_const("fill", scalar(dt.min_value())?)?;
+            let scores = model.wire_node("scores.masked", Iff, &[masked, fill, scores])?[0];
+            let softmax = Softmax::new(tvec![3], None, SoftmaxKind::Softmax);
+            let probs = model.wire_node("softmax", softmax, &[scores])?[0];
+            let out = model.wire_node("pv", einsum("bhmn,bnhk->bmhk", dt), &[probs, v])?;
+            model.select_output_outlets(&out)?;
+            let masked: Vec<bool> =
+                (0..b * s * s).map(|i| i % s == 4 || i / s % s == 3 || i % 7 == 6).collect();
+            let inputs = tvec![
+                seq_tensor(&[b, s, h, d], 0.1).cast_to_dt(dt)?.into_owned(),
+                seq_tensor(&[b, s, h, d], 0.2).cast_to_dt(dt)?.into_owned(),
+                seq_tensor(&[b, s, h, d], 0.3).cast_to_dt(dt)?.into_owned(),
+                seq_tensor(&[b * h, s, s], 0.4).cast_to_dt(dt)?.into_owned(),
+                Tensor::from_shape(&[b, 1, s, s], &masked)?,
+            ];
+            fuse_and_compare(model, inputs, Approximation::Close)?;
         }
         Ok(())
     }
