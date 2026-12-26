@@ -96,10 +96,11 @@ pub fn runs_on(stream: &Arc<CudaStream>) -> bool {
 /// on it.
 pub fn wait_for_running_streams(stream: &Arc<CudaStream>) -> TractResult<()> {
     let running = lock(&RUNNING_STREAMS).clone();
+    let mut waited = Ok(());
     for other in running.iter().filter(|it| !Arc::ptr_eq(it, stream)) {
-        stream.join(other)?;
+        waited = waited.and(stream.join(other));
     }
-    Ok(())
+    Ok(waited?)
 }
 
 /// Calls `f` on every stream this thread may touch: the one it runs on and the idle ones.
@@ -128,8 +129,9 @@ impl StreamPool {
             }
             None => TractCudaStream::new()?,
         };
-        lock(&RUNNING_STREAMS).push(stream.inner.clone());
-        LENT_STREAM.set(Some(Rc::new(stream)));
+        let inner = stream.inner.clone();
+        LENT_STREAM.try_with(|lent| lent.replace(Some(Rc::new(stream))))?;
+        lock(&RUNNING_STREAMS).push(inner);
         Ok(StreamLoan(self))
     }
 }
@@ -565,7 +567,7 @@ pub struct TractCudaStream {
     current_node_id: Cell<usize>,
     cudnn_workspace: RefCell<Option<CudaSlice<u8>>>,
     upload_staging: RefCell<Option<UploadStaging>>,
-    pub conv_scratch: RefCell<ConvScratch>,
+    pub(crate) conv_scratch: RefCell<ConvScratch>,
 }
 
 // SAFETY: the stream comes with the handles of cuDNN and cuBLASLt made for it, and with all that
@@ -630,7 +632,7 @@ impl TractCudaStream {
         Ok(RefMut::map(lt, |lt| lt.as_mut().unwrap()))
     }
 
-    pub fn cudnn(&self) -> &Arc<Cudnn> {
+    pub(crate) fn cudnn(&self) -> &Arc<Cudnn> {
         &self.cudnn
     }
 

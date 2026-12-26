@@ -171,6 +171,10 @@ enum CudnnConvDescriptors {
     },
 }
 
+// SAFETY: descriptors are host memory, and the cuDNN handle they keep belongs to the stream whose
+// scratch they stay in: whoever is lent the stream has both.
+unsafe impl Send for CudnnConvDescriptors {}
+
 impl CudnnConvDescriptors {
     fn stored_input_shape(&self) -> &[usize] {
         match self {

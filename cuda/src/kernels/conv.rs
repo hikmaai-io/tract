@@ -11,7 +11,7 @@ use tract_core::internal::*;
 use tract_core::ops::cnn::Conv;
 use tract_gpu::tensor::DeviceTensor;
 
-pub trait ConvKernelScratch: Debug + Downcast {}
+pub trait ConvKernelScratch: Debug + Downcast + Send {}
 impl_downcast!(ConvKernelScratch);
 
 pub trait ConvKernel: 'static + Send + Sync + Debug + DynClone + DynEq {
