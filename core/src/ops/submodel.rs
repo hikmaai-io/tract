@@ -89,6 +89,24 @@ impl TypedOp for SubmodelOp {
         }
     }
 
+    fn set_symbols(
+        &self,
+        _source: &TypedModel,
+        node: &TypedNode,
+        target: &mut TypedModel,
+        mapping: &HashMap<OutletId, OutletId>,
+        subs: &HashMap<Symbol, TDim>,
+    ) -> TractResult<TVec<OutletId>> {
+        // A symbol means nothing in the scope of another model.
+        let model = if self.model().symbols == target.symbols {
+            Box::new(self.model().set_symbols(subs)?)
+        } else {
+            self.model.clone()
+        };
+        let inputs: TVec<_> = node.inputs.iter().map(|input| mapping[input]).collect();
+        target.wire_node(&node.name, Self { model, ..self.clone() }, &inputs)
+    }
+
     as_op!();
 }
 
@@ -156,6 +174,48 @@ impl OpState for TypedModelOpState {
     }
 
     fn reset_lanes(&mut self, _lanes: &[LaneId]) -> TractResult<()> {
-        bail!("Submodel is not lane-aware: its body is a nested state")
+        ensure!(
+            self.op_states.iter().all(|state| state.is_none()),
+            "Submodel is not lane-aware: its body is a nested state"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ops::math::abs;
+
+    /// A submodel over `[S]`, `S` being the second symbol of the outer model.
+    fn outer(shared: bool) -> TractResult<TypedModel> {
+        let mut model = TypedModel::default();
+        model.symbols.sym("B");
+        let s = model.symbols.sym("S");
+        let mut body = TypedModel::default();
+        if shared {
+            body.symbols = model.symbols.clone();
+        }
+        let inner = body.symbols.sym("S");
+        let x = body.add_source("x", f32::fact([inner]))?;
+        let y = body.wire_node("y", abs(), &[x])?;
+        body.select_output_outlets(&y)?;
+        let x = model.add_source("x", f32::fact([s]))?;
+        let y = model.wire_node("sub", SubmodelOp::new(Box::new(body), "body")?, &[x])?;
+        model.select_output_outlets(&y)?;
+        Ok(model)
+    }
+
+    #[test]
+    fn a_body_follows_its_own_symbols_only() -> TractResult<()> {
+        for shared in [true, false] {
+            let model = outer(shared)?;
+            let known = [("B", 2), ("S", 3)].map(|(name, v)| (model.symbols.sym(name), v.to_dim()));
+            let fixed = model.set_symbols(&known.into_iter().collect())?;
+            let body = fixed.nodes().iter().find_map(|n| n.op_as::<SubmodelOp>()).unwrap().model();
+            let len = &body.input_fact(0)?.shape[0];
+            assert_eq!(len.to_usize().ok(), shared.then_some(3), "{len}");
+        }
+        Ok(())
     }
 }
