@@ -210,10 +210,12 @@ template <> struct AttnType<__nv_bfloat16> {
 };
 
 // The lowest number of the mask type absorbs the score, as it does in the arithmetic of that type:
-// a row it fills attends to every key alike.
-template <typename T> static __device__ __forceinline__ float add_mask(float score, T mask) {
+// a row it fills attends to every key alike. The explicit fmaf rounds alike in any tile, where the
+// compiler would contract some products and sums and not others.
+template <typename T>
+static __device__ __forceinline__ float scale_and_mask(float score, float scale, T mask) {
     const float m = (float)mask;
-    return m > AttnType<T>::LOWEST ? score + m : m;
+    return m > AttnType<T>::LOWEST ? fmaf(score, scale, m) : m;
 }
 
 enum MaskMode { nomask = 0, mask = 1, causal = 2 };
@@ -261,11 +263,12 @@ kv_iter_body(const int kv_tile_base, const int len_q, const int len_kv, const in
 
         _Pragma("unroll") for (int kvt = 0; kvt < BLOCK_KV / MMA_N; ++kvt) {
             float *r = S_rmem[qi][kvt];
-            // scale
-            r[0] *= scale;
-            r[1] *= scale;
-            r[2] *= scale;
-            r[3] *= scale;
+            if constexpr (MASK_MODE != mask) {
+                r[0] *= scale;
+                r[1] *= scale;
+                r[2] *= scale;
+                r[3] *= scale;
+            }
 
             const int col_base_tile = kv_tile_base + kvt * MMA_N;
             const int j0 = col_base_tile + j_pair0 + 0;
@@ -289,13 +292,17 @@ kv_iter_body(const int kv_tile_base, const int len_q, const int len_kv, const in
                     c11 &= (j1 <= jlim1);
                 } else if constexpr (MASK_MODE == mask) {
                     if (i0_valid && j0_valid)
-                        r[0] = add_mask(r[0], MaskBase[(size_t)i0 * mask_q_stride + j0]);
+                        r[0] = scale_and_mask(r[0], scale,
+                                              MaskBase[(size_t)i0 * mask_q_stride + j0]);
                     if (i0_valid && j1_valid)
-                        r[1] = add_mask(r[1], MaskBase[(size_t)i0 * mask_q_stride + j1]);
+                        r[1] = scale_and_mask(r[1], scale,
+                                              MaskBase[(size_t)i0 * mask_q_stride + j1]);
                     if (i1_valid && j0_valid)
-                        r[2] = add_mask(r[2], MaskBase[(size_t)i1 * mask_q_stride + j0]);
+                        r[2] = scale_and_mask(r[2], scale,
+                                              MaskBase[(size_t)i1 * mask_q_stride + j0]);
                     if (i1_valid && j1_valid)
-                        r[3] = add_mask(r[3], MaskBase[(size_t)i1 * mask_q_stride + j1]);
+                        r[3] = scale_and_mask(r[3], scale,
+                                              MaskBase[(size_t)i1 * mask_q_stride + j1]);
                 }
 
                 r[0] = fsel_neg_inf(c00, r[0]);
@@ -318,12 +325,16 @@ kv_iter_body(const int kv_tile_base, const int len_q, const int len_kv, const in
                     const bool i0_valid = Q_TILE_MODE == fullq ? true : (i0g < len_q);
                     const bool i1_valid = Q_TILE_MODE == fullq ? true : (i1g < len_q);
                     if (i0_valid) {
-                        r[0] = add_mask(r[0], MaskBase[(size_t)i0 * mask_q_stride + j0]);
-                        r[1] = add_mask(r[1], MaskBase[(size_t)i0 * mask_q_stride + j1]);
+                        r[0] = scale_and_mask(r[0], scale,
+                                              MaskBase[(size_t)i0 * mask_q_stride + j0]);
+                        r[1] = scale_and_mask(r[1], scale,
+                                              MaskBase[(size_t)i0 * mask_q_stride + j1]);
                     }
                     if (i1_valid) {
-                        r[2] = add_mask(r[2], MaskBase[(size_t)i1 * mask_q_stride + j0]);
-                        r[3] = add_mask(r[3], MaskBase[(size_t)i1 * mask_q_stride + j1]);
+                        r[2] = scale_and_mask(r[2], scale,
+                                              MaskBase[(size_t)i1 * mask_q_stride + j0]);
+                        r[3] = scale_and_mask(r[3], scale,
+                                              MaskBase[(size_t)i1 * mask_q_stride + j1]);
                     }
                 }
             }

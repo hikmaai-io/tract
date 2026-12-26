@@ -390,6 +390,43 @@ mod tests {
         })
     }
 
+    /// Whatever the number of queries, each gets the output it gets among fewer.
+    #[test]
+    fn queries_attend_alike_in_any_tile() -> TractResult<()> {
+        if !CudaFlashAttn::runs_on_this_card() {
+            return Ok(());
+        }
+        crate::with_cuda_stream(|stream| {
+            let (b, h, kl, d) = (2, 3, 90, 64);
+            for (ql, masked) in [(65, false), (100, true), (127, false), (130, true), (192, true)] {
+                let tensor = |shape: &[usize], off: usize| {
+                    let len = shape.iter().product();
+                    let values = (0..len).map(|i| ((i * 7919 + off) % 10007) as f32 * 2e-4 - 1.);
+                    Tensor::from_shape(shape, &values.map(f16::from_f32).collect::<Vec<_>>())
+                };
+                let q = tensor(&[b, h, ql, d], 0)?;
+                let k = tensor(&[b, h, kl, d], 1)?.into_device()?;
+                let v = tensor(&[b, h, kl, d], 2)?.into_device()?;
+                let mask = tensor(&[b, 1, ql, kl], 3)?;
+                let rows = |start: usize, end: usize| -> TractResult<Tensor> {
+                    let q = q.slice(2, start, end)?.into_device()?;
+                    let mask = mask.slice(2, start, end)?.into_device()?;
+                    let mask = masked.then_some(&mask);
+                    let out = CudaFlashAttn.eval(stream, &q, &k, &v, mask, 0.1234567, false)?;
+                    Ok(out.to_host()?.into_tensor())
+                };
+                let whole = rows(0, ql)?;
+                for start in (0..ql).step_by(48) {
+                    let end = ql.min(start + 48);
+                    rows(start, end)?
+                        .close_enough(&whole.slice(2, start, end)?, Approximation::Exact)
+                        .with_context(|| format!("queries {start}..{end} of {ql}"))?;
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// The lowest mask value takes a key out whatever its score, and a row it fills attends to every
     /// key alike.
     #[test]
