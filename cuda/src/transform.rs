@@ -10,6 +10,7 @@ use DatumType::{BF16, F16, F32};
 use tract_core::dyn_clone::clone_box;
 use tract_core::internal::*;
 use tract_core::model::translator::Translate;
+use tract_core::ops::cast::cast;
 use tract_core::ops::cnn::conv::rewrite_kernel_conv_in_oihw;
 use tract_core::ops::cnn::conv::rewrite_kernel_deconv_in_oihw;
 use tract_core::ops::cnn::{
@@ -32,6 +33,7 @@ tract_core::declare_knob!(
     false,
     "Log nodes that fail output-fact validation during CUDA translation."
 );
+use tract_core::ops::logic::Iff;
 use tract_core::ops::nn::{GroupNorm, Reduce, rewrite_nearest_upsample_to_broadcast};
 use tract_core::transform::ModelTransform;
 use tract_gpu::fact::{DeviceFact, DeviceTypedFactExt};
@@ -457,9 +459,57 @@ fn flatten_unfused_sdpa(
     }
 }
 
+/// The type `CudaFlashAttention` runs in.
+fn flash_attn_dt(q: &TypedFact, kv: &TypedFact) -> DatumType {
+    let dt = q.datum_type;
+    let supported = kernels::flash_attn::CudaFlashAttn::is_supported_dt(dt);
+    if dt == kv.datum_type && supported { dt } else { F16 }
+}
+
+/// Builds in the type of the flash attention a mask that overwrites scores with a finite number too
+/// low for that type, as cast it would read as minus infinity: the rows it fills would give NaN.
+fn narrow_overwritten_scores(
+    _ctx: &(),
+    model: &TypedModel,
+    node: &TypedNode,
+    node_name: &str,
+    op: &Sdpa,
+) -> TractResult<Option<TypedModelPatch>> {
+    let facts = model.node_input_facts(node.id)?;
+    rule_if!(facts.len() == 4 && cuda_flash_attn_supported(&facts, op));
+    let dt = flash_attn_dt(facts[0], facts[1]);
+    let masking = model.node(node.inputs[3].node);
+    rule_if!(masking.op_is::<Iff>());
+    rule_if_some!(fill = &model.outlet_fact(masking.inputs[1])?.konst);
+    rule_if!(fill.len() == 1 && fill.datum_type().is_float());
+    let fill = fill.cast_to_scalar::<f32>()?;
+    let lowest = dt.min_value();
+    rule_if!(fill.is_finite() && fill < lowest.cast_to_scalar::<f32>()?);
+
+    let mut patch = TypedModelPatch::default();
+    let mut inputs = patch.taps(model, &node.inputs[..3])?;
+    let condition = patch.tap_model(model, masking.inputs[0])?;
+    let lowest = lowest.broadcast_into_rank(facts[3].rank())?;
+    let lowest = patch.add_const(format!("{node_name}.mask.lowest"), lowest)?;
+    let kept = match &model.outlet_fact(masking.inputs[2])?.konst {
+        Some(kept) => {
+            patch.add_const(format!("{node_name}.mask.kept"), kept.cast_to_dt(dt)?.into_owned())?
+        }
+        None => {
+            let kept = patch.tap_model(model, masking.inputs[2])?;
+            patch.wire_node(format!("{node_name}.mask.kept"), cast(dt), &[kept])?[0]
+        }
+    };
+    inputs.push(patch.wire_node(format!("{node_name}.mask"), Iff, &[condition, lowest, kept])?[0]);
+    let output = patch.wire_node(node_name, op.clone(), &inputs)?;
+    patch.shunt_outside(model, node.id.into(), output[0])?;
+    Ok(Some(patch))
+}
+
 fn rewire_sdpa_cuda(model: &mut TypedModel) -> TractResult<()> {
     Rewriter::default()
         .with_rule_for("flatten-unfused-sdpa", flatten_unfused_sdpa)
+        .with_rule_for("narrow-overwritten-scores", narrow_overwritten_scores)
         .rewrite(&(), model)
 }
 
@@ -526,11 +576,7 @@ fn convert_sdpa_to_cuda_flash_attn(
     // ----- casts
     let q_dt = qf.datum_type().unwrap();
     let kv_dt = kf.datum_type().unwrap();
-    let attn_dt = if q_dt == kv_dt && kernels::flash_attn::CudaFlashAttn::is_supported_dt(q_dt) {
-        q_dt
-    } else {
-        DatumType::F16
-    };
+    let attn_dt = flash_attn_dt(qf, kf);
     mut_cast(target, &node.name, k, kv_dt, attn_dt, ".cast_k")?;
     mut_cast(target, &node.name, v, kv_dt, attn_dt, ".cast_v")?;
     mut_cast(target, &node.name, q, q_dt, attn_dt, ".cast_q")?;
@@ -995,6 +1041,47 @@ mod tests {
         assert!(model.node_by_name("sum")?.op_is::<tract_gpu::ops::binary::GpuBinOp>(), "{model}");
         let found = model.into_runnable()?.run(inputs)?;
         found[0].close_enough(&expected[0], Approximation::Close)
+    }
+
+    /// A row whose scores are all overwritten attends to every key alike when the fill is finite,
+    /// even too low for the type of the attention, and gives NaN when it is minus infinity.
+    #[test]
+    fn overwritten_scores_keep_their_meaning_in_f16() -> TractResult<()> {
+        let (s, d) = (70, 64);
+        for (dt, fill) in [(F16, f32::MIN), (F16, f32::NEG_INFINITY), (F32, f32::MIN)] {
+            let mut model = TypedModel::default();
+            let (mut inputs, mut values) = (tvec!(), tvec!());
+            for (ix, name) in ["q", "k", "v"].into_iter().enumerate() {
+                let value = |i: usize| ((i * 7 + ix) % 23) as f32 / 8. - 1.4;
+                let ramp: Vec<f32> = (0..2 * s * d).map(value).collect();
+                let ramp = Tensor::from_shape(&[1, 2, s, d], &ramp)?.cast_to_dt(dt)?.into_owned();
+                inputs.push(model.add_source(name, TypedFact::shape_and_dt_of(&ramp))?);
+                values.push(ramp.into_tvalue());
+            }
+            let masked = model.add_source("masked", bool::fact([1, 1, s, s]))?;
+            let filled: Vec<bool> = (0..s * s).map(|i| i / s >= 40 || i % s >= 40).collect();
+            values.push(Tensor::from_shape(&[1, 1, s, s], &filled)?.into_tvalue());
+            let scalar = |value: f32| tensor0(value).broadcast_into_rank(4);
+            let fill = model.add_const("fill", scalar(fill)?)?;
+            let zero = model.add_const("zero", scalar(0.0)?)?;
+            inputs.push(model.wire_node("mask", Iff, &[masked, fill, zero])?[0]);
+            let scale = Some(tensor0(0.125f32));
+            let op = Sdpa { scale, out_dt: dt, compute_dt: Some(F32), is_causal: false };
+            let output = model.wire_node("attention", op, &inputs)?;
+            model.select_output_outlets(&output)?;
+            let expected =
+                model.clone().into_decluttered()?.into_runnable()?.run(values.clone())?;
+            CudaTransform.transform(&mut model)?;
+            assert!(model.nodes.iter().any(|n| n.op_is::<ops::CudaFlashAttention>()), "{model}");
+            let found = model.into_runnable()?.run(values)?;
+            for rows in [0..40, 40..s] {
+                let [found, expected] = [&found[0], &expected[0]].map(|t| {
+                    t.slice(2, rows.start, rows.end)?.cast_to_dt(F16).map(|t| t.into_owned())
+                });
+                found?.close_enough(&expected?, Approximation::Approximate)?;
+            }
+        }
+        Ok(())
     }
 
     /// A factor that is null, or that the type of the product cannot hold, is not an alpha.
