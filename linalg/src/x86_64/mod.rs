@@ -97,6 +97,7 @@ cpu_feature!(AVX = "avx");
 cpu_feature!(AVX2 = "avx2");
 cpu_feature!(FMA = "fma");
 cpu_feature!(AVX512F = "avx512f");
+cpu_feature!(AVX512BW = "avx512bw");
 cpu_feature!(AVX512FP16 = "avx512fp16");
 cpu_feature!(F16C = "f16c");
 
@@ -134,6 +135,7 @@ pub fn isa_set() -> crate::isa::IsaSet {
         (Isa::X86_64Fma, FMA),
         (Isa::X86_64F16c, F16C),
         (Isa::X86_64Avx512f, AVX512F),
+        (Isa::X86_64Avx512bw, AVX512BW),
         (Isa::X86_64Avx512Fp16, AVX512FP16),
     ] {
         if probe() {

@@ -220,7 +220,16 @@ MMMExternKernel! { x86_64; avx_mmm_i32_8x4<i32>(8,4)@(256,4) isa(X86_64Avx)
 }
 
 MMMExternKernel! { x86_64; avx2_mmm_i32_8x8<i32>(8,8)@(256,4) isa(X86_64Avx2)
-    packing[1] = i8i8 => |k| k.with_live_columns().with_packing(PackedI8K4Maddubs, PackedI8K4::new(8).offset_as_u8());
+    packing[1] = i8i8 => |k| k.with_live_columns().with_packing(PackedI8K4Maddubs { r: 8, lanes: 8, columns: 8 }, PackedI8K4::new(8).offset_as_u8());
+
+    store(i8)
+}
+
+// AVX-512BW int8 GEMM, zmm-wide 32x12 for the cores without VNNI: the products of avx2_mmm_i32_8x8,
+// which add up pairs in i16 over groups of blocks, on the tile of avx512vnni_mmm_i32_32x12.
+#[cfg(tract_avx512bw)]
+MMMExternKernel! { x86_64; avx512bw_mmm_i32_32x12<i32>(32,12)@(64,4) isa(X86_64Avx512f, X86_64Avx512bw)
+    packing[1] = i8i8 => |k| k.with_live_columns().with_packing(PackedI8K4Maddubs { r: 32, lanes: 16, columns: 12 }, PackedI8K4::new(12).offset_as_u8());
 
     store(i8)
 }
@@ -703,8 +712,19 @@ fn avx512_mmm_f32(suitable: &[Suitable], query: &Query) -> Option<&'static str> 
     }
 }
 
+/// Without VNNI, the zmm tile unless M is under 16: it goes by 16 rows, and only computes the columns
+/// there are.
+#[cfg(tract_avx512bw)]
+fn avx512bw_mmm_i32(query: &Query) -> Option<&'static str> {
+    Some(if query.m.is_some_and(|m| m < 16) {
+        avx2_mmm_i32_8x8.name.as_str()
+    } else {
+        avx512bw_mmm_i32_32x12.name.as_str()
+    })
+}
+
 fn avx512f_preferred(
-    _isa: &IsaSet,
+    #[cfg_attr(not(tract_avx512bw), allow(unused_variables))] isa: &IsaSet,
     dt: DatumType,
     query: &Query,
     suitable: &[Suitable],
@@ -712,6 +732,10 @@ fn avx512f_preferred(
     match (dt, query.n) {
         (DatumType::F32, Some(1)) => avx512_mmv_f32(suitable, query),
         (DatumType::F32, _) => avx512_mmm_f32(suitable, query),
+        #[cfg(tract_avx512bw)]
+        (DatumType::I32, _) if isa.has(Isa::X86_64Avx512bw) && !isa.has(Isa::X86_64Avx512Vnni) => {
+            avx512bw_mmm_i32(query)
+        }
         _ => None,
     }
 }
@@ -729,7 +753,9 @@ inventory::submit! {
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
     use super::*;
-    use crate::frame::mmm::{AsInputValue, EagerPackedInput, FusedSpec, PanelExtractInput};
+    use crate::frame::mmm::{
+        AsInputValue, EagerPackedInput, FusedSpec, MatMatMulKer, PanelExtractInput,
+    };
     use crate::x86_64::panel_extract::packed_32_bf16_to_f32;
     use tract_data::internal::*;
 
@@ -750,13 +776,13 @@ mod tests {
 
     /// The largest products two i8 can make, summed over k: the pairwise i16 products must neither
     /// saturate nor wrap, k off the K=4 block included.
-    #[test]
-    fn avx2_8x8_i8i8_extreme_values() -> TractResult<()> {
+    fn check_i8i8_extreme_values<K: MatMatMulKer>(ker: &K) -> TractResult<()> {
         use crate::frame::mmm::tests::packed_packed::PackedPackedProblem;
+        let (mr, nr) = (ker.mr(), ker.nr());
         for k in [1usize, 2, 3, 4, 7, 64] {
             for (a, b) in [(-128f32, -128f32), (-128., 127.), (127., -128.), (127., 127.)] {
-                let (a, b) = (vec![a; 8 * k], vec![b; 8 * k]);
-                PackedPackedProblem::kernel(&*avx2_mmm_i32_8x8, 1, a, b).check()?;
+                let (a, b) = (vec![a; mr * k], vec![b; nr * k]);
+                PackedPackedProblem::kernel(ker, 1, a, b).check()?;
             }
         }
         Ok(())
@@ -764,9 +790,9 @@ mod tests {
 
     /// Values of A at the bounds of each kind of block, alone and in runs, against the extreme
     /// values of B.
-    #[test]
-    fn avx2_8x8_i8i8_kinds_of_blocks() -> TractResult<()> {
+    fn check_i8i8_kinds_of_blocks<K: MatMatMulKer>(ker: &K) -> TractResult<()> {
         use crate::frame::mmm::tests::packed_packed::PackedPackedProblem;
+        let (mr, nr) = (ker.mr(), ker.nr());
         let joined = [64f32, -64.];
         let alone = [64f32, 64., -64., -64., 127., 1., -128., 127., -127., 0., 33., -7.];
         let wide = [65f32, 64., -64., -65., 127., 127., -128., -128., -128., -1., 2., 127.];
@@ -787,9 +813,9 @@ mod tests {
                         };
                         let b = |col: usize, k: usize| b_values[(k * 7 + col * 5 + k / 12) % 12];
                         // A goes by rows of k, B by columns.
-                        let a: Vec<f32> = (0..8 * k).map(|i| a(i / k, i % k)).collect();
-                        let b: Vec<f32> = (0..8 * k).map(|i| b(i % 8, i / 8)).collect();
-                        PackedPackedProblem::kernel(&*avx2_mmm_i32_8x8, 1, a, b).check()?;
+                        let a: Vec<f32> = (0..mr * k).map(|i| a(i / k, i % k)).collect();
+                        let b: Vec<f32> = (0..nr * k).map(|i| b(i % nr, i / nr)).collect();
+                        PackedPackedProblem::kernel(ker, 1, a, b).check()?;
                     }
                 }
             }
@@ -798,8 +824,36 @@ mod tests {
     }
 
     #[test]
+    fn avx2_8x8_i8i8_extreme_values() -> TractResult<()> {
+        check_i8i8_extreme_values(&*avx2_mmm_i32_8x8)
+    }
+
+    #[test]
+    fn avx2_8x8_i8i8_kinds_of_blocks() -> TractResult<()> {
+        check_i8i8_kinds_of_blocks(&*avx2_mmm_i32_8x8)
+    }
+
+    #[cfg(tract_avx512bw)]
+    #[test]
+    fn avx512bw_32x12_i8i8_extreme_values() -> TractResult<()> {
+        check_i8i8_extreme_values(&*avx512bw_mmm_i32_32x12)
+    }
+
+    #[cfg(tract_avx512bw)]
+    #[test]
+    fn avx512bw_32x12_i8i8_kinds_of_blocks() -> TractResult<()> {
+        check_i8i8_kinds_of_blocks(&*avx512bw_mmm_i32_32x12)
+    }
+
+    #[test]
     fn avx2_8x8_i8i8_live_columns() -> TractResult<()> {
         crate::frame::mmm::tests::packed_packed::check_i8_columns(&*avx2_mmm_i32_8x8, 1)
+    }
+
+    #[cfg(tract_avx512bw)]
+    #[test]
+    fn avx512bw_32x12_i8i8_live_columns() -> TractResult<()> {
+        crate::frame::mmm::tests::packed_packed::check_i8_columns(&*avx512bw_mmm_i32_32x12, 1)
     }
 
     #[cfg(tract_avx512vnni)]
@@ -818,6 +872,34 @@ mod tests {
     #[test]
     fn avx512amx_32x32_i8i8_live_columns() -> TractResult<()> {
         crate::frame::mmm::tests::packed_packed::check_i8_columns(&*avx512amx_mmm_i32_32x32, 1)
+    }
+
+    /// i8 products run on zmm with AVX-512BW alone, on the VNNI kernels where there are, and on AVX2
+    /// where AVX-512F comes without BW.
+    #[cfg(tract_avx512bw)]
+    #[test]
+    fn i8i8_kernel_by_isa() {
+        use crate::isa::{Arch, IsaSet};
+        let avx512f = [Isa::X86_64Avx, Isa::X86_64Avx2, Isa::X86_64Fma, Isa::X86_64Avx512f]
+            .into_iter()
+            .fold(IsaSet::of_arch(Arch::X86_64), IsaSet::with);
+        let avx512bw = avx512f.with(Isa::X86_64Avx512bw);
+        let kernel = |isa: IsaSet, m, n| {
+            let query = Query::plain(DatumType::I32, m, Some(64), n);
+            crate::MmmDispatch::for_isa(isa).pick(&query).unwrap().0.name().to_string()
+        };
+        for n in [None, Some(1), Some(6), Some(64)] {
+            for m in [None, Some(16), Some(768)] {
+                assert_eq!(kernel(avx512bw, m, n), "avx512bw_mmm_i32_32x12");
+                assert_eq!(kernel(avx512f, m, n), "avx2_mmm_i32_8x8");
+                #[cfg(tract_avx512vnni)]
+                {
+                    let name = kernel(avx512bw.with(Isa::X86_64Avx512Vnni), m, n);
+                    assert!(name.starts_with("avx512vnni_mmm_i32"), "{name} for {m:?} {n:?}");
+                }
+            }
+            assert_eq!(kernel(avx512bw, Some(8), n), "avx2_mmm_i32_8x8");
+        }
     }
 
     /// With f16 weights a matrix-vector product must not pad a small `m` up to the 128x1 tile,

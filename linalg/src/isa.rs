@@ -86,6 +86,7 @@ pub enum Isa {
     X86_64Fma,
     X86_64F16c,
     X86_64Avx512f,
+    X86_64Avx512bw,
     X86_64Avx512Vnni,
     X86_64Avx512Fp16,
     /// AVX512_BF16: VDPBF16PS, a bf16 pair dot product into f32 lanes, and the bf16 conversions.
@@ -106,7 +107,7 @@ pub enum Isa {
 }
 
 impl Isa {
-    pub const ALL: [Isa; 30] = [
+    pub const ALL: [Isa; 31] = [
         Isa::Arm,
         Isa::Aarch64,
         Isa::X86_64,
@@ -126,6 +127,7 @@ impl Isa {
         Isa::X86_64Fma,
         Isa::X86_64F16c,
         Isa::X86_64Avx512f,
+        Isa::X86_64Avx512bw,
         Isa::X86_64Avx512Vnni,
         Isa::X86_64Avx512Fp16,
         Isa::X86_64Avx512Bf16,
@@ -161,6 +163,7 @@ impl Isa {
             Isa::X86_64Fma => "fma",
             Isa::X86_64F16c => "f16c",
             Isa::X86_64Avx512f => "avx512f",
+            Isa::X86_64Avx512bw => "avx512bw",
             Isa::X86_64Avx512Vnni => "avx512vnni",
             Isa::X86_64Avx512Fp16 => "avx512fp16",
             Isa::X86_64Avx512Bf16 => "avx512bf16",
@@ -199,7 +202,7 @@ impl Isa {
             // x86: each generation subsumes the last, AMX above the VNNI it needs alongside it.
             Isa::X86_64Avx => 1,
             Isa::X86_64Avx2 | Isa::X86_64Fma | Isa::X86_64F16c => 2,
-            Isa::X86_64Avx512f | Isa::X86_64AvxVnni => 3,
+            Isa::X86_64Avx512f | Isa::X86_64Avx512bw | Isa::X86_64AvxVnni => 3,
             Isa::X86_64Avx512Vnni => 4,
             // A native-f16 kernel beats the f32 round-trip a plain AVX-512 core is left with,
             // so this sits a step above the set it extends.
@@ -252,6 +255,7 @@ impl Isa {
             | Isa::X86_64Fma
             | Isa::X86_64F16c
             | Isa::X86_64Avx512f
+            | Isa::X86_64Avx512bw
             | Isa::X86_64Avx512Vnni
             | Isa::X86_64Avx512Fp16
             | Isa::X86_64Avx512Bf16

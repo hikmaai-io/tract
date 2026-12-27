@@ -1,0 +1,109 @@
+// vim: set syntax=asm :
+//
+// AVX-512BW int8 GEMM kernel, 32 M-rows x 12 N-cols i32 accumulator output, for the cores that have
+// it without AVX-512 VNNI.
+//
+// A is PackedI8K4Maddubs, in two parts of 16 rows, and B PackedI8K4(12) offset as u8. A part starts
+// with the biases of its rows, the numbers of groups, and the offsets of the matching blocks of B.
+// Then come its blocks of 4 K, 64 bytes, lane m = A[m, 4kb..4kb+3], by groups.
+//
+// VPMADDUBSW sums pairs of products of an unsigned and a signed byte in an i16. These sums can be
+// added up in a group, which then takes a single VPMADDWD. The products of turned blocks are
+// |A[m]| * (B[n] ^ mask), with all the bits of the mask set where A[m] < 0, and their biases make up
+// for the |A[m]| that these lack.
+
+{% set kernel = "avx512bw_mmm_i32_32x12" %}
+{% extends "zmm_mmm_i32_32x12.j2" %}
+
+{% block product_i8i8 %}
+{{L}}main_loop_packed_packed_i8i8:
+    add             rcx,    3
+    shr             rcx,    2                      // rcx <- ceil(k/4) K=4 blocks
+    lea             rdx,    [rcx * 4 + 143]
+    and             rdx,    -64                    // rdx <- bytes before the blocks of a part
+
+    mov             ecx,    0x00010001
+    vpbroadcastd    zmm31,  ecx                    // 1 in every i16
+    mov             ecx,    0x80808080
+    vpbroadcastd    zmm30,  ecx                    // 128 in every u8
+
+    shr             r12,    16                     // r12 <- live columns, 0 for all
+    {% for columns in range(1, 12) %}
+    cmp             r12,    {{columns}}
+    je              {{L}}columns_{{columns}}_i8i8_32x12
+    {% endfor %}
+    jmp             {{L}}columns_12_i8i8_32x12
+
+    {% for columns in range(1, 13) %}
+{{L}}columns_{{columns}}_i8i8_32x12:
+    {% for part in range(0, 2) %}
+    {% set id = columns ~ "_" ~ part ~ "_i8i8_32x12" %}
+    mov             r8,     rax                    // r8 <- biases, then numbers of groups
+    lea             r13,    [rax + 80]             // r13 <- offsets in B
+    add             rax,    rdx                    // rax <- blocks
+
+    {% for blocks in [3, 2, 1] %}
+    mov             ecx,    dword ptr [r8 + {{76 - 4 * blocks}}]
+    test            ecx,    ecx
+    jz              {{L}}after_{{blocks}}_{{id}}
+.p2align 5
+{{L}}loop_{{blocks}}_{{id}}:
+    {% for b in range(0, blocks) %}
+    mov             {{["r9d", "r10d", "r11d"][b]}}, dword ptr [r13 + {{b * 4}}]
+    prefetcht0      [rax + {{4096 + b * 64}}]
+    {% endfor %}
+    {% for n in range(0, columns) %}
+    {% for b in range(0, blocks) %}
+    {% set products = "zmm24" if b == 0 else "zmm25" %}
+    vpbroadcastd    {{products}}, dword ptr [rbx + {{["r9", "r10", "r11"][b]}} + {{n * 4}}]
+    vpmaddubsw      {{products}}, {{products}}, [rax + {{b * 64}}]
+    {% if b > 0 %}
+    vpaddw          zmm24,  zmm24,  zmm25
+    {% endif %}
+    {% endfor %}
+    vpmaddwd        zmm24,  zmm24,  zmm31
+    vpaddd          zmm{{2 * n + part}}, zmm{{2 * n + part}}, zmm24
+    {% endfor %}
+    add             rax,    {{blocks * 64}}
+    add             r13,    {{blocks * 4}}
+    dec             ecx
+    jnz             {{L}}loop_{{blocks}}_{{id}}
+{{L}}after_{{blocks}}_{{id}}:
+    {% endfor %}
+
+    mov             ecx,    dword ptr [r8 + 76]
+    test            ecx,    ecx
+    jz              {{L}}unbias_{{id}}
+.p2align 5
+{{L}}loop_turned_{{id}}:
+    mov             r9d,    dword ptr [r13]
+    vmovdqu32       zmm26,  [rax]
+    prefetcht0      [rax + 4096]
+    vpabsb          zmm25,  zmm26
+    vpmovb2m        k1,     zmm26
+    vpmovm2b        zmm26,  k1
+    vpxorq          zmm26,  zmm26,  zmm30          // B[n] + 128 is B[n] ^ 128
+    {% for n in range(0, columns) %}
+    {% if msvc %}
+    vpxord          zmm24,  zmm26,  dword bcst [rbx + r9 + {{n * 4}}]
+    {% else %}
+    vpxord          zmm24,  zmm26,  dword ptr [rbx + r9 + {{n * 4}}]{1to16}
+    {% endif %}
+    vpmaddubsw      zmm24,  zmm25,  zmm24
+    vpmaddwd        zmm24,  zmm24,  zmm31
+    vpaddd          zmm{{2 * n + part}}, zmm{{2 * n + part}}, zmm24
+    {% endfor %}
+    add             rax,    64
+    add             r13,    4
+    dec             ecx
+    jnz             {{L}}loop_turned_{{id}}
+
+{{L}}unbias_{{id}}:
+    vmovdqu32       zmm24,  [r8]
+    {% for n in range(0, columns) %}
+    vpsubd          zmm{{2 * n + part}}, zmm{{2 * n + part}}, zmm24
+    {% endfor %}
+    {% endfor %}
+    jmp             {{L}}non_linear_loop
+    {% endfor %}
+{% endblock %}

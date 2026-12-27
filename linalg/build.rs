@@ -364,6 +364,8 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(tract_arm64_bf16)");
     // Set below only when the x86_64 assembler probe for vpdpbusd ymm passes.
     println!("cargo:rustc-check-cfg=cfg(tract_avx512vnni)");
+    // Set below unless the x86_64 assembler is MASM.
+    println!("cargo:rustc-check-cfg=cfg(tract_avx512bw)");
     // Set below only when the x86_64 assembler probe for vdpbf16ps passes.
     println!("cargo:rustc-check-cfg=cfg(tract_avx512bf16)");
     // Set below only when the x86_64 assembler accepts AMX int8 mnemonics
@@ -387,6 +389,14 @@ fn main() {
             files.retain(|f| {
                 !f.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains("avx512vnni"))
             });
+            // The AVX-512BW kernel is only written for GAS.
+            if use_masm() {
+                files.retain(|f| {
+                    !f.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains("avx512bw"))
+                });
+            } else {
+                println!("cargo:rustc-cfg=tract_avx512bw");
+            }
             // The VDPBF16PS kernels need an assembler that knows AVX512_BF16: compiled below,
             // behind its probe.
             files.extend(
