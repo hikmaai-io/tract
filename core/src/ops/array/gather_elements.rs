@@ -159,7 +159,8 @@ impl TypedOp for GatherElements {
         rule_if!(indices.rank() == data.rank() && indices[last] == shape[last]);
         let mut patch = TypedModelPatch::default();
         let len = data[last].clone();
-        let indices = OptGatherIndices { len }.wire_once(model, &mut patch, copies.inputs[0])?;
+        let indices = OptGatherIndices { len, transposed: false };
+        let indices = indices.wire_once(model, &mut patch, copies.inputs[0])?;
         let data = patch.tap_model(model, node.inputs[0])?;
         let op = OptGatherElements { shape, transposed: false };
         let gathered = patch.wire_node(&node.name, op, &[data, indices])?[0];
@@ -169,11 +170,12 @@ impl TypedOp for GatherElements {
 }
 
 /// The indices of [`OptGatherElements`] on an axis of `len` elements, from those of
-/// [`GatherElements`]: in u32, counted from the start, checked. The second output is the range of
-/// the axis they are in, start and end.
+/// [`GatherElements`]: in u32, counted from the start, checked, with their two last axes swapped if
+/// `transposed`. The second output is the range of the axis they are in, start and end.
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub struct OptGatherIndices {
     pub len: TDim,
+    pub transposed: bool,
 }
 
 impl OptGatherIndices {
@@ -196,11 +198,20 @@ impl OptGatherIndices {
         let indices = patch.tap_model(model, indices)?;
         Ok(patch.wire_node(name, self, &[indices])?[0])
     }
+
+    fn in_order(&self, indices: Tensor) -> TractResult<Tensor> {
+        let rank = indices.rank();
+        if self.transposed { indices.move_axis(rank - 2, rank - 1) } else { Ok(indices) }
+    }
 }
 
 impl Op for OptGatherIndices {
     fn name(&self) -> StaticName {
         "OptGatherIndices".into()
+    }
+
+    fn info(&self) -> TractResult<Vec<String>> {
+        Ok(if self.transposed { vec!["transposed".to_string()] } else { vec![] })
     }
 
     op_as_typed_op!();
@@ -215,7 +226,7 @@ impl EvalOp for OptGatherIndices {
         ensure!(len <= u32::MAX as i64);
         if len == 0 {
             // The gathers fail, unless their output is empty too.
-            let output = Tensor::zero::<u32>(input.shape())?;
+            let output = self.in_order(Tensor::zero::<u32>(input.shape())?)?;
             return Ok(tvec!(output.into_tvalue(), tensor1(&[0u32, 0]).into_tvalue()));
         }
         let indices = input.cast_to::<i64>()?;
@@ -232,7 +243,7 @@ impl EvalOp for OptGatherIndices {
             end = end.max(*out + 1);
         }
         let range = tensor1(&[start.min(end), end]);
-        Ok(tvec!(output.into_tvalue(), range.into_tvalue()))
+        Ok(tvec!(self.in_order(output)?.into_tvalue(), range.into_tvalue()))
     }
 }
 
@@ -240,7 +251,13 @@ impl TypedOp for OptGatherIndices {
     as_op!();
 
     fn output_facts(&self, inputs: &[&TypedFact]) -> TractResult<TVec<TypedFact>> {
-        Ok(tvec!(u32::fact(inputs[0].shape.clone()), u32::fact([2])))
+        let mut shape = inputs[0].shape.to_tvec();
+        if self.transposed {
+            let rank = shape.len();
+            ensure!(rank > 1);
+            shape.swap(rank - 2, rank - 1);
+        }
+        Ok(tvec!(u32::fact(shape), u32::fact([2])))
     }
 
     fn set_symbols(
@@ -251,14 +268,15 @@ impl TypedOp for OptGatherIndices {
         mapping: &HashMap<OutletId, OutletId>,
         subs: &HashMap<Symbol, TDim>,
     ) -> TractResult<TVec<OutletId>> {
-        let op = Self { len: self.len.substitute_all(subs)? };
+        let op = Self { len: self.len.substitute_all(subs)?, ..self.clone() };
         target.wire_node(&node.name, op, &[mapping[&node.inputs[0]]])
     }
 }
 
 /// A [`GatherElements`] on the last axis which reads its indices, from [`OptGatherIndices`],
 /// before the broadcast to `shape` that would copy them, for instance over the heads of an
-/// attention. The two last axes of the output are swapped if `transposed`.
+/// attention. If `transposed`, the two last axes are swapped in the output, and in the indices,
+/// which are then broadcast over the axes before these two only.
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub struct OptGatherElements {
     pub shape: ShapeFact,
@@ -297,28 +315,29 @@ impl OptGatherElements {
         }
         let (data_len, row_len) = (data.shape()[last], shape[last]);
         ensure!(data_len > 0, "Invalid GatherElements index on axis of len 0");
-        let index_shape = &indices.shape()[..last];
+        // The part of the data that some indices, all in a row, are about: a row, or a matrix.
+        let (batch, height) = if self.transposed { (last - 1, shape[last - 1]) } else { (last, 1) };
+        ensure!(indices.shape()[batch..] == output_shape[batch..]);
+        let index_shape = &indices.shape()[..batch];
         let indices = indices.try_as_plain_ram()?;
         let indices = indices.as_slice::<u32>()?;
-        let index_rows = (0..index_shape.iter().product()).collect::<Vec<usize>>();
-        let index_rows = ArrayView::from_shape(index_shape, &index_rows)?;
-        let index_rows =
-            index_rows.broadcast(&shape[..last]).context("Indices do not broadcast")?;
+        let index_parts = (0..index_shape.iter().product()).collect::<Vec<usize>>();
+        let index_parts = ArrayView::from_shape(index_shape, &index_parts)?;
+        let index_parts =
+            index_parts.broadcast(&shape[..batch]).context("Indices do not broadcast")?;
         let data = data.try_as_plain_ram()?;
         let data = data.as_slice::<T>()?;
-        let rows: Vec<(&[T], &[u32])> = index_rows
+        let parts: Vec<(&[T], &[u32])> = index_parts
             .iter()
-            .enumerate()
-            .map(|(row, &index_row)| {
-                (&data[row * data_len..][..data_len], &indices[index_row * row_len..][..row_len])
-            })
+            .zip(data.chunks_exact(data_len * height))
+            .map(|(&part, data)| (data, &indices[part * row_len * height..][..row_len * height]))
             .collect();
 
         let mut output_plain = output.try_as_plain_ram_mut()?;
         let output_slice = output_plain.as_slice_mut::<T>()?;
         if !self.transposed {
             par_chunks_mut(output_slice, row_len, len, |first, chunk| {
-                for (out, (data, indices)) in chunk.chunks_exact_mut(row_len).zip(&rows[first..]) {
+                for (out, (data, indices)) in chunk.chunks_exact_mut(row_len).zip(&parts[first..]) {
                     for (out, &ix) in out.iter_mut().zip(*indices) {
                         *out = data[ix as usize].clone();
                     }
@@ -326,21 +345,25 @@ impl OptGatherElements {
                 Ok(())
             })?;
         } else {
-            let height = shape[last - 1];
             par_chunks_mut(output_slice, height, len, |mut first, mut chunk| {
                 while !chunk.is_empty() {
-                    let matrix = &rows[first / row_len * height..][..height];
-                    let columns =
-                        first % row_len..row_len.min(first % row_len + chunk.len() / height);
-                    let (now, later) = chunk.split_at_mut(columns.len() * height);
-                    for (block, rows) in matrix.chunks(BLOCK).enumerate() {
-                        for (out, column) in now.chunks_exact_mut(height).zip(columns.clone()) {
-                            for (out, (data, ix)) in out[block * BLOCK..].iter_mut().zip(rows) {
-                                *out = data[ix[column] as usize].clone();
+                    let (data, indices) = parts[first / row_len];
+                    let indices = &indices[first % row_len * height..];
+                    let (now, later) = chunk.split_at_mut(indices.len().min(chunk.len()));
+                    for (block, data) in data.chunks(BLOCK * data_len).enumerate() {
+                        let columns =
+                            now.chunks_exact_mut(height).zip(indices.chunks_exact(height));
+                        for (out, indices) in columns {
+                            let out = out[block * BLOCK..].iter_mut();
+                            let indices = &indices[block * BLOCK..];
+                            for ((out, &ix), data) in
+                                out.zip(indices).zip(data.chunks_exact(data_len))
+                            {
+                                *out = data[ix as usize].clone();
                             }
                         }
                     }
-                    first += columns.len();
+                    first += now.len() / height;
                     chunk = later;
                 }
                 Ok(())
@@ -415,8 +438,17 @@ impl OptGatherElements {
         let last = self.shape.rank() - 1;
         let swap = AxisOp::Move(last - 1, last);
         rule_if!(axis_op.canonical() == swap.canonical());
+        rule_if!(model.outlet_fact(node.inputs[1])?.shape[last - 1] == self.shape[last - 1]);
+        let indices = model.node(node.inputs[1].node);
+        rule_if_some!(indices_op = indices.op_as::<OptGatherIndices>());
+        let indices_op = OptGatherIndices { transposed: true, ..indices_op.clone() };
+        let mut patch = TypedModelPatch::new("write a gather transposed");
+        let data = patch.tap_model(model, node.inputs[0])?;
+        let indices = indices_op.wire_once(model, &mut patch, indices.inputs[0])?;
         let op = OptGatherElements { transposed: true, ..self.clone() };
-        TypedModelPatch::fuse_with_next(model, node, op).map(Some)
+        let gathered = patch.wire_node(&node.name, op, &[data, indices])?[0];
+        patch.shunt_outside(model, succ.id.into(), gathered)?;
+        Ok(Some(patch))
     }
 }
 
@@ -729,10 +761,10 @@ mod tests {
         let indices: Vec<i64> = (0..90 * 100).map(|i| i * 7 % 100 - 50).collect();
         let data = Tensor::from_shape(&[12, 90, 50], &data)?.into_tvalue();
         let indices = Tensor::from_shape(&[1, 90, 100], &indices)?.into_tvalue();
-        let indices = OptGatherIndices { len: 50.to_dim() }
-            .eval(&EvalContext::out_of_plan(), tvec!(indices))?
-            .remove(0);
         for transposed in [false, true] {
+            let indices = OptGatherIndices { len: 50.to_dim(), transposed }
+                .eval(&EvalContext::out_of_plan(), tvec!(indices.clone()))?
+                .remove(0);
             let op = OptGatherElements { shape: [12usize, 90, 100].into(), transposed };
             let eval =
                 || op.eval(&EvalContext::out_of_plan(), tvec!(data.clone(), indices.clone()));

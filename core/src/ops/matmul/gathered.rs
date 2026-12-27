@@ -2,7 +2,6 @@ use crate::internal::*;
 use crate::ops::array::{OptGatherElements, OptGatherIndices};
 use crate::ops::binary::OptBinChain;
 use crate::ops::matmul::optimized::OptMatMul;
-use ndarray::ArrayView2;
 use std::ops::Range;
 use tract_linalg::multithread::current_executor_threads;
 use tract_linalg::multithread::par_chunks_mut;
@@ -67,7 +66,8 @@ impl OptGatherMatMul {
         rule_if!(indices.op_is::<OptGatherIndices>());
         let indices_shape = &model.outlet_fact(node.inputs[1])?.shape;
         rule_if!(indices_shape[..rank - 2].iter().all(|d| d.is_one()));
-        rule_if!(indices_shape[rank - 2] == gather.shape[rank - 2]);
+        let rows = if gather.transposed { rank - 1 } else { rank - 2 };
+        rule_if!(indices_shape[rows] == gather.shape[rank - 2]);
 
         let mut patch = TypedModelPatch::new("gather from a product as it is computed");
         let mut inputs = patch.taps(model, &data.inputs)?;
@@ -82,19 +82,20 @@ impl OptGatherMatMul {
         Ok(Some(patch))
     }
 
-    /// Gathers from one matrix of `width` values per row of `indices`, of which only those in
-    /// `range` are there.
+    /// Gathers from one matrix, of which only the columns in `range` are there, in the order of
+    /// the output, which is that of the indices.
     fn gather_one(
         &self,
         product: &Tensor,
         scale: Option<f32>,
-        indices: ArrayView2<u32>,
+        indices: &[u32],
         range: Range<usize>,
         output: &mut [f32],
     ) -> TractResult<()> {
         const BLOCK: usize = 16;
-        let (height, row_len) = indices.dim();
         let width = *product.shape().last().unwrap();
+        let height = product.len() / width;
+        let row_len = indices.len() / height;
         let product = product.try_as_plain_ram()?;
         let mut scaled = vec![0f32; if scale.is_some() { BLOCK * range.len() } else { 0 }];
         for block in 0..height.divceil(BLOCK) {
@@ -111,17 +112,18 @@ impl OptGatherMatMul {
                 rows.clone().map(|row| &product[row * width..][range.clone()]).collect()
             };
             if self.gather.transposed {
-                for (column, output) in output.chunks_exact_mut(height).enumerate() {
-                    for ((output, row), values) in
-                        output[rows.clone()].iter_mut().zip(rows.clone()).zip(&values)
-                    {
-                        *output = values[indices[(row, column)] as usize - range.start];
+                let columns = output.chunks_exact_mut(height).zip(indices.chunks_exact(height));
+                for (output, indices) in columns {
+                    let output = output[rows.clone()].iter_mut();
+                    for ((output, ix), values) in output.zip(&indices[rows.clone()]).zip(&values) {
+                        *output = values[*ix as usize - range.start];
                     }
                 }
             } else {
                 let output = output[rows.start * row_len..].chunks_exact_mut(row_len);
-                for ((output, row), values) in output.zip(rows).zip(&values) {
-                    for (output, ix) in output.iter_mut().zip(indices.row(row)) {
+                let indices = indices[rows.start * row_len..].chunks_exact(row_len);
+                for ((output, indices), values) in output.zip(indices).zip(&values) {
+                    for (output, ix) in output.iter_mut().zip(indices) {
                         *output = values[*ix as usize - range.start];
                     }
                 }
@@ -165,7 +167,8 @@ impl EvalOp for OptGatherMatMul {
         let scale = scalar.map(|s| s.cast_to_scalar::<f32>()).transpose()?;
         let (n, row_len) = (shape[rank - 2], shape[rank - 1]);
         let indices = indices.try_as_plain_ram()?;
-        let indices = ArrayView2::from_shape((n, row_len), indices.as_slice::<u32>()?)?;
+        let indices = indices.as_slice::<u32>()?;
+        ensure!(indices.len() == n * row_len);
         let k = self.product.guess_k().and_then(|k| k.eval_to_i64(ctx.symbols).ok()).unwrap_or(1);
         // A core multiplies tens of pairs of values in the time it takes to gather one.
         let products = (items * n * range.len()).saturating_mul(k as usize);
