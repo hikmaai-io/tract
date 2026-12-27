@@ -1,4 +1,6 @@
 mod maddubs;
+#[cfg(target_arch = "x86_64")]
+mod maddubs_groups;
 pub mod mmm;
 mod mxcsr;
 #[cfg(target_arch = "x86_64")]
