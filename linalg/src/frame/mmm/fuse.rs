@@ -46,8 +46,13 @@ pub enum FusedSpec<'t> {
     QScale(isize, RoundingPolicy, i32),
     RoundingShiftRight(usize, RoundingPolicy),
     ShiftLeft(usize),
+    /// The last of the specs: a kernel may lose the tile as it stores it.
     Store(OutputStore),
-    AddMatMul { a: AsInputValue<'t>, b: AsInputValue<'t>, packing: usize },
+    AddMatMul {
+        a: AsInputValue<'t>,
+        b: AsInputValue<'t>,
+        packing: usize,
+    },
 }
 
 impl FusedSpec<'_> {

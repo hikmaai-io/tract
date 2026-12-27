@@ -254,6 +254,9 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
             if let FS::BinScalar(_, op) | FS::BinPerRow(_, op) | FS::BinPerCol(_, op) = spec {
                 ensure!(op.fuses_into_mmm(), "{op:?} has no fused matmul form");
             }
+            if let FS::Store(_) = spec {
+                ensure!(ix + 1 == specs.len(), "a store must be the last of the specs");
+            }
             if let FS::Store(store) | FS::AddUnicast(store) = spec {
                 // Float kernels read a 2-byte item as f16 unless they declare the bf16 tag.
                 let supported = match store.datum_type {

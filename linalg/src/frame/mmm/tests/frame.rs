@@ -355,6 +355,19 @@ pub fn lazy_a<K: MatMatMulKer, TA: LADatum>(ker: &K) -> TractResult<()> {
 }
 
 #[test]
+fn steps_after_a_store_are_refused() -> TractResult<()> {
+    let ker = &*crate::generic::mmm::generic_f32_4x4;
+    let mut c = Tensor::zero::<f32>(&[4, 4])?;
+    unsafe {
+        let mut store = || FusedSpec::Store(ker.c_view(Some(0), Some(1)).wrap(&mut c.view_mut()));
+        assert!(ker.run(4, 4, &[store()]).is_ok());
+        assert!(ker.run(4, 4, &[store(), FusedSpec::ShiftLeft(1)]).is_err());
+        assert!(ker.run(4, 4, &[store(), store()]).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn float_kernel_refuses_bf16_stores() -> TractResult<()> {
     let ker = &*crate::generic::mmm::generic_f32_4x4;
     let mut c = Tensor::zero_dt(DatumType::BF16, &[4, 4])?;
