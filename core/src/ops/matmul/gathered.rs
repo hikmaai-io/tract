@@ -2,7 +2,7 @@ use crate::internal::*;
 use crate::ops::array::{OptGatherElements, OptGatherIndices};
 use crate::ops::binary::OptBinChain;
 use crate::ops::matmul::optimized::OptMatMul;
-use std::ops::Range;
+use std::array::from_fn;
 use tract_linalg::multithread::current_executor_threads;
 use tract_linalg::multithread::par_chunks_mut;
 
@@ -82,54 +82,80 @@ impl OptGatherMatMul {
         Ok(Some(patch))
     }
 
-    /// Gathers from one matrix, of which only the columns in `range` are there, in the order of
-    /// the output, which is that of the indices.
+    /// Gathers from one matrix, of which nothing is there but the columns that `indices` name.
     fn gather_one(
         &self,
         product: &Tensor,
         scale: Option<f32>,
         indices: &[u32],
-        range: Range<usize>,
         output: &mut [f32],
     ) -> TractResult<()> {
-        const BLOCK: usize = 16;
         let width = *product.shape().last().unwrap();
-        let height = product.len() / width;
-        let row_len = indices.len() / height;
         let product = product.try_as_plain_ram()?;
-        let mut scaled = vec![0f32; if scale.is_some() { BLOCK * range.len() } else { 0 }];
-        for block in 0..height.divceil(BLOCK) {
-            let rows = block * BLOCK..height.min((block + 1) * BLOCK);
-            let values: TVec<&[f32]> = if let Some(scale) = scale {
-                let product = product.as_slice::<i32>()?;
-                for (row, scaled) in rows.clone().zip(scaled.chunks_exact_mut(range.len())) {
-                    let product = &product[row * width..][range.clone()];
-                    scaled.iter_mut().zip(product).for_each(|(s, p)| *s = *p as f32 * scale);
-                }
-                scaled.chunks_exact(range.len()).take(rows.len()).collect()
-            } else {
-                let product = product.as_slice::<f32>()?;
-                rows.clone().map(|row| &product[row * width..][range.clone()]).collect()
-            };
-            if self.gather.transposed {
-                let columns = output.chunks_exact_mut(height).zip(indices.chunks_exact(height));
-                for (output, indices) in columns {
-                    let output = output[rows.clone()].iter_mut();
-                    for ((output, ix), values) in output.zip(&indices[rows.clone()]).zip(&values) {
-                        *output = values[*ix as usize - range.start];
-                    }
-                }
-            } else {
-                let output = output[rows.start * row_len..].chunks_exact_mut(row_len);
-                let indices = indices[rows.start * row_len..].chunks_exact(row_len);
-                for ((output, indices), values) in output.zip(indices).zip(&values) {
-                    for (output, ix) in output.iter_mut().zip(indices) {
-                        *output = values[*ix as usize - range.start];
-                    }
-                }
-            }
+        if let Some(scale) = scale {
+            let product = product.as_slice::<i32>()?;
+            self.gather_rows(product, width, indices, output, |v| v as f32 * scale);
+        } else {
+            self.gather_rows(product.as_slice::<f32>()?, width, indices, output, |v| v);
         }
         Ok(())
+    }
+
+    fn gather_rows<T: Copy>(
+        &self,
+        product: &[T],
+        width: usize,
+        indices: &[u32],
+        output: &mut [f32],
+        finish: impl Fn(T) -> f32,
+    ) {
+        /// The relative positions of a DeBERTa. An index modulo a constant needs no bounds check.
+        const POSITIONS: usize = 512;
+        let transposed = self.gather.transposed;
+        if width == POSITIONS {
+            let rows = product.as_chunks::<POSITIONS>().0;
+            let read = |row: &[T; POSITIONS], ix: u32| row[ix as usize % POSITIONS];
+            gather(rows, transposed, indices, output, read, finish);
+        } else {
+            let rows: Vec<&[T]> = product.chunks_exact(width).collect();
+            gather(&rows, transposed, indices, output, |row, ix| row[ix as usize], finish);
+        }
+    }
+}
+
+/// Writes, in order, what `read` finds at `indices` in `rows`, once finished. The rows are those of
+/// the indices and of the output, or their columns if `transposed`.
+fn gather<R, T: Copy>(
+    rows: &[R],
+    transposed: bool,
+    indices: &[u32],
+    output: &mut [f32],
+    read: impl Fn(&R, u32) -> T,
+    finish: impl Fn(T) -> f32,
+) {
+    const BLOCK: usize = 16;
+    let line_len = if transposed { rows.len() } else { indices.len() / rows.len() };
+    let (row_blocks, last_rows) = rows.as_chunks::<BLOCK>();
+    let lines = output.chunks_exact_mut(line_len).zip(indices.chunks_exact(line_len));
+    for (line, (output, indices)) in lines.enumerate() {
+        let (blocks, tail) = output.as_chunks_mut::<BLOCK>();
+        let (index_blocks, index_tail) = indices.as_chunks::<BLOCK>();
+        let blocks = blocks.iter_mut().zip(index_blocks);
+        let tail = tail.iter_mut().zip(index_tail);
+        if transposed {
+            for ((output, indices), rows) in blocks.zip(row_blocks) {
+                let values: [T; BLOCK] = from_fn(|i| read(&rows[i], indices[i]));
+                *output = values.map(&finish);
+            }
+            tail.zip(last_rows).for_each(|((output, ix), row)| *output = finish(read(row, *ix)));
+        } else {
+            let row = &rows[line];
+            for (output, indices) in blocks {
+                let values: [T; BLOCK] = from_fn(|i| read(row, indices[i]));
+                *output = values.map(&finish);
+            }
+            tail.for_each(|(output, ix)| *output = finish(read(row, *ix)));
+        }
     }
 }
 
@@ -168,7 +194,7 @@ impl EvalOp for OptGatherMatMul {
         let (n, row_len) = (shape[rank - 2], shape[rank - 1]);
         let indices = indices.try_as_plain_ram()?;
         let indices = indices.as_slice::<u32>()?;
-        ensure!(indices.len() == n * row_len);
+        ensure!(indices.len() == n * row_len && range.end <= c_shape[rank - 1]);
         let k = self.product.guess_k().and_then(|k| k.eval_to_i64(ctx.symbols).ok()).unwrap_or(1);
         // A core multiplies tens of pairs of values in the time it takes to gather one.
         let products = (items * n * range.len()).saturating_mul(k as usize);
@@ -186,7 +212,7 @@ impl EvalOp for OptGatherMatMul {
             let mut chunk = chunk.chunks_exact_mut(n * row_len);
             self.product.eval_rows(&inputs, &c_shape, range.clone(), coords, |product| {
                 let output = chunk.next().unwrap();
-                self.gather_one(product, scale, indices, range.clone(), output)
+                self.gather_one(product, scale, indices, output)
             })
         })?;
         drop(output_plain);
@@ -232,17 +258,16 @@ mod tests {
 
     const HEADS: usize = 5;
     const K: usize = 7;
-    const TABLE: usize = 53;
 
     /// The scores of the relative positions of an attention, by a table shared by all lengths.
-    fn scores(dt: DatumType, transposed: bool) -> TractResult<TypedModel> {
+    fn scores(dt: DatumType, transposed: bool, columns: usize) -> TractResult<TypedModel> {
         let mut model = TypedModel::default();
         let s = model.symbols.sym("S");
         let queries = model.add_source("queries", dt.fact(dims!(HEADS, s, K)))?;
         let ids = model.add_source("ids", i64::fact(dims!(1, s, s)))?;
         let table: Vec<i64> =
-            (0..HEADS * K * TABLE).map(|i| (i * i * 31 % 251) as i64 - 125).collect();
-        let table = Tensor::from_shape(&[HEADS, K, TABLE], &table)?.cast_to_dt(dt)?.into_owned();
+            (0..HEADS * K * columns).map(|i| (i * i * 31 % 251) as i64 - 125).collect();
+        let table = Tensor::from_shape(&[HEADS, K, columns], &table)?.cast_to_dt(dt)?.into_owned();
         let table = model.add_const("table", table)?;
         let integers = dt == i8::datum_type();
         let output_dt = if integers { i32::datum_type() } else { dt };
@@ -264,7 +289,11 @@ mod tests {
     }
 
     fn check(dt: DatumType, transposed: bool) -> TractResult<()> {
-        let model = scores(dt, transposed)?;
+        [53, 512].into_iter().try_for_each(|columns| check_table(dt, transposed, columns))
+    }
+
+    fn check_table(dt: DatumType, transposed: bool, columns: usize) -> TractResult<()> {
+        let model = scores(dt, transposed, columns)?;
         let optimized = model.clone().into_optimized()?;
         let fused = optimized.nodes.iter().find_map(|n| n.op_as::<OptGatherMatMul>());
         assert!(fused.is_some_and(|op| op.gather.transposed == transposed), "{optimized}");
@@ -276,10 +305,10 @@ mod tests {
             let queries =
                 Tensor::from_shape(&[HEADS, s, K], &queries)?.cast_to_dt(dt)?.into_owned();
             // From one column of the table to all of them, the last ones counted from the end.
-            for (first, reach) in [(20, 1), (13, 5), (24, 8), (0, TABLE), (TABLE - 1, 1)] {
+            for (first, reach) in [(20, 1), (13, 5), (24, 8), (0, columns), (columns - 1, 1)] {
                 let ids: Vec<i64> = (0..s * s)
                     .map(|i| (first + (i / s.max(1) + 3 * i) % reach) as i64)
-                    .map(|i| if i % 2 == 0 { i } else { i - TABLE as i64 })
+                    .map(|i| if i % 2 == 0 { i } else { i - columns as i64 })
                     .collect();
                 let mut inputs = tvec!(
                     queries.clone().into_tvalue(),
@@ -309,8 +338,8 @@ mod tests {
         let mut model = TypedModel::default();
         let queries = model.add_source("queries", f32::fact([HEADS, 16, K]))?;
         let ids = model.add_source("ids", i64::fact([1, 1, 20]))?;
-        let table: Vec<f32> = (0..HEADS * K * TABLE).map(|i| (i % 251) as f32).collect();
-        let table = model.add_const("table", Tensor::from_shape(&[HEADS, K, TABLE], &table)?)?;
+        let table: Vec<f32> = (0..HEADS * K * 53).map(|i| (i % 251) as f32).collect();
+        let table = model.add_const("table", Tensor::from_shape(&[HEADS, K, 53], &table)?)?;
         let product = EinSum::new("hik,hkj->hij".parse()?, f32::datum_type());
         let scores = model.wire_node("product", product, &[queries, table])?[0];
         let shape = dims!(HEADS, 16, 20).into();
