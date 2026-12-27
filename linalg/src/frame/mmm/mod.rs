@@ -345,7 +345,7 @@ unsafe fn run_rows<K: MatMatMulKer>(
             .context("Wrong scratch space type")?;
         scratch.prepare(ker, m, n, non_linear)?;
         if n == 1 && ker.nr() == 1 && rows == (0..m) {
-            run_with_scratch_space_vec(ker, m, scratch, non_linear)
+            run_with_scratch_space_vec(ker, m, scratch, non_linear, setup_loaded)
         } else {
             #[cfg(target_arch = "riscv64")]
             crate::riscv64::refresh_tlb_before_matmul(m * n * scratch.matmul_k);
@@ -367,12 +367,15 @@ unsafe fn run_with_scratch_space_vec<K: MatMatMulKer>(
     m: usize,
     scratch: &mut ScratchSpaceImpl<K::Acc>,
     non_linear: &[FusedSpec],
+    setup_loaded: bool,
 ) -> TractResult<()> {
     unsafe {
         #[cfg(feature = "multithread-mm")]
         let k = scratch.matmul_k;
         match crate::multithread::current_tract_executor() {
             Executor::SingleThread => scratch.run_in_tls_scope(|scratch, tls| {
+                let setup = ker.thread_setup().filter(|_| !setup_loaded);
+                let _loaded = setup.map(|setup| LoadedThreadSetup::new(setup));
                 for ia in 0..m.divceil(ker.mr()) {
                     scratch.run_one_tile(ker, non_linear, tls, ia, 0)?;
                 }
@@ -394,6 +397,7 @@ unsafe fn run_with_scratch_space_vec<K: MatMatMulKer>(
                 m.saturating_mul(k),
                 |ia_start, ia_end, _, _, _| {
                     scratch.run_in_tls_scope(|scratch, tls| {
+                        let _loaded = ker.thread_setup().map(|setup| LoadedThreadSetup::new(setup));
                         for ia in ia_start..ia_end {
                             scratch.run_one_tile(ker, non_linear, tls, ia, 0)?;
                         }

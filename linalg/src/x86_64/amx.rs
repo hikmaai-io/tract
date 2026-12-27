@@ -46,7 +46,7 @@ pub(crate) mod tiles_16x16 {
 
     pub(crate) const SETUP: ThreadSetup = ThreadSetup { load, release };
 
-    unsafe fn load() {
+    unsafe fn load() -> u32 {
         unsafe {
             std::arch::asm!(
                 ".byte 0xc4,0xe2,0x78,0x49,0x07", // ldtilecfg [rdi]
@@ -54,9 +54,10 @@ pub(crate) mod tiles_16x16 {
                 options(nostack, readonly)
             );
         }
+        0
     }
 
-    unsafe fn release() {
+    unsafe fn release(_: u32) {
         unsafe {
             std::arch::asm!(
                 ".byte 0xc4,0xe2,0x78,0x49,0xc0", // tilerelease

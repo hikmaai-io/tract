@@ -17,6 +17,7 @@ use super::amx_bf16::{PackedAmxBf16A, PackedBf16K2};
 #[cfg(tract_avx512vnni)]
 use super::fma_width::wide_vnni_tile_pays;
 use super::maddubs::PackedI8K4Maddubs;
+use super::mxcsr::SUBNORMALS_ARE_ZEROS;
 
 /// The zmm VNNI tiles only out-throughput the ymm 8x8 on AMD and on cores with two 512-bit FMA
 /// ports; elsewhere they are pure tile-padding overhead, so there they must lose every tie to the
@@ -80,13 +81,13 @@ fn pick_mmm(choices: &[KernelChoice], m: Option<usize>, n: Option<usize>) -> &'s
 // AVX-without-FMA f32 tier for pre-Haswell CPUs (Sandy Bridge / Ivy Bridge):
 // same tile geometries as their fma_ siblings but the inner loops use
 // vmulps+vaddps, and add_unicast avoids the avx2-only vgatherdps.
-MMMExternKernel!(x86_64; avx_mmm_f32_8x8 <f32>(8, 8)@(256,4) isa(X86_64Avx));
-MMMExternKernel!(x86_64; avx_mmm_f32_16x5<f32>(16,5)@(256,4) isa(X86_64Avx));
-MMMExternKernel!(x86_64; avx_mmm_f32_16x6<f32>(16,6)@(256,4) isa(X86_64Avx));
-MMMExternKernel!(x86_64; avx_mmm_f32_24x4<f32>(24,4)@(256,4) isa(X86_64Avx));
-MMMExternKernel!(x86_64; avx_mmm_f32_32x3<f32>(32,3)@(256,4) isa(X86_64Avx));
-MMMExternKernel!(x86_64; avx_mmm_f32_40x2<f32>(40,2)@(256,4) isa(X86_64Avx));
-MMMExternKernel!(x86_64; avx_mmm_f32_64x1<f32>(64,1)@(256,4) isa(X86_64Avx));
+MMMExternKernel!(x86_64; avx_mmm_f32_8x8 <f32>(8, 8)@(256,4) isa(X86_64Avx) setup(SUBNORMALS_ARE_ZEROS));
+MMMExternKernel!(x86_64; avx_mmm_f32_16x5<f32>(16,5)@(256,4) isa(X86_64Avx) setup(SUBNORMALS_ARE_ZEROS));
+MMMExternKernel!(x86_64; avx_mmm_f32_16x6<f32>(16,6)@(256,4) isa(X86_64Avx) setup(SUBNORMALS_ARE_ZEROS));
+MMMExternKernel!(x86_64; avx_mmm_f32_24x4<f32>(24,4)@(256,4) isa(X86_64Avx) setup(SUBNORMALS_ARE_ZEROS));
+MMMExternKernel!(x86_64; avx_mmm_f32_32x3<f32>(32,3)@(256,4) isa(X86_64Avx) setup(SUBNORMALS_ARE_ZEROS));
+MMMExternKernel!(x86_64; avx_mmm_f32_40x2<f32>(40,2)@(256,4) isa(X86_64Avx) setup(SUBNORMALS_ARE_ZEROS));
+MMMExternKernel!(x86_64; avx_mmm_f32_64x1<f32>(64,1)@(256,4) isa(X86_64Avx) setup(SUBNORMALS_ARE_ZEROS));
 
 /// The 256-bit fma f32 kernels are not superseded by the avx512 ones, so they cancel the ladder
 /// step between the two and are preferred as peers. Both x86 avx512 cost models score them alongside the
@@ -95,12 +96,12 @@ MMMExternKernel!(x86_64; avx_mmm_f32_64x1<f32>(64,1)@(256,4) isa(X86_64Avx));
 /// packing group, whose 64x3 is the best matrix kernel at small `n`.
 const FMA_F32_PEER: fn() -> isize = || crate::isa::peer_of(Isa::X86_64Fma, Isa::X86_64Avx512f);
 
-MMMExternKernel!(x86_64; fma_mmm_f32_8x8 <f32>(8, 8)@(256,4) isa(X86_64Avx, X86_64Avx2, X86_64Fma) boost(FMA_F32_PEER));
-MMMExternKernel!(x86_64; fma_mmm_f32_16x6<f32>(16,6)@(256,4) isa(X86_64Avx, X86_64Avx2, X86_64Fma) boost(FMA_F32_PEER));
-MMMExternKernel!(x86_64; fma_mmm_f32_16x5<f32>(16,5)@(256,4) isa(X86_64Avx, X86_64Avx2, X86_64Fma) boost(FMA_F32_PEER));
-MMMExternKernel!(x86_64; fma_mmm_f32_24x4<f32>(24,4)@(256,4) isa(X86_64Avx, X86_64Avx2, X86_64Fma) boost(FMA_F32_PEER));
-MMMExternKernel!(x86_64; fma_mmm_f32_40x2<f32>(40,2)@(256,4) isa(X86_64Avx, X86_64Avx2, X86_64Fma) boost(FMA_F32_PEER));
-MMMExternKernel!(x86_64; fma_mmm_f32_64x1<f32>(64,1)@(256,4) isa(X86_64Avx, X86_64Avx2, X86_64Fma) boost(FMA_F32_PEER));
+MMMExternKernel!(x86_64; fma_mmm_f32_8x8 <f32>(8, 8)@(256,4) isa(X86_64Avx, X86_64Avx2, X86_64Fma) boost(FMA_F32_PEER) setup(SUBNORMALS_ARE_ZEROS));
+MMMExternKernel!(x86_64; fma_mmm_f32_16x6<f32>(16,6)@(256,4) isa(X86_64Avx, X86_64Avx2, X86_64Fma) boost(FMA_F32_PEER) setup(SUBNORMALS_ARE_ZEROS));
+MMMExternKernel!(x86_64; fma_mmm_f32_16x5<f32>(16,5)@(256,4) isa(X86_64Avx, X86_64Avx2, X86_64Fma) boost(FMA_F32_PEER) setup(SUBNORMALS_ARE_ZEROS));
+MMMExternKernel!(x86_64; fma_mmm_f32_24x4<f32>(24,4)@(256,4) isa(X86_64Avx, X86_64Avx2, X86_64Fma) boost(FMA_F32_PEER) setup(SUBNORMALS_ARE_ZEROS));
+MMMExternKernel!(x86_64; fma_mmm_f32_40x2<f32>(40,2)@(256,4) isa(X86_64Avx, X86_64Avx2, X86_64Fma) boost(FMA_F32_PEER) setup(SUBNORMALS_ARE_ZEROS));
+MMMExternKernel!(x86_64; fma_mmm_f32_64x1<f32>(64,1)@(256,4) isa(X86_64Avx, X86_64Avx2, X86_64Fma) boost(FMA_F32_PEER) setup(SUBNORMALS_ARE_ZEROS));
 
 pub fn pq40_r32() -> PackedBlockQuantFormat {
     PackedBlockQuantFormat::new(&Q4_0, 32, 16, false)
@@ -139,6 +140,7 @@ MMMExternKernel! { x86_64; fma_mmm_f32_32x1<f32>(32,1)@(256,4) isa(X86_64Avx, X8
 
     boost(FMA_F32_PEER)
     store(f16)
+    setup(SUBNORMALS_ARE_ZEROS)
 }
 MMMExternKernel!(x86_64; fma_mmm_f32_32x3<f32>(32,3)@(256,4) isa(X86_64Avx, X86_64Avx2, X86_64Fma)
  packing[1] = f32f16 => |k| k.with_packing(f32::packing(32).align(256), f16::packing(3));
@@ -147,18 +149,20 @@ MMMExternKernel!(x86_64; fma_mmm_f32_32x3<f32>(32,3)@(256,4) isa(X86_64Avx, X86_
 
  boost(FMA_F32_PEER)
  store(f16)
+    setup(SUBNORMALS_ARE_ZEROS)
 );
 
 MMMExternKernel!(x86_64; avx512_mmm_f32_128x1<f32>(128, 1)@(512,4) isa(X86_64Avx512f)
     packing[1] = f16f32 => |k| k.with_packing(f16::packing(128).align(512), f32::packing(1).align(4));
+    setup(SUBNORMALS_ARE_ZEROS)
 );
-MMMExternKernel!(x86_64; avx512_mmm_f32_16x1 <f32>( 16, 1)@(512,4) isa(X86_64Avx512f));
-MMMExternKernel!(x86_64; avx512_mmm_f32_16x12<f32>( 16,12)@(512,4) isa(X86_64Avx512f));
-MMMExternKernel!(x86_64; avx512_mmm_f32_16x8 <f32>( 16, 8)@(512,4) isa(X86_64Avx512f));
-MMMExternKernel!(x86_64; avx512_mmm_f32_32x6 <f32>( 32, 6)@(512,4) isa(X86_64Avx512f));
-MMMExternKernel!(x86_64; avx512_mmm_f32_32x5 <f32>( 32, 5)@(512,4) isa(X86_64Avx512f));
-MMMExternKernel!(x86_64; avx512_mmm_f32_48x4 <f32>( 48, 4)@(512,4) isa(X86_64Avx512f));
-MMMExternKernel!(x86_64; avx512_mmm_f32_64x3 <f32>( 64, 3)@(512,4) isa(X86_64Avx512f));
+MMMExternKernel!(x86_64; avx512_mmm_f32_16x1 <f32>( 16, 1)@(512,4) isa(X86_64Avx512f) setup(SUBNORMALS_ARE_ZEROS));
+MMMExternKernel!(x86_64; avx512_mmm_f32_16x12<f32>( 16,12)@(512,4) isa(X86_64Avx512f) setup(SUBNORMALS_ARE_ZEROS));
+MMMExternKernel!(x86_64; avx512_mmm_f32_16x8 <f32>( 16, 8)@(512,4) isa(X86_64Avx512f) setup(SUBNORMALS_ARE_ZEROS));
+MMMExternKernel!(x86_64; avx512_mmm_f32_32x6 <f32>( 32, 6)@(512,4) isa(X86_64Avx512f) setup(SUBNORMALS_ARE_ZEROS));
+MMMExternKernel!(x86_64; avx512_mmm_f32_32x5 <f32>( 32, 5)@(512,4) isa(X86_64Avx512f) setup(SUBNORMALS_ARE_ZEROS));
+MMMExternKernel!(x86_64; avx512_mmm_f32_48x4 <f32>( 48, 4)@(512,4) isa(X86_64Avx512f) setup(SUBNORMALS_ARE_ZEROS));
+MMMExternKernel!(x86_64; avx512_mmm_f32_64x3 <f32>( 64, 3)@(512,4) isa(X86_64Avx512f) setup(SUBNORMALS_ARE_ZEROS));
 
 // bf16 x bf16 into f32 accumulators with VDPBF16PS, both operands packed by K pairs. The
 // instruction treats bf16 subnormals as zero and flushes subnormal results: that is the
@@ -170,12 +174,14 @@ MMMExternKernel! { x86_64; avx512bf16_mmm_f32_32x6<f32>(32, 6)@(512,4) isa(X86_6
     packing[1] = bf16bf16 => |k| k.with_packing(PackedHalfPairs::bf16(32), PackedHalfPairs::bf16(6));
     boost(|| crate::isa::NEVER_PREFERRED)
     store(bf16)
+    setup(SUBNORMALS_ARE_ZEROS)
 }
 #[cfg(tract_avx512bf16)]
 MMMExternKernel! { x86_64; avx512bf16_mmm_f32_128x1<f32>(128, 1)@(512,4) isa(X86_64Avx512f, X86_64Avx512Bf16)
     packing[1] = bf16bf16 => |k| k.with_packing(PackedHalfPairs::bf16(128), PackedHalfPairs::bf16(1));
     boost(|| crate::isa::NEVER_PREFERRED)
     store(bf16)
+    setup(SUBNORMALS_ARE_ZEROS)
 }
 
 /// bf16 weights against bf16 activations: the VDPBF16PS GEMV for a single column, the tile
@@ -208,7 +214,7 @@ inventory::submit! {
         preferred: avx512bf16_preferred,
     }
 }
-MMMExternKernel!(x86_64; avx512_mmm_f32_80x2 <f32>( 80, 2)@(512,4) isa(X86_64Avx512f));
+MMMExternKernel!(x86_64; avx512_mmm_f32_80x2 <f32>( 80, 2)@(512,4) isa(X86_64Avx512f) setup(SUBNORMALS_ARE_ZEROS));
 
 // 128-bit VEX i32 sibling of avx2_mmm_i32_8x8 for the avx-without-avx2 tier:
 // same i8i8 widening scheme (i8 products computed in i16 lanes) and the same
@@ -776,6 +782,35 @@ mod tests {
             PackedPackedProblem::frame(&*avx512_mmm_f32_128x1, 1, m, 1, a, b).check()?;
         }
         Ok(())
+    }
+
+    /// A subnormal weight counts as zero in the tiles of a product, for a matrix as for a vector,
+    /// and as itself in what the thread computes next.
+    #[test]
+    fn subnormals_are_zeros_in_products_only() -> TractResult<()> {
+        use crate::frame::mmm::tests::packed_packed::PackedPackedProblem;
+        fn check<K: MatMatMulKer<Acc = f32>>(ker: &K) -> TractResult<()> {
+            if !ker.runnable() {
+                return Ok(());
+            }
+            let (m, k, n) = (ker.mr() + 1, 3, ker.nr());
+            let subnormal = 1e-40f32;
+            let (a, b) = (vec![subnormal; m * k], vec![1e30f32; k * n]);
+            let c = PackedPackedProblem::frame(ker, 0, m, n, a, b).run()?;
+            assert!(
+                c.try_as_plain_ram()?.as_slice::<f32>()?.iter().all(|c| *c == 0.0),
+                "{}",
+                ker.name()
+            );
+            assert!(std::hint::black_box(subnormal) * std::hint::black_box(1e30) > 0.0);
+            Ok(())
+        }
+        check(&*avx_mmm_f32_16x6)?;
+        check(&*avx_mmm_f32_64x1)?;
+        check(&*fma_mmm_f32_16x6)?;
+        check(&*fma_mmm_f32_64x1)?;
+        check(&*avx512_mmm_f32_16x12)?;
+        check(&*avx512_mmm_f32_128x1)
     }
 
     /// The largest products two i8 can make, summed over k: the pairwise i16 products must neither

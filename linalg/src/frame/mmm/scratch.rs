@@ -475,6 +475,8 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
         // tile. Single-threaded callers should prefer `run_in_tls_scope`+
         // `run_one_tile` to amortise the TLS borrow + sync over many tiles.
         unsafe {
+            let _loaded =
+                ker.thread_setup().map(|setup| super::kernel::LoadedThreadSetup::new(setup));
             self.run_in_tls_scope(|this, tls| this.run_one_tile(ker, specs, tls, down, right))
         }
     }

@@ -101,29 +101,29 @@ pub trait MatMatMulKer: Clone + Debug + Send + Sync + 'static {
     }
 }
 
-/// State of the thread, such as a configuration of AMX tiles, that a kernel sets up for each tile
-/// when it does not find it.
+/// State of the thread that costs about as much as a tile to set up, such as a configuration of AMX
+/// tiles or the floating-point mode.
 #[derive(Clone, Copy, Debug)]
 pub struct ThreadSetup {
-    /// Safe to call where the kernel is runnable, as is `release`.
-    pub load: unsafe fn(),
-    pub release: unsafe fn(),
+    /// Returns what `release` needs to restore the thread. Safe to call where the kernel is
+    /// runnable, as is `release`.
+    pub load: unsafe fn() -> u32,
+    pub release: unsafe fn(u32),
 }
 
 /// A [`ThreadSetup`] loaded on the current thread, released when dropped.
-pub(super) struct LoadedThreadSetup(ThreadSetup);
+pub(super) struct LoadedThreadSetup(ThreadSetup, u32);
 
 impl LoadedThreadSetup {
     /// The kernel that declares `setup` must be runnable.
     pub(super) unsafe fn new(setup: ThreadSetup) -> Self {
-        unsafe { (setup.load)() };
-        LoadedThreadSetup(setup)
+        LoadedThreadSetup(setup, unsafe { (setup.load)() })
     }
 }
 
 impl Drop for LoadedThreadSetup {
     fn drop(&mut self) {
-        unsafe { (self.0.release)() }
+        unsafe { (self.0.release)(self.1) }
     }
 }
 
