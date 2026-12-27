@@ -1338,6 +1338,38 @@ pub fn without_unit_axes<S: RawData>(
     operand
 }
 
+/// Computes `c` from `a` and `b` when one of them has a single element, which stands for all, and
+/// the other the shape of `c`. Returns whether they do.
+pub fn eval_with_one_element<T: Datum>(
+    c: &mut Tensor,
+    a: &Tensor,
+    b: &Tensor,
+    cab: impl Fn(&mut T, &T, &T) + Sync + Send,
+) -> TractResult<bool> {
+    let one_a = a.len() == 1 && b.shape() == c.shape();
+    let one_b = b.len() == 1 && a.shape() == c.shape();
+    if !one_a && !one_b {
+        return Ok(false);
+    }
+    let a = a.try_as_plain_ram()?;
+    let a = a.as_slice::<T>()?;
+    let b = b.try_as_plain_ram()?;
+    let b = b.as_slice::<T>()?;
+    let mut c = c.try_as_plain_ram_mut()?;
+    let c = c.as_slice_mut::<T>()?;
+    let len = c.len();
+    tract_linalg::multithread::par_chunks_mut(c, 1, len, |first, c| {
+        let range = first..first + c.len();
+        if one_a {
+            c.iter_mut().zip(&b[range]).for_each(|(c, b)| cab(c, &a[0], b));
+        } else {
+            c.iter_mut().zip(&a[range]).for_each(|(c, a)| cab(c, a, &b[0]));
+        }
+        Ok(())
+    })?;
+    Ok(true)
+}
+
 #[macro_export]
 macro_rules! bin_to_super_type {
     ($func:ident, $Op:ident,
@@ -1422,6 +1454,9 @@ macro_rules! bin_to_super_type {
                     }
                     $(
                         $(if c.datum_type() == $typ::datum_type() {
+                            if $crate::ops::binary::eval_with_one_element::<$typ>(c, a, b, $cab)? {
+                                return Ok(())
+                            }
                             let a = a.to_plain_array_view::<$typ>()?;
                             let b = b.to_plain_array_view::<$typ>()?;
                             let shape: TVec<usize> = c.shape().into();
@@ -1513,6 +1548,20 @@ macro_rules! bin_to_super_type {
                 $(
                     $(if b.datum_type() == $typ::datum_type() {
                         let cab: fn(&mut $typ, &$typ, &$typ) -> () = $cab;
+                        if b.len() == 1 {
+                            let b_plain = b.try_as_plain_ram()?;
+                            let b = &b_plain.as_slice::<$typ>()?[0];
+                            let mut a_plain = a.try_as_plain_ram_mut()?;
+                            let a_slice = a_plain.as_slice_mut::<$typ>()?;
+                            let len = a_slice.len();
+                            tract_linalg::multithread::par_chunks_mut(a_slice, 1, len, |_, a_chunk| {
+                                for a in a_chunk {
+                                    cab(a, &a.clone(), b);
+                                }
+                                Ok(())
+                            })?;
+                            return Ok(())
+                        }
                         let b = b.to_plain_array_view::<$typ>()?;
                         let shape: TVec<usize> = a.shape().into();
                         let mut a_plain = a.try_as_plain_ram_mut()?;
@@ -1789,13 +1838,14 @@ mod tests {
             let len = shape.iter().product::<usize>() as i32;
             Tensor::from_shape(shape, &(0..len).map(|i| i * seed + 1).collect::<Vec<_>>())
         };
-        let shapes: [(&[usize], &[usize]); 6] = [
+        let shapes: [(&[usize], &[usize]); 7] = [
             (&[1, 3, 5, 1], &[1, 1, 1, 1]),
             (&[1, 1, 1, 1], &[1, 3, 5, 1]),
             (&[2, 1, 5, 1], &[1, 3, 1, 1]),
             (&[2, 1, 5, 4], &[1, 1, 5, 1]),
             (&[1, 1], &[1, 1]),
             (&[1, 3, 0, 1], &[1, 3, 1, 1]),
+            (&[1, 1, 1, 1], &[1, 3, 0, 1]),
         ];
         for (a_shape, b_shape) in shapes {
             let (a, b) = (input(a_shape, 7)?, input(b_shape, 5)?);
