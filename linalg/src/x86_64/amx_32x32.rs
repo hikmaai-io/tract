@@ -111,13 +111,11 @@ impl QuantizedTile<'_> {
         unsafe {
             let mut quarters = MaybeUninit::<Quarters>::uninit();
             product(self.k, self.a, self.b, self.packing, quarters.as_mut_ptr());
-            let quarters = quarters.as_ptr() as *const i32;
+            let quarters = quarters.as_mut_ptr() as *mut [__m512i; HALF];
             for (m, n, live) in Live::of(self.packing).quarters() {
-                let quarter = quarters.add((m * 2 + n) * HALF);
-                let mut tile: [__m512i; HALF] =
-                    std::array::from_fn(|row| _mm512_load_si512(quarter.add(row * HALF) as _));
-                self.correct(&mut tile, m, n);
-                self.store(&mut tile, m, n, live);
+                let quarter = &mut *quarters.add((m * 2 + n) / HALF);
+                self.correct(quarter, m, n);
+                self.store(quarter, m, n, live);
             }
         }
     }
