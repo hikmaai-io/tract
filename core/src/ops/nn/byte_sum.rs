@@ -36,7 +36,7 @@ impl OptByteSum {
         .map(Some)
     }
 
-    fn sum<T: Datum + Copy + AsPrimitive<i32>>(&self, input: &Tensor) -> TractResult<Tensor> {
+    fn sum<T: Datum + Copy + AsPrimitive<i16>>(&self, input: &Tensor) -> TractResult<Tensor> {
         let (first, last) = (self.axes[0], self.axes[self.axes.len() - 1]);
         let mut shape: TVec<usize> = input.shape().into();
         let k: usize = shape[first..=last].iter().product();
@@ -73,14 +73,32 @@ impl OptByteSum {
             |first, output| {
                 let blocks = input[first * k * inner..].chunks_exact(k * inner);
                 for (sums, block) in output.chunks_exact_mut(inner).zip(blocks) {
-                    for row in block.chunks_exact(inner) {
-                        sums.iter_mut().zip(row).for_each(|(sum, v)| *sum += v.as_());
-                    }
+                    add_columns(sums, block);
                 }
                 Ok(())
             },
         )?;
         Ok(output)
+    }
+}
+
+/// Adds to `sums` the columns of `block`, whose rows have as many values.
+fn add_columns<T: Copy + AsPrimitive<i16>>(sums: &mut [i32], block: &[T]) {
+    const LANES: usize = 16;
+    // An i16 holds the sum of 128 values of 8 bits.
+    for rows in block.chunks(128 * sums.len()) {
+        let columns = sums.len();
+        for (strip, sums) in sums.chunks_mut(LANES).enumerate() {
+            let mut lanes = [0i16; LANES];
+            for row in (strip * LANES..rows.len()).step_by(columns) {
+                // The lanes past the last column add up values of the next row, that no one reads.
+                match rows[row..].first_chunk::<LANES>() {
+                    Some(row) => lanes.iter_mut().zip(row).for_each(|(sum, v)| *sum += v.as_()),
+                    None => lanes.iter_mut().zip(&rows[row..]).for_each(|(sum, v)| *sum += v.as_()),
+                }
+            }
+            sums.iter_mut().zip(lanes).for_each(|(sum, lane)| *sum += lane as i32);
+        }
     }
 }
 
@@ -136,7 +154,9 @@ mod tests {
         let bytes: Vec<u8> = (0..len).map(|i| if i % 3 == 0 { 255 } else { i as u8 }).collect();
         let unsigned = Tensor::from_shape(&shape, &bytes)?;
         let signed: Vec<i8> = bytes.iter().map(|b| *b as i8).collect();
-        for input in [unsigned, Tensor::from_shape(&shape, &signed)?] {
+        let highest = Tensor::from_shape(&shape, &vec![u8::MAX; len])?;
+        let lowest = Tensor::from_shape(&shape, &vec![i8::MIN; len])?;
+        for input in [unsigned, Tensor::from_shape(&shape, &signed)?, highest, lowest] {
             for axes in [&[3][..], &[2], &[0], &[1, 2], &[2, 3], &[0, 1, 2, 3]] {
                 let mut model = TypedModel::default();
                 let source = model.add_source("x", input.datum_type().fact(shape))?;
