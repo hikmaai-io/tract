@@ -93,6 +93,8 @@ pub struct ScratchSpaceImpl<TI: LADatum> {
     /// One eager product plus one store: their per-tile specs are written directly.
     simple: Option<SimpleTile>,
     border_direct: bool,
+    /// The tiles of the last columns that have all their rows store straight into C.
+    last_columns_direct: bool,
 }
 
 /// Bytes a kernel reads for a panel of each operand of a product.
@@ -234,7 +236,10 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
         self.extracts_a = false;
         self.simple = None;
         self.border_direct = false;
+        self.last_columns_direct = false;
         let mut seen_matmul = false;
+        // Whether there are products, which tell their kernel the live columns, and all tell `n`.
+        let mut told_columns = None;
         let mut offset = 0;
         let mut align = std::mem::size_of::<*const ()>();
         fn ld(spec: usize, uspec: usize, loc: usize) -> LocDependent {
@@ -370,6 +375,7 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
                         }),
                         _ => None,
                     };
+                    told_columns = Some(told_columns.unwrap_or(true) && b.mn() == n);
                     let mut ld = ld(ix, self.ker_specs.len(), offset);
                     // B may have more columns than the product, and its panel be laid out for them.
                     let last_panel = b.mn() - self.valid_right_tiles * ker.nr();
@@ -430,6 +436,7 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
         }
 
         self.border_direct = partial_m_direct(ker, specs, self.remnant_down, ker.nr());
+        self.last_columns_direct = ker.stores_live_columns() && told_columns == Some(true);
         self.generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
@@ -640,10 +647,12 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
             // is set only together with a direct store, so the scratch copy
             // is skipped for the same tile. Every other kernel and every
             // short-N or non-contiguous store stays on the scratch path.
-            let direct = self.border_direct
+            let direct_rows = self.border_direct
                 && down >= self.valid_down_tiles
                 && right < self.valid_right_tiles;
-            let live_rows = if direct { m_remnant << 8 } else { 0 };
+            let live_rows = if direct_rows { m_remnant << 8 } else { 0 };
+            let direct_columns = self.last_columns_direct && down < self.valid_down_tiles;
+            let direct = direct_rows || direct_columns;
             for LocDependent {
                 spec,
                 ker_spec: uspec,

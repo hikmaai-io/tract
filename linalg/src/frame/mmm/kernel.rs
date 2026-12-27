@@ -81,6 +81,12 @@ pub trait MatMatMulKer: Clone + Debug + Send + Sync + 'static {
         false
     }
 
+    /// Whether the kernel, told of its live columns, stores no other: the tiles of the last columns
+    /// then go straight to the output. Implies [`Self::reads_live_columns`].
+    fn stores_live_columns(&self) -> bool {
+        false
+    }
+
     /// What a walk over the tiles of a product may set up once on its thread, rather than the
     /// kernel at each tile.
     fn thread_setup(&self) -> Option<ThreadSetup> {
@@ -138,6 +144,7 @@ pub struct DynKernel<const MR: usize, const NR: usize, Acc: LADatum> {
     pub can_fuse: fn(&FusedSpec) -> bool,
     pub row_major_store: bool,
     pub reads_live_columns: bool,
+    pub stores_live_columns: bool,
     pub thread_setup: Option<ThreadSetup>,
 }
 
@@ -161,6 +168,7 @@ impl<const MR: usize, const NR: usize, Acc: LADatum> DynKernel<MR, NR, Acc> {
             can_fuse: |_| true,
             row_major_store: false,
             reads_live_columns: false,
+            stores_live_columns: false,
             thread_setup: None,
         };
         kernel.with_packing(packing_a, packing_b)
@@ -211,6 +219,11 @@ impl<const MR: usize, const NR: usize, Acc: LADatum> DynKernel<MR, NR, Acc> {
     /// Declares [`MatMatMulKer::reads_live_columns`].
     pub fn with_live_columns(self) -> Self {
         Self { reads_live_columns: true, ..self }
+    }
+
+    /// Declares [`MatMatMulKer::stores_live_columns`], and that it reads them.
+    pub fn with_live_columns_store(self) -> Self {
+        Self { reads_live_columns: true, stores_live_columns: true, ..self }
     }
 
     /// Declares [`MatMatMulKer::thread_setup`].
@@ -286,6 +299,10 @@ impl<const MR: usize, const NR: usize, Acc: LADatum> MatMatMulKer for DynKernel<
 
     fn reads_live_columns(&self) -> bool {
         self.reads_live_columns
+    }
+
+    fn stores_live_columns(&self) -> bool {
+        self.stores_live_columns
     }
 
     fn thread_setup(&self) -> Option<ThreadSetup> {

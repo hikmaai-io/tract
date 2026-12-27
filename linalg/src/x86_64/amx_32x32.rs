@@ -1,6 +1,7 @@
 //! The 32x32 int8 AMX kernel. Its accumulators are more than the vector registers hold: the product
 //! goes to memory from four tiles, and the 16x16 kernel computes the other steps on each quarter.
 
+use std::arch::x86_64::*;
 use std::mem::MaybeUninit;
 
 use tract_data::internal::tract_smallvec::SmallVec;
@@ -17,21 +18,191 @@ const HALF: usize = 16;
 
 /// The product of a 32x32 tile: rows 0 to 16 by columns 0 to 16, by columns 16 to 32, then rows 16
 /// to 32 alike, each quarter row-major.
+#[repr(C)]
+struct Quarters([Quarter; 4]);
+
 #[repr(C, align(64))]
-struct Quarters([[[i32; HALF]; HALF]; 4]);
+struct Quarter([[i32; HALF]; HALF]);
+
+/// A product of int8, corrected by terms of the rows and of the columns and stored as i32: the steps
+/// of a quantized product, short enough for the calls to another kernel to outweigh them.
+struct QuantizedTile<'a> {
+    k: usize,
+    a: *const u8,
+    b: *const u8,
+    live_columns: usize,
+    corrections: &'a [FusedKerSpec<i32>],
+    store: OutputStoreKer,
+}
+
+impl QuantizedTile<'_> {
+    /// `ops` ends with `Done`.
+    unsafe fn of(mut ops: *const FusedKerSpec<i32>) -> Option<Self> {
+        use FusedKerSpec::*;
+        unsafe {
+            while *ops == Clear {
+                ops = ops.add(1);
+            }
+            let AddMatMul { k, pa: a, pb: b, packing } = *ops else { return None };
+            let first = ops.add(1);
+            let mut len = 0;
+            while let PerRowAdd(_)
+            | PerRowSubF(_)
+            | PerColAdd(_)
+            | PerColSubF(_)
+            | AddRowColProducts(..) = *first.add(len)
+            {
+                len += 1;
+            }
+            let (Store(store), Done) = (*first.add(len), *first.add(len + 1)) else { return None };
+            let contiguous = store.row_byte_stride == 4 || store.col_byte_stride == 4;
+            (packing & 0xff == 1 && k > 0 && store.item_size == 4 && contiguous).then(|| {
+                QuantizedTile {
+                    k,
+                    a,
+                    b,
+                    live_columns: (packing >> 16) & 0xff,
+                    corrections: std::slice::from_raw_parts(first, len),
+                    store,
+                }
+            })
+        }
+    }
+
+    #[target_feature(enable = "avx512f")]
+    unsafe fn run(&self) {
+        unsafe {
+            let mut quarters = MaybeUninit::<Quarters>::uninit();
+            product(self.k, self.a, self.b, self.live_columns, quarters.as_mut_ptr());
+            let quarters = quarters.as_ptr() as *const i32;
+            let columns = if self.live_columns == 0 { 2 * HALF } else { self.live_columns };
+            for (m, n) in [(0, 0), (0, HALF), (HALF, 0), (HALF, HALF)] {
+                if n < columns {
+                    let quarter = quarters.add((m * 2 + n) * HALF);
+                    let mut tile: [__m512i; HALF] =
+                        std::array::from_fn(|row| _mm512_load_si512(quarter.add(row * HALF) as _));
+                    self.correct(&mut tile, m, n);
+                    self.store(&mut tile, m, n, HALF.min(columns - n));
+                }
+            }
+        }
+    }
+
+    /// Corrects the quarter that starts at row `m` and column `n`.
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    unsafe fn correct(&self, tile: &mut [__m512i; HALF], m: usize, n: usize) {
+        use FusedKerSpec::*;
+        unsafe {
+            let of_row = |v: *const i32, row| _mm512_set1_epi32(*v.add(m + row));
+            let of_columns = |v: *const i32| _mm512_loadu_si512(v.add(n) as _);
+            for op in self.corrections {
+                match *op {
+                    PerRowAdd(v) => {
+                        for (row, tile) in tile.iter_mut().enumerate() {
+                            *tile = _mm512_add_epi32(*tile, of_row(v, row));
+                        }
+                    }
+                    PerRowSubF(v) => {
+                        for (row, tile) in tile.iter_mut().enumerate() {
+                            *tile = _mm512_sub_epi32(*tile, of_row(v, row));
+                        }
+                    }
+                    PerColAdd(v) => {
+                        let v = of_columns(v);
+                        tile.iter_mut().for_each(|tile| *tile = _mm512_add_epi32(*tile, v));
+                    }
+                    PerColSubF(v) => {
+                        let v = of_columns(v);
+                        tile.iter_mut().for_each(|tile| *tile = _mm512_sub_epi32(*tile, v));
+                    }
+                    AddRowColProducts(rows, columns) => {
+                        let columns = of_columns(columns);
+                        for (row, tile) in tile.iter_mut().enumerate() {
+                            let product = _mm512_mullo_epi32(of_row(rows, row), columns);
+                            *tile = _mm512_add_epi32(*tile, product);
+                        }
+                    }
+                    _ => unreachable!("not a correction: {op:?}"),
+                }
+            }
+        }
+    }
+
+    /// Stores the first `live` columns of the quarter that starts at row `m` and column `n`.
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    unsafe fn store(&self, tile: &mut [__m512i; HALF], m: usize, n: usize, live: usize) {
+        unsafe {
+            let OutputStoreKer { ptr, row_byte_stride, col_byte_stride, .. } = self.store;
+            let ptr = ptr.offset(m as isize * row_byte_stride).offset(n as isize * col_byte_stride);
+            if col_byte_stride == 4 {
+                let live = 0xffff >> (HALF - live);
+                for (row, values) in tile.iter().enumerate() {
+                    let ptr = ptr.offset(row as isize * row_byte_stride);
+                    _mm512_mask_storeu_epi32(ptr as _, live, *values);
+                }
+            } else {
+                transpose(tile);
+                for (column, values) in tile.iter().take(live).enumerate() {
+                    _mm512_storeu_si512(
+                        ptr.offset(column as isize * col_byte_stride) as _,
+                        *values,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+#[target_feature(enable = "avx512f")]
+fn transpose(rows: &mut [__m512i; HALF]) {
+    let mut other = [_mm512_setzero_si512(); HALF];
+    for i in 0..HALF / 2 {
+        other[2 * i] = _mm512_unpacklo_epi32(rows[2 * i], rows[2 * i + 1]);
+        other[2 * i + 1] = _mm512_unpackhi_epi32(rows[2 * i], rows[2 * i + 1]);
+    }
+    // `rows[4 * i + j]`: in each lane of four columns the j-th, of the rows 4i to 4i + 3.
+    for i in 0..HALF / 4 {
+        let [a, b, c, d] = [other[4 * i], other[4 * i + 1], other[4 * i + 2], other[4 * i + 3]];
+        rows[4 * i] = _mm512_unpacklo_epi64(a, c);
+        rows[4 * i + 1] = _mm512_unpackhi_epi64(a, c);
+        rows[4 * i + 2] = _mm512_unpacklo_epi64(b, d);
+        rows[4 * i + 3] = _mm512_unpackhi_epi64(b, d);
+    }
+    for j in 0..HALF / 4 {
+        let [a, b, c, d] = [rows[j], rows[4 + j], rows[8 + j], rows[12 + j]];
+        other[j] = _mm512_shuffle_i32x4::<0x88>(a, b);
+        other[4 + j] = _mm512_shuffle_i32x4::<0xdd>(a, b);
+        other[8 + j] = _mm512_shuffle_i32x4::<0x88>(c, d);
+        other[12 + j] = _mm512_shuffle_i32x4::<0xdd>(c, d);
+    }
+    for j in 0..HALF / 4 {
+        rows[j] = _mm512_shuffle_i32x4::<0x88>(other[j], other[8 + j]);
+        rows[4 + j] = _mm512_shuffle_i32x4::<0x88>(other[4 + j], other[12 + j]);
+        rows[8 + j] = _mm512_shuffle_i32x4::<0xdd>(other[j], other[8 + j]);
+        rows[12 + j] = _mm512_shuffle_i32x4::<0xdd>(other[4 + j], other[12 + j]);
+    }
+}
+
+unsafe fn product(k: usize, a: *const u8, b: *const u8, live_columns: usize, to: *mut Quarters) {
+    let chunks = k.div_ceil(64);
+    unsafe { avx512amx_product_i32_32x32(a, b, chunks, chunks * 64 * HALF, live_columns, to as _) }
+}
 
 /// # Safety
 ///
 /// `ops` ends with `Done` and points to valid operands for a 32x32 tile, on a core with AMX int8.
 pub unsafe fn kernel(ops: *const FusedKerSpec<i32>) -> isize {
     unsafe {
+        if let Some(tile) = QuantizedTile::of(ops) {
+            tile.run();
+            return 0;
+        }
         by_quarters(
             ops,
-            |k, a, b, live_columns, quarters| {
-                let chunks = k.div_ceil(64);
-                let block = chunks * 64 * HALF;
-                avx512amx_product_i32_32x32(a, b, chunks, block, live_columns, quarters as _)
-            },
+            |k, a, b, live_columns, quarters| product(k, a, b, live_columns, quarters),
             |ops| avx512amx_mmm_i32_16x16(ops),
         )
     }
@@ -49,7 +220,7 @@ unsafe fn by_quarters(
         let mut first = MaybeUninit::<Quarters>::uninit();
         let mut others: Vec<Box<MaybeUninit<Quarters>>> = vec![];
         let mut products = 0;
-        let mut columns = 2;
+        let mut columns = 2 * HALF;
         let mut len = 0;
         while *ops.add(len) != Done {
             if let AddMatMul { k, pa, pb, packing } = *ops.add(len) {
@@ -62,9 +233,9 @@ unsafe fn by_quarters(
                 products += 1;
                 let live_columns = (packing >> 16) & 0xff;
                 debug_assert!(live_columns <= 2 * HALF);
-                let live_quarters = if live_columns == 0 { 2 } else { live_columns.div_ceil(HALF) };
-                debug_assert!(products == 1 || live_quarters == columns);
-                columns = live_quarters;
+                if live_columns > 0 {
+                    columns = columns.min(live_columns);
+                }
                 if packing & 0xff == 0 || k == 0 {
                     i32_product(k, pa as _, pb as _, quarters);
                 } else {
@@ -75,8 +246,10 @@ unsafe fn by_quarters(
         }
         let ops = std::slice::from_raw_parts(ops, len);
         for row in 0..2 {
-            for column in 0..columns {
+            for column in 0..columns.div_ceil(HALF) {
                 let (m, n) = (row * HALF, column * HALF);
+                let live = HALF.min(columns - n);
+                let mut stored = MaybeUninit::<Quarter>::uninit();
                 let corner = |store: OutputStoreKer| OutputStoreKer {
                     ptr: store
                         .ptr
@@ -121,6 +294,12 @@ unsafe fn by_quarters(
                             AddRowColProducts(rows.add(m), cols.add(n))
                         }
                         AddUnicast(store) => AddUnicast(corner(store)),
+                        Store(store) if live < HALF => Store(OutputStoreKer {
+                            ptr: stored.as_mut_ptr() as _,
+                            row_byte_stride: 64,
+                            col_byte_stride: 4,
+                            ..store
+                        }),
                         Store(store) => Store(corner(store)),
                         Done
                         | Clear
@@ -141,6 +320,18 @@ unsafe fn by_quarters(
                 if error != 0 {
                     return error;
                 }
+                if let Some(Store(store)) = ops.last()
+                    && live < HALF
+                {
+                    let OutputStoreKer { ptr, row_byte_stride, col_byte_stride, item_size } =
+                        corner(*store);
+                    for (m, n) in (0..HALF).flat_map(|m| (0..live).map(move |n| (m, n))) {
+                        let from = (stored.as_ptr() as *const u8).add(m * 64 + n * 4);
+                        ptr.offset(m as isize * row_byte_stride)
+                            .offset(n as isize * col_byte_stride)
+                            .copy_from_nonoverlapping(from, item_size);
+                    }
+                }
             }
         }
         0
@@ -156,7 +347,7 @@ unsafe fn i32_product(k: usize, a: *const i32, b: *const i32, quarters: *mut Qua
             for m in 0..2 * HALF {
                 let a = *a.add(ik * 2 * HALF + m);
                 for n in 0..2 * HALF {
-                    let c = &mut quarters[m / HALF * 2 + n / HALF][m % HALF][n % HALF];
+                    let c = &mut quarters[m / HALF * 2 + n / HALF].0[m % HALF][n % HALF];
                     *c = c.wrapping_add(a.wrapping_mul(*b.add(ik * 2 * HALF + n)));
                 }
             }
