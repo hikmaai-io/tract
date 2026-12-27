@@ -65,15 +65,15 @@ struct Bucket {
 /// A size class and alignment: `size` is the request rounded up to four classes
 /// per doubling (at least 16 bytes), `ix` its bucket index.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Slot {
-    size: usize,
-    ix: usize,
+pub(crate) struct Slot {
+    pub(crate) size: usize,
+    pub(crate) ix: usize,
 }
 
 impl Slot {
     /// The slot of `layout`, or None when its alignment is over [`MAX_ALIGN`].
     #[inline]
-    fn of(layout: Layout) -> Option<Slot> {
+    pub(crate) fn of(layout: Layout) -> Option<Slot> {
         if layout.align() > MAX_ALIGN {
             return None;
         }
@@ -87,7 +87,7 @@ impl Slot {
         })
     }
 
-    fn layout(ix: usize) -> Layout {
+    pub(crate) fn layout(ix: usize) -> Layout {
         let (class, align) = (ix / ALIGNS, 1 << (ix % ALIGNS));
         let size = (class % 4 + 5) << (class / 4);
         unsafe { Layout::from_size_align_unchecked(size, align) }

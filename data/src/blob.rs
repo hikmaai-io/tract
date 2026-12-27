@@ -1,6 +1,6 @@
 use num_traits::Zero;
 
-use crate::buffer_cache;
+use crate::buffer_cache::{self, Slot};
 use crate::{TractError, TractResult};
 use std::alloc::*;
 use std::collections::VecDeque;
@@ -14,72 +14,91 @@ crate::declare_knob!(
     global TRACT_BLOB_CACHE_BYTES,
     usize,
     0,
-    "Bytes of freed large tensor buffers kept for reuse by a later allocation of the same layout, sparing the page faults of fresh memory on every run at the cost of keeping that memory resident; 0, the default, frees them at once."
+    "Bytes of freed tensor buffers of 32 KiB and more kept, for all threads, for later allocations of the same size class, four classes per doubling, sparing the page faults of fresh memory on every run at the cost of keeping that memory resident; 0, the default, frees them at once."
 );
 
-/// The smallest buffer kept by the freed-buffer cache: below it the allocator recycles memory
-/// without returning it to the system.
-const MIN_CACHED_BLOB_BYTES: usize = 256 << 10;
+/// The smallest size class the freed-buffer cache keeps, the first one over the default reach of the
+/// thread's [`buffer_cache`].
+const MIN_CACHED_BLOB_BYTES: usize = 32 << 10;
 
+/// Freed blocks in the buckets of [`Slot`], the last freed on top, each with its rank among all the
+/// blocks freed.
 struct FreeBlocks {
-    blocks: VecDeque<(Layout, usize)>,
+    buckets: Vec<VecDeque<(usize, u64)>>,
     bytes: usize,
+    freed: u64,
 }
 
-static FREE_BLOCKS: Mutex<FreeBlocks> =
-    Mutex::new(FreeBlocks { blocks: VecDeque::new(), bytes: 0 });
+static FREE_BLOCKS: Mutex<FreeBlocks> = Mutex::new(FreeBlocks::new());
 
-fn take_cached(layout: Layout) -> Option<*mut u8> {
-    if layout.size() < MIN_CACHED_BLOB_BYTES || TRACT_BLOB_CACHE_BYTES.get() == 0 {
+impl FreeBlocks {
+    const fn new() -> FreeBlocks {
+        FreeBlocks { buckets: Vec::new(), bytes: 0, freed: 0 }
+    }
+
+    /// The address of the last block freed among those of `slot`.
+    fn take(&mut self, slot: Slot) -> Option<usize> {
+        let (address, _) = self.buckets.get_mut(slot.ix)?.pop_back()?;
+        self.bytes -= slot.size;
+        Some(address)
+    }
+
+    /// Keeps the block of `slot` at `address`, and takes out the first freed while there are more
+    /// than `cap` bytes.
+    fn put(&mut self, slot: Slot, address: usize, cap: usize) -> Vec<(usize, Layout)> {
+        if self.buckets.len() <= slot.ix {
+            self.buckets.resize_with(slot.ix + 1, VecDeque::new);
+        }
+        self.buckets[slot.ix].push_back((address, self.freed));
+        self.freed += 1;
+        self.bytes += slot.size;
+        let mut evicted = vec![];
+        while self.bytes > cap {
+            let buckets = self.buckets.iter().enumerate();
+            let first_freed = buckets.filter_map(|(ix, bucket)| Some((bucket.front()?.1, ix)));
+            let Some((_, ix)) = first_freed.min() else { break };
+            let Some((address, _)) = self.buckets[ix].pop_front() else { break };
+            let layout = Slot::layout(ix);
+            self.bytes -= layout.size();
+            evicted.push((address, layout));
+        }
+        evicted
+    }
+}
+
+/// The slot of a buffer that the freed-buffer cache serves.
+fn cached_slot(layout: Layout) -> Option<Slot> {
+    if TRACT_BLOB_CACHE_BYTES.get() == 0 {
         return None;
     }
-    let mut free = FREE_BLOCKS.lock().ok()?;
-    let ix = free.blocks.iter().rposition(|(l, _)| *l == layout)?;
-    let (_, addr) = free.blocks.remove(ix)?;
-    free.bytes -= layout.size();
-    Some(addr as *mut u8)
+    Slot::of(layout).filter(|slot| slot.size >= MIN_CACHED_BLOB_BYTES)
 }
 
-/// A block for `layout` and its size: a kept large buffer of the same layout if there is one,
-/// else one from the thread's [`buffer_cache`].
+/// A block for `layout` and its size: a large one of its size class, kept or new, if the
+/// freed-buffer cache is on, else one from the thread's [`buffer_cache`].
 unsafe fn allocate_block(layout: Layout) -> (*mut u8, usize) {
-    match take_cached(layout) {
-        Some(data) => (data, layout.size()),
-        None => unsafe { buffer_cache::allocate(layout) },
-    }
+    let Some(slot) = cached_slot(layout) else {
+        return unsafe { buffer_cache::allocate(layout) };
+    };
+    let kept = FREE_BLOCKS.lock().ok().and_then(|mut free| free.take(slot));
+    let data = kept.map(|address| address as *mut u8);
+    (data.unwrap_or_else(|| unsafe { alloc(Slot::layout(slot.ix)) }), slot.size)
 }
 
 /// Gives a block back: large ones to the freed-buffer cache, the rest to the thread's
-/// [`buffer_cache`].
+/// [`buffer_cache`], as well as those allocated at another size than their class's, before the
+/// freed-buffer cache was on.
 unsafe fn free_block(data: NonNull<u8>, layout: Layout) {
-    if layout.size() < MIN_CACHED_BLOB_BYTES {
-        unsafe { buffer_cache::release(data, layout) }
-    } else {
-        unsafe { release(data.as_ptr(), layout) }
-    }
-}
-
-/// Keeps `data` for reuse, or frees it, along with the oldest kept buffers past the cache size.
-unsafe fn release(data: *mut u8, layout: Layout) {
-    let cap = if layout.size() < MIN_CACHED_BLOB_BYTES { 0 } else { TRACT_BLOB_CACHE_BYTES.get() };
-    if layout.size() > cap {
-        unsafe { dealloc(data, layout) };
-        return;
-    }
-    let mut evicted = vec![];
-    if let Ok(mut free) = FREE_BLOCKS.lock() {
-        free.blocks.push_back((layout, data as usize));
-        free.bytes += layout.size();
-        while free.bytes > cap {
-            let Some(oldest) = free.blocks.pop_front() else { break };
-            free.bytes -= oldest.0.size();
-            evicted.push(oldest);
-        }
-    } else {
-        evicted.push((layout, data as usize));
-    }
-    for (layout, addr) in evicted {
-        unsafe { dealloc(addr as *mut u8, layout) };
+    let Some(slot) = cached_slot(layout).filter(|slot| slot.size == layout.size()) else {
+        return unsafe { buffer_cache::release(data, layout) };
+    };
+    let address = data.as_ptr() as usize;
+    let evicted = match FREE_BLOCKS.lock() {
+        Ok(mut free) => free.put(slot, address, TRACT_BLOB_CACHE_BYTES.get()),
+        Err(_) => vec![(address, layout)],
+    };
+    for (address, layout) in evicted {
+        unsafe { dealloc(address as *mut u8, layout) };
     }
 }
 
@@ -253,3 +272,47 @@ impl TryFrom<&[u8]> for Blob {
 
 unsafe impl Send for Blob {}
 unsafe impl Sync for Blob {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn slot(size: usize) -> Slot {
+        Slot::of(Layout::from_size_align(size, 64).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn last_freed_block_of_the_size_class_is_the_first_reused() {
+        let mut free = FreeBlocks::new();
+        assert!(free.put(slot(40_000), 1, 1 << 20).is_empty());
+        assert!(free.put(slot(40_960), 2, 1 << 20).is_empty());
+        assert!(free.put(slot(41_000), 3, 1 << 20).is_empty());
+        assert_eq!(free.take(slot(39_000)), Some(2));
+        assert_eq!(free.take(slot(39_000)), Some(1));
+        assert_eq!(free.take(slot(39_000)), None);
+        assert_eq!(free.take(slot(32_768)), None);
+        assert_eq!(free.bytes, 49_152);
+    }
+
+    #[test]
+    fn first_freed_blocks_go_when_the_cache_is_over_its_cap() {
+        let mut free = FreeBlocks::new();
+        let cap = 40_960 + 65_536;
+        assert!(free.put(slot(65_536), 1, cap).is_empty());
+        assert!(free.put(slot(40_960), 2, cap).is_empty());
+        let evicted = free.put(slot(32_768), 3, cap);
+        assert_eq!(evicted, [(1, Slot::layout(slot(65_536).ix))]);
+        assert_eq!(free.bytes, 40_960 + 32_768);
+        let evicted = free.put(slot(1 << 20), 4, cap);
+        assert_eq!(evicted.iter().map(|(address, _)| *address).collect::<Vec<_>>(), [2, 3, 4]);
+        assert_eq!(free.bytes, 0);
+    }
+
+    #[test]
+    fn alignments_do_not_share_blocks() {
+        let mut free = FreeBlocks::new();
+        let wide = Slot::of(Layout::from_size_align(40_000, 128).unwrap()).unwrap();
+        assert!(free.put(slot(40_000), 1, 1 << 20).is_empty());
+        assert_eq!(free.take(wide), None);
+    }
+}
