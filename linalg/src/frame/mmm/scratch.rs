@@ -83,7 +83,9 @@ pub struct ScratchSpaceImpl<TI: LADatum> {
     pub(super) matmul_k: usize,
     /// The panels of the first `AddMatMul`, empty if there is none.
     pub(super) panel_bytes: PanelBytes,
-    /// Whether the last `AddMatMul` whose operands differ in eagerness has an eager `a`.
+    /// Whether to walk the tiles along the columns of A first: whether the last `AddMatMul` whose
+    /// operands differ in eagerness has an eager `a` or, if there is none, the output is contiguous
+    /// along its rows and has more than two panels of columns.
     pub(super) prefer_col_outer: bool,
     /// Whether an `AddMatMul` takes `a` through a [`super::PanelExtractInput`]. The
     /// tile walk keeps only the last extracted A panel, so such a product walks
@@ -243,6 +245,7 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
         self.last_columns_direct = false;
         self.last_rows_direct = false;
         let mut seen_matmul = false;
+        let mut operands_set_order = false;
         // Whether there are products, which tell their kernel the live columns, and all tell `n`.
         let mut told_columns = None;
         let mut offset = 0;
@@ -317,6 +320,17 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
                     FusedKerSpec::Done
                 }
                 FS::Store(store) => {
+                    // Along the contiguous rows of the output first, to write it in order, but for
+                    // an A panel that each visit would pack again, and but for two panels of B,
+                    // which had better both read a panel of A while it is in L1.
+                    if !operands_set_order {
+                        self.prefer_col_outer = n > 2 * ker.nr()
+                            && store.row_byte_stride == store.item_size as isize
+                            && !specs.iter().any(|spec| {
+                                matches!(spec, FS::AddMatMul { a, .. }
+                                    if a.scratch_panel_buffer_layout().is_some())
+                            });
+                    }
                     // Only worth a row-major tile when the destination is itself
                     // n-contiguous: set_from_tile then copies without transposing
                     // and the kernel's aligned bulk-store path applies.
@@ -350,6 +364,7 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
                     }
                     if let Some(col) = spec.prefer_col_outer() {
                         self.prefer_col_outer = col;
+                        operands_set_order = true;
                     }
                     let a_buffer = a.scratch_panel_buffer_layout();
                     self.extracts_a |= a_buffer.is_some()
