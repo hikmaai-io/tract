@@ -5,7 +5,8 @@
 // B: a tdpbssd takes one tile load, where a single tile of accumulators takes two.
 //
 //   rdi  a             PackedAmxA(32): two blocks of 16 rows, 1024 bytes of each per 64 K
-//   rsi  b             PackedI8K4(32): per 4 K, 64 bytes for 16 columns, then 64 for the others
+//   rsi  b             PackedI8K4(32): per 4 K, 64 bytes for 16 columns, then 64 for the others,
+//                      that a panel of 16 live columns or less does not have
 //   rdx  chunks        the steps of 64 K, at least one
 //   rcx  block         the bytes of a block of A
 //   r8   live_columns  how many columns are read, if not all 32, else 0
@@ -39,7 +40,8 @@
     mov         dword ptr [rsp], 1
 {{L}}configured:
 
-    // rax <- 64, the byte stride of the rows of A, and half that of B.
+    // rax <- 64, the byte stride of the rows of A, and half that of B, or all of it if it has 16
+    // columns only.
     // r10 <- the second block of A.
     mov         rax, 64
     lea         r10, [rdi + rcx]
@@ -79,13 +81,13 @@
 {{L}}half_the_columns:
     {% for pair in range(0, 2) %}
     tileloadd   tmm4, [rdi + rax * 1]
-    tileloadd   tmm6, [rsi + rax * 2]
+    tileloadd   tmm6, [rsi + rax * 1]
     tdpbssd     tmm{{pair}}, tmm4, tmm6
     tileloadd   tmm5, [r10 + rax * 1]
     tdpbssd     tmm{{pair + 2}}, tmm5, tmm6
     add         rdi, 1024
     add         r10, 1024
-    add         rsi, 2048
+    add         rsi, 1024
     dec         rdx
     jz          {{L}}sum_the_pairs
     {% endfor %}
