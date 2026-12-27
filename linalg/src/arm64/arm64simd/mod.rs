@@ -170,7 +170,7 @@ MMMExternKernel!(aarch64; arm64simd_mmm_i32_8x8_dot<i32>(8, 8)@(16, 16)
 #[cfg(tract_arm64_i8mm)]
 MMMExternKernel!(aarch64; arm64simd_mmm_i32_8x12_mmla<i32>(8, 12)@(16, 16)
    isa(Aarch64I8mm)
-   packing[1] = i8i8 => |k| k.with_live_columns().with_packing(crate::pack::PackedI8K8::new(8), crate::pack::PackedI8K8::new(12).with_tail(2));
+   packing[1] = i8i8 => |k| k.with_live_columns_store().with_packing(crate::pack::PackedI8K8::new(8), crate::pack::PackedI8K8::new(12).with_tail(2));
    boost(|| 1)
    store(i8)
 );

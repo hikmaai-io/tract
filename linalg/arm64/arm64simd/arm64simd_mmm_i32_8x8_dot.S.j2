@@ -17,8 +17,8 @@
 //      v17[2] v19[2]
 //      v17[3] v19[3]
 //
-// The other registers used are v0-v7 and x0-x8, all caller-saved. Only SMMLA, whose tile starts at
-// v8, has some to preserve.
+// The other registers used are v0-v7 and x0-x10, all caller-saved. Only SMMLA, whose tile starts at
+// v8, has some to preserve. It keeps in x9 how many columns are live, the ones that it stores.
 
 // packed A buffering (2x8 values): alternating v0, v1 with v2, v3
 // packed B buffering (2x8 values): alternating v4, v5 with v6, v7
@@ -155,6 +155,30 @@
     {% endfor %}
 {% endmacro %}
 
+// x9 <- the live columns of a product of packing x5, if less.
+{% macro count_live_columns() %}
+    {% if i8mm %}
+    ubfx        x10, x5, #16, #8
+    sub         x10, x10, #1
+    cmp         x10, x9
+    csinc       x9, x9, x10, hs
+    {% endif %}
+{% endmacro %}
+
+// Before a store, then after each of its columns.
+{% macro first_column() %}
+    {% if i8mm %}
+    mov         x10, x9
+    {% endif %}
+{% endmacro %}
+{% macro next_column(done) %}
+    add         x5, x5, x7
+    {% if i8mm %}
+    subs        x10, x10, #1
+    b.eq        {{done}}
+    {% endif %}
+{% endmacro %}
+
 // Adds to the tile the products of 8 rows in v0, v1 and nr columns from v4.
 {% macro add_outer_product() %}
     {% for col in range(0, nr) %}
@@ -181,6 +205,7 @@
     stp         d10, d11, [sp, #16]
     stp         d12, d13, [sp, #32]
     stp         d14, d15, [sp, #48]
+    mov         x9, #{{nr}}
     {% endif %}
 
     // The dynamic-quantised hot path is exactly [Clear, AddMatMul i8i8, Store i32]: the
@@ -210,6 +235,7 @@
     eor         v{{r}}.16b, v{{r}}.16b, v{{r}}.16b
     {% endfor %}
     ldp         x1, x2, [x0, #56]
+    {{ count_live_columns() }}
     {% if i8mm %}
     {{ mmla_loop("fasti8") }}
     {{ pairs_to_tile() }}
@@ -219,12 +245,14 @@
     add         x0, x0, #80
     ldp         x5, x6, [x0, #8]
     ldr         x7, [x0, #24]
+    {{ first_column() }}
     cmp         x6, #4
     b.ne        .fast_store_strided
     {% for col in range(first // 2, 16) %}
     st1         { v{{col * 2}}.4s, v{{col * 2 + 1}}.4s }, [ x5 ]
-    add         x5, x5, x7
+    {{ next_column(".fast_stored") }}
     {% endfor %}
+.fast_stored:
     mov         x0, #0
     b           .return
 
@@ -236,10 +264,9 @@
     st1         { v{{col * 2 + reg}}.s }[{{lane}}], [ x4 ], x6
     {% endfor %}
     {% endfor %}
-    add         x5, x5, x7
+    {{ next_column(".fast_stored") }}
     {% endfor %}
-    mov         x0, #0
-    b           .return
+    b           .fast_stored
 
 {% include "dispatcher.j2" %}
 
@@ -251,6 +278,7 @@
     beq         .non_linear_loop
 
     mov         x5, x4
+    {{ count_live_columns() }}
     and         x4, x4, #255
     cmp         x4, #1
     beq         .packed_packed_loop_1_i8i8
@@ -337,6 +365,7 @@ non_linear_addc_i32:
 .store:
     ldp         x5, x6, [x0, #8]            // c base ptr, rsc
     ldp         x7, x8, [x0, #24]           // csc, item_size
+    {{ first_column() }}
 
     cmp         x8, #4
     beq         .store_strides_i32
@@ -348,7 +377,7 @@ non_linear_addc_i32:
                 st1 { v{{ col * 2 + reg }}.b }[{{ lane * 4 }}], [ x4 ], x6
             {% endfor %}
         {% endfor %}
-        add x5, x5, x7
+        {{ next_column(".non_linear_loop") }}
     {% endfor %}
 
     b           .non_linear_loop
@@ -364,7 +393,7 @@ non_linear_addc_i32:
                 st1 { v{{ col * 2 + reg }}.s }[{{lane}}], [ x4 ], x6
             {% endfor %}
         {% endfor %}
-        add x5, x5, x7
+        {{ next_column(".non_linear_loop") }}
     {% endfor %}
 
     b           .non_linear_loop
@@ -372,7 +401,7 @@ non_linear_addc_i32:
 .store_contiguous_i32:
     {% for col in range(first // 2, 16) %}
         st1 { v{{ col * 2 }}.4s, v{{ col * 2 + 1 }}.4s }, [ x5 ]
-        add x5, x5, x7
+        {{ next_column(".non_linear_loop") }}
     {% endfor %}
 
     b           .non_linear_loop
