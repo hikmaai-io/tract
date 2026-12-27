@@ -1487,21 +1487,9 @@ impl PackedI8K8 {
         let k = t.shape()[k_axis];
         let mn = t.shape()[mn_axis];
         let panel_bytes = self.single_panel_len(k);
-        let (ks, ms) = (t.strides()[k_axis], t.strides()[mn_axis]);
         let mut blob =
             unsafe { Blob::new_for_size_and_align(mn.div_ceil(self.r) * panel_bytes, self.align) };
-        blob.as_bytes_mut().fill(0);
-        unsafe {
-            let src = t.as_ptr_unchecked::<i8>();
-            let dst = blob.as_mut_ptr() as *mut i8;
-            for m in 0..mn {
-                let row = src.offset(m as isize * ms);
-                let out = dst.add(m / self.r * panel_bytes + m % self.r * 8);
-                for kk in 0..k {
-                    *out.add(kk / 8 * self.r * 8 + kk % 8) = *row.offset(kk as isize * ks);
-                }
-            }
-        }
+        pack_k_groups::<8>(t, k_axis, mn_axis, self.r, panel_bytes, blob.as_bytes_mut(), |_| ())?;
         Ok(Box::new(EagerPackedInput {
             fact: PackedExoticFact { format: Box::new(self.clone()), mn: mn.to_dim(), k },
             packed: blob.into(),
@@ -2285,15 +2273,15 @@ mod test {
             })
         }
 
-        fn panel_len(&self) -> usize {
-            (self.k.div_ceil(4) * 4) * self.r
+        fn panel_len(&self, group: usize) -> usize {
+            self.k.next_multiple_of(group) * self.r
         }
 
-        // The layout every producer must reproduce.
-        fn reference(&self) -> Vec<i8> {
+        // The layout every producer must reproduce, by groups of 4 or 8 K.
+        fn reference(&self, group: usize) -> Vec<i8> {
             let logical = self.logical();
             let r = self.r;
-            let pl = self.panel_len();
+            let pl = self.panel_len(group);
             let panels = self.mn.div_ceil(r);
             let mut out = vec![0i8; panels * pl];
             for p in 0..panels {
@@ -2301,7 +2289,7 @@ mod test {
                 for kk in 0..self.k {
                     for lm in 0..pw {
                         let m = p * r + lm;
-                        let off = p * pl + (kk / 4) * r * 4 + lm * 4 + (kk % 4);
+                        let off = p * pl + (kk / group) * r * group + lm * group + (kk % group);
                         out[off] = logical[[kk, m]];
                     }
                 }
@@ -2310,9 +2298,8 @@ mod test {
         }
 
         // The matmul path: pack a TensorView, then read it back panel by panel.
-        fn pack_view_bytes(&self) -> Vec<i8> {
+        fn pack_view_bytes(&self, packer: &dyn super::MMMInputFormat, group: usize) -> Vec<i8> {
             let logical = self.logical();
-            let packer = super::PackedI8K4::new(self.r);
             let (tensor, k_axis, mn_axis) = if self.is_a {
                 // [mn, k] with entry [m, kk] == logical[kk, m]; reads are strided.
                 let a = Array2::from_shape_fn((self.mn, self.k), |(m, kk)| logical[[kk, m]]);
@@ -2320,8 +2307,8 @@ mod test {
             } else {
                 (logical.clone().into_tensor(), 0usize, 1usize)
             };
-            let packed = packer.pack_view(&tensor.view(), k_axis, mn_axis).unwrap();
-            let pl = self.panel_len();
+            let packed = packer.prepare_one_view(&tensor.view(), k_axis, mn_axis).unwrap();
+            let pl = self.panel_len(group);
             let panels = self.mn.div_ceil(self.r);
             assert_eq!(packed.panels_count(), panels);
             assert_eq!(packed.k(), self.k);
@@ -2341,7 +2328,7 @@ mod test {
             let logical = self.logical();
             let packer = super::PackedI8K4::new(self.r);
             let total = packer.len(self.k, self.mn);
-            assert_eq!(total, self.mn.div_ceil(self.r) * self.panel_len());
+            assert_eq!(total, self.mn.div_ceil(self.r) * self.panel_len(4));
             let mut buf = vec![0i8; total];
             {
                 let mut w = packer.write_with_k_outer(buf.as_mut_ptr(), self.k, self.mn);
@@ -2355,11 +2342,16 @@ mod test {
         }
 
         fn check(&self) {
-            let reference = self.reference();
+            let reference = self.reference(4);
             assert_eq!(
-                self.pack_view_bytes(),
+                self.pack_view_bytes(&super::PackedI8K4::new(self.r), 4),
                 reference,
                 "pack_view disagrees with reference for {self:?}"
+            );
+            assert_eq!(
+                self.pack_view_bytes(&super::PackedI8K8::new(self.r), 8),
+                self.reference(8),
+                "pack_view by 8 K disagrees with reference for {self:?}"
             );
             assert_eq!(
                 self.writer_bytes(),
