@@ -93,10 +93,11 @@ pub struct ScratchSpaceImpl<TI: LADatum> {
     /// One eager product plus one store: their per-tile specs are written directly.
     simple: Option<SimpleTile>,
     border_direct: bool,
-    /// The tiles of the last columns store straight into C, but for those of the last rows.
+    /// The tiles of the last columns store straight into C. The one that also holds the last rows
+    /// does so only with `last_rows_direct`.
     last_columns_direct: bool,
-    /// The tiles of the last rows store straight into C, but for the last one if those of the last
-    /// columns do not.
+    /// The tiles of the last rows store straight into C. The one that also holds the last columns
+    /// does so only with `last_columns_direct`.
     last_rows_direct: bool,
 }
 
@@ -441,7 +442,9 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
 
         self.border_direct = partial_m_direct(ker, specs, self.remnant_down, ker.nr());
         self.last_columns_direct = ker.stores_live_columns() && told_columns == Some(true);
-        self.last_rows_direct = ker.stores_live_rows() && told_columns.is_some();
+        // Without a product, nothing tells the kernel the live rows.
+        let has_products = told_columns.is_some();
+        self.last_rows_direct = ker.stores_live_rows() && has_products;
         self.generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
