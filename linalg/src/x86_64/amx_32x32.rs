@@ -61,9 +61,10 @@ unsafe fn by_quarters(
                 };
                 products += 1;
                 let live_columns = (packing >> 16) & 0xff;
-                if live_columns != 0 {
-                    columns = live_columns.div_ceil(HALF);
-                }
+                debug_assert!(live_columns <= 2 * HALF);
+                let live_quarters = if live_columns == 0 { 2 } else { live_columns.div_ceil(HALF) };
+                debug_assert!(products == 1 || live_quarters == columns);
+                columns = live_quarters;
                 if packing & 0xff == 0 || k == 0 {
                     i32_product(k, pa as _, pb as _, quarters);
                 } else {
