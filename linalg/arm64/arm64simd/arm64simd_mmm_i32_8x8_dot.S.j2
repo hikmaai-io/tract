@@ -179,6 +179,30 @@
     {% endif %}
 {% endmacro %}
 
+// Transposes the two 4x4 halves of the 4 columns from v[r]: v[r + 2 * row + half] <- a row.
+{% macro columns_to_rows(r) %}
+    {% for half in range(0, 2) %}
+    zip1        v0.4s, v{{r + half}}.4s, v{{r + half + 4}}.4s
+    zip2        v1.4s, v{{r + half}}.4s, v{{r + half + 4}}.4s
+    zip1        v2.4s, v{{r + half + 2}}.4s, v{{r + half + 6}}.4s
+    zip2        v3.4s, v{{r + half + 2}}.4s, v{{r + half + 6}}.4s
+    zip1        v{{r + half}}.4s, v0.4s, v2.4s
+    zip2        v{{r + half + 2}}.4s, v0.4s, v2.4s
+    zip1        v{{r + half + 4}}.4s, v1.4s, v3.4s
+    zip2        v{{r + half + 6}}.4s, v1.4s, v3.4s
+    {% endfor %}
+{% endmacro %}
+
+// Stores `lanes` of the 8 rows that columns_to_rows leaves, from x5 by the row stride x6.
+{% macro store_rows(r, lanes) %}
+    mov         x4, x5
+    {% for half in range(0, 2) %}
+    {% for row in range(0, 4) %}
+    st1         { v{{r + 2 * row + half}}.{{lanes}}, [ x4 ], x6
+    {% endfor %}
+    {% endfor %}
+{% endmacro %}
+
 // Adds to the tile the products of 8 rows in v0, v1 and nr columns from v4.
 {% macro add_outer_product() %}
     {% for col in range(0, nr) %}
@@ -247,7 +271,7 @@
     ldr         x7, [x0, #24]
     {{ first_column() }}
     cmp         x6, #4
-    b.ne        .fast_store_strided
+    b.ne        .store
     {% for col in range(first // 2, 16) %}
     st1         { v{{col * 2}}.4s, v{{col * 2 + 1}}.4s }, [ x5 ]
     {{ next_column(".fast_stored") }}
@@ -255,18 +279,6 @@
 .fast_stored:
     mov         x0, #0
     b           .return
-
-.fast_store_strided:
-    {% for col in range(first // 2, 16) %}
-    mov         x4, x5
-    {% for reg in range(0, 2) %}
-    {% for lane in range(0, 4) %}
-    st1         { v{{col * 2 + reg}}.s }[{{lane}}], [ x4 ], x6
-    {% endfor %}
-    {% endfor %}
-    {{ next_column(".fast_stored") }}
-    {% endfor %}
-    b           .fast_stored
 
 {% include "dispatcher.j2" %}
 
@@ -385,6 +397,8 @@ non_linear_addc_i32:
 .store_strides_i32:
     cmp         x6, #4
     beq         .store_contiguous_i32
+    cmp         x7, #4
+    beq         .store_rows_i32
 
     {% for col in range(first // 2, 16) %}
         mov x4, x5
@@ -405,6 +419,38 @@ non_linear_addc_i32:
     {% endfor %}
 
     b           .non_linear_loop
+
+.store_rows_i32:
+    {% for r in range(first, 32, 8) %}
+    {{ columns_to_rows(r) }}
+    {% if i8mm %}
+    subs        x10, x10, #4
+    b.lo        .store_last_rows_{{r}}
+    {% endif %}
+    {{ store_rows(r, "4s }") }}
+    {% if i8mm %}
+    b.eq        .non_linear_loop
+    {% endif %}
+    add         x5, x5, #16
+    {% endfor %}
+
+    b           .non_linear_loop
+
+    {% if i8mm %}
+    // The two low bits of x10 are still those of the columns left, 1 to 3.
+    {% for r in range(first, 32, 8) %}
+.store_last_rows_{{r}}:
+    tbz         x10, #1, .store_last_column_{{r}}
+    {{ store_rows(r, "2s }") }}
+    tbz         x10, #0, .non_linear_loop
+    add         x5, x5, #8
+    {{ store_rows(r, "s }[2]") }}
+    b           .non_linear_loop
+.store_last_column_{{r}}:
+    {{ store_rows(r, "s }[0]") }}
+    b           .non_linear_loop
+    {% endfor %}
+    {% endif %}
 
 .return:
     {% if i8mm %}
