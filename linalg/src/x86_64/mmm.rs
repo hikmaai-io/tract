@@ -287,7 +287,7 @@ MMMExternKernel! { x86_64; avx512vnni_mmm_i32_16x16<i32>(16,16)@(64,4) isa(X86_6
 // template for the layout.
 #[cfg(tract_avx512vnni)]
 MMMExternKernel! { x86_64; avx512vnni_mmm_i32_32x12<i32>(32,12)@(64,4) isa(X86_64Avx512f, X86_64Avx512Vnni)
-    packing[1] = i8i8 => |k| k.with_live_columns().with_packing(PackedI8K4::new(32), PackedI8K4::new(12).offset_as_u8());
+    packing[1] = i8i8 => |k| k.with_live_columns().with_next_panel(super::reads_in_several_places).with_packing(PackedI8K4::new(32), PackedI8K4::new(12).offset_as_u8());
 
     boost(AVX512VNNI_WIDEST_TILE)
     store(i8)

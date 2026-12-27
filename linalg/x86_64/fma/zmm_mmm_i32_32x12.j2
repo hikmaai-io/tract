@@ -3,7 +3,7 @@
 // An i32 kernel of 32 M-rows x 12 N-cols on zmm registers, without its product of i8 panels: a
 // template extending this one names the kernel in `kernel` and gives the product in the block
 // `product_i8i8`, from the label main_loop_packed_packed_i8i8. It gets A in rax, B in rbx, k in rcx,
-// which is not 0, and the packing in r12, with the live columns above its 16 lower bits. It ends at
+// which is not 0, and the packing in r12, with the live columns in its bits 16 to 23. It ends at
 // non_linear_loop, and leaves rdi and rsp as they were.
 //
 // REGISTER LAYOUT

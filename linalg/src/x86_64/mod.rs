@@ -33,6 +33,14 @@ pub(crate) fn vendor() -> Vendor {
     cpuid_vendor()
 }
 
+/// Whether this core reads memory faster when asked for several parts of it at once than for one
+/// after the other: Intel's do.
+#[cfg(tract_avx512vnni)]
+pub(crate) fn reads_in_several_places() -> bool {
+    static SEVERAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SEVERAL.get_or_init(|| vendor() == Vendor::Intel)
+}
+
 #[cfg(target_arch = "x86_64")]
 fn cpuid_vendor() -> Vendor {
     // `unsafe` is required on the MSRV (1.91); newer rustc deems it redundant.

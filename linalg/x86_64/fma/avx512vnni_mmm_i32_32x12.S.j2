@@ -27,15 +27,18 @@
     mov             r9,     rcx
     shl             r9,     7                      // r9 <- bytes in a panel of A
 
-    mov             r8d,    0x01010101
-    vmovd           xmm27,  r8d
+    mov             r10d,   0x01010101
+    vmovd           xmm27,  r10d
     vpbroadcastd    zmm27,  xmm27                  // zmm27 <- u8 ones
     vpxorq          zmm28,  zmm28,  zmm28          // zmm28, zmm29 <- sum_k A[m]
     vpxorq          zmm29,  zmm29,  zmm29
 
-    shr             r12,    16                     // r12 <- live columns, 0 for all
+    bt              r12d,   24                     // whether to ask for the next panel of A
+    setc            r10b
+    shr             r12,    16
+    movzx           r12d,   r12b                   // r12 <- live columns, 0 for all
     {% for columns in range(1, 12) %}
-    cmp             r12,    {{columns}}
+    cmp             r12d,   {{columns}}
     je              {{L}}columns_{{columns}}_i8i8_32x12
     {% endfor %}
     jmp             {{L}}columns_12_i8i8_32x12
@@ -52,16 +55,34 @@
     vpxorq          zmm{{acc}}, zmm{{acc}}, zmm{{acc}}
     {% endfor %}
     {% endif %}
+    test            r10b,   r10b
+    jz              {{L}}loop_{{columns}}_i8i8_32x12
+
+    // The next panel of A is asked for in four places at once.
+    lea             r8,     [rax + r9]             // r8 <- where in each quarter of it
+    shr             r9,     2                      // r9 <- bytes in a quarter
+    lea             r11,    [r9 + r9 * 2]
+    {% for ask in [true, false] %}
 .p2align 5
-{{L}}loop_{{columns}}_i8i8_32x12:
-    {% for set in range(0, sets) %}
+{{L}}loop_{{ "asking_" if ask else "" }}{{columns}}_i8i8_32x12:
+    {% for step in range(0, sets if sets % 2 == 0 or not ask else 2 * sets) %}
+    {% set set = step % sets %}
     {% set sums = 28 if set == 0 else sets * width + 2 * set - 2 %}
     vmovdqu32       zmm24,  [rax]
     vmovdqu32       zmm25,  [rax + 64]
+    {% if not ask %}
     prefetcht0      [rax + 512]
     prefetcht0      [rax + 576]
     prefetcht1      [rax + r9]                     // the next panel of A
     prefetcht1      [rax + r9 + 64]
+    {% elif step % 2 == 0 %}
+    prefetcht0      [r8]
+    prefetcht0      [r8 + r9]
+    {% else %}
+    prefetcht0      [r8 + r9 * 2]
+    prefetcht0      [r8 + r11]
+    add             r8,     64
+    {% endif %}
     vpdpbusd        zmm{{sums}}, zmm27, zmm24
     vpdpbusd        zmm{{sums + 1}}, zmm27, zmm25
     {% for n in range(0, columns) %}
@@ -72,11 +93,15 @@
     add             rax,    128
     add             rbx,    48
     dec             rcx
-    {% if set + 1 < sets %}
+    {% if not loop.last %}
     jz              {{L}}sum_{{columns}}_i8i8_32x12
     {% endif %}
     {% endfor %}
-    jnz             {{L}}loop_{{columns}}_i8i8_32x12
+    jnz             {{L}}loop_{{ "asking_" if ask else "" }}{{columns}}_i8i8_32x12
+    {% if ask %}
+    jmp             {{L}}sum_{{columns}}_i8i8_32x12
+    {% endif %}
+    {% endfor %}
 {{L}}sum_{{columns}}_i8i8_32x12:
     {% for set in range(1, sets) %}
     {% for acc in range(0, width) %}
