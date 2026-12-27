@@ -139,6 +139,22 @@ struct EagerPanels {
     b_panel_bytes: usize,
     k: usize,
     packing: usize,
+    // the bit of the packing that tells the kernel to prefetch the next panel of A, or 0
+    ask: usize,
+}
+
+impl EagerPanels {
+    #[inline(always)]
+    unsafe fn product<TI: Copy>(&self, down: usize, right: usize) -> FusedKerSpec<TI> {
+        unsafe {
+            FusedKerSpec::AddMatMul {
+                k: self.k,
+                pa: (self.a_base as *const u8).add(down * self.a_panel_bytes),
+                pb: (self.b_base as *const u8).add(right * self.b_panel_bytes),
+                packing: self.packing | if right == 0 { self.ask } else { 0 },
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -392,6 +408,7 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
                             b_panel_bytes: eb.panel_bytes,
                             k,
                             packing: *packing,
+                            ask: (ker.asks_for_next_panel() as usize) << 24,
                         }),
                         _ => None,
                     };
@@ -549,12 +566,7 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
             use FusedSpec as FS;
             if let Some(p) = &self.simple {
                 let dst = tls.ker_specs::<TI>();
-                *dst.get_unchecked_mut(p.add_ker_spec) = FKS::AddMatMul {
-                    k: p.add.k,
-                    pa: (p.add.a_base as *const u8).add(down * p.add.a_panel_bytes),
-                    pb: (p.add.b_base as *const u8).add(right * p.add.b_panel_bytes),
-                    packing: p.add.packing,
-                };
+                *dst.get_unchecked_mut(p.add_ker_spec) = p.add.product(down, right);
                 *dst.get_unchecked_mut(p.store_ker_spec) = FKS::Store(p.store.tile_c(down, right));
                 return Ok(());
             }
@@ -573,12 +585,7 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
             } in loc_dependent
             {
                 if let Some(e) = eager {
-                    *tls.ker_specs::<TI>().get_unchecked_mut(*ker_spec) = FKS::AddMatMul {
-                        k: e.k,
-                        pa: (e.a_base as *const u8).add(down * e.a_panel_bytes),
-                        pb: (e.b_base as *const u8).add(right * e.b_panel_bytes),
-                        packing: e.packing,
-                    };
+                    *tls.ker_specs::<TI>().get_unchecked_mut(*ker_spec) = e.product(down, right);
                     continue;
                 }
                 if let Some(s) = store {
@@ -694,12 +701,8 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
             {
                 let live_columns = if whole_columns { 0 } else { *live_columns };
                 if let Some(e) = eager {
-                    *tls.ker_specs::<TI>().get_unchecked_mut(*uspec) = FKS::AddMatMul {
-                        k: e.k,
-                        pa: (e.a_base as *const u8).add(down * e.a_panel_bytes),
-                        pb: (e.b_base as *const u8).add(right * e.b_panel_bytes),
-                        packing: e.packing | live_rows | live_columns,
-                    };
+                    let told = EagerPanels { packing: e.packing | live_rows | live_columns, ..*e };
+                    *tls.ker_specs::<TI>().get_unchecked_mut(*uspec) = told.product(down, right);
                     continue;
                 }
                 let loc = tls.blob.as_mut_ptr().add(*loc);

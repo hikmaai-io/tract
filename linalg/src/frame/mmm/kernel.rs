@@ -94,6 +94,13 @@ pub trait MatMatMulKer: Clone + Debug + Send + Sync + 'static {
         false
     }
 
+    /// Whether the kernel reads in bit 24 of the packing of a product whether to prefetch the next
+    /// panel of A. The bit is set on the first tile of its rows, if A was packed ahead of the
+    /// product: the next panel is then likely still in memory.
+    fn asks_for_next_panel(&self) -> bool {
+        false
+    }
+
     /// What a walk over the tiles of a product may set up once on its thread, rather than the
     /// kernel at each tile.
     fn thread_setup(&self) -> Option<ThreadSetup> {
@@ -151,6 +158,7 @@ pub struct DynKernel<const MR: usize, const NR: usize, Acc: LADatum> {
     pub can_fuse: fn(&FusedSpec) -> bool,
     pub row_major_store: bool,
     pub reads_live_columns: bool,
+    pub asks_for_next_panel: fn() -> bool,
     pub stores_live_columns: bool,
     pub stores_live_rows: bool,
     pub thread_setup: Option<ThreadSetup>,
@@ -176,6 +184,7 @@ impl<const MR: usize, const NR: usize, Acc: LADatum> DynKernel<MR, NR, Acc> {
             can_fuse: |_| true,
             row_major_store: false,
             reads_live_columns: false,
+            asks_for_next_panel: || false,
             stores_live_columns: false,
             stores_live_rows: false,
             thread_setup: None,
@@ -238,6 +247,11 @@ impl<const MR: usize, const NR: usize, Acc: LADatum> DynKernel<MR, NR, Acc> {
     /// Declares [`MatMatMulKer::stores_live_rows`].
     pub fn with_live_rows_store(self) -> Self {
         Self { stores_live_rows: true, ..self }
+    }
+
+    /// Declares [`MatMatMulKer::asks_for_next_panel`], on the cores where `asks` returns true.
+    pub fn with_next_panel(self, asks: fn() -> bool) -> Self {
+        Self { asks_for_next_panel: asks, ..self }
     }
 
     /// Declares [`MatMatMulKer::thread_setup`].
@@ -313,6 +327,10 @@ impl<const MR: usize, const NR: usize, Acc: LADatum> MatMatMulKer for DynKernel<
 
     fn reads_live_columns(&self) -> bool {
         self.reads_live_columns
+    }
+
+    fn asks_for_next_panel(&self) -> bool {
+        (self.asks_for_next_panel)()
     }
 
     fn stores_live_columns(&self) -> bool {
