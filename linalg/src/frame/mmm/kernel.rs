@@ -87,6 +87,13 @@ pub trait MatMatMulKer: Clone + Debug + Send + Sync + 'static {
         false
     }
 
+    /// Whether the kernel reads in bits 8..16 of the packing of a product how many rows of the tile
+    /// are live, 0 for all of them, and stores no other: the tiles of the last rows then go straight
+    /// to the output.
+    fn stores_live_rows(&self) -> bool {
+        false
+    }
+
     /// What a walk over the tiles of a product may set up once on its thread, rather than the
     /// kernel at each tile.
     fn thread_setup(&self) -> Option<ThreadSetup> {
@@ -145,6 +152,7 @@ pub struct DynKernel<const MR: usize, const NR: usize, Acc: LADatum> {
     pub row_major_store: bool,
     pub reads_live_columns: bool,
     pub stores_live_columns: bool,
+    pub stores_live_rows: bool,
     pub thread_setup: Option<ThreadSetup>,
 }
 
@@ -169,6 +177,7 @@ impl<const MR: usize, const NR: usize, Acc: LADatum> DynKernel<MR, NR, Acc> {
             row_major_store: false,
             reads_live_columns: false,
             stores_live_columns: false,
+            stores_live_rows: false,
             thread_setup: None,
         };
         kernel.with_packing(packing_a, packing_b)
@@ -224,6 +233,11 @@ impl<const MR: usize, const NR: usize, Acc: LADatum> DynKernel<MR, NR, Acc> {
     /// Declares [`MatMatMulKer::stores_live_columns`], and that it reads them.
     pub fn with_live_columns_store(self) -> Self {
         Self { reads_live_columns: true, stores_live_columns: true, ..self }
+    }
+
+    /// Declares [`MatMatMulKer::stores_live_rows`].
+    pub fn with_live_rows_store(self) -> Self {
+        Self { stores_live_rows: true, ..self }
     }
 
     /// Declares [`MatMatMulKer::thread_setup`].
@@ -303,6 +317,10 @@ impl<const MR: usize, const NR: usize, Acc: LADatum> MatMatMulKer for DynKernel<
 
     fn stores_live_columns(&self) -> bool {
         self.stores_live_columns
+    }
+
+    fn stores_live_rows(&self) -> bool {
+        self.stores_live_rows
     }
 
     fn thread_setup(&self) -> Option<ThreadSetup> {

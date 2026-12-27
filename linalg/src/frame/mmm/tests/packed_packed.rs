@@ -405,12 +405,12 @@ impl<K: MatMatMulKer> PackedPackedProblem<K> {
         let item_size = self.output_dt.size_of();
 
         if self.frame_test.is_some() {
-            // The output has columns past the product, that the kernel must leave alone.
-            let guard = self.ker.nr();
+            // The output has rows and columns past the product, that the kernel must leave alone.
+            let (m_guard, n_guard) = (m + self.ker.mr(), n + self.ker.nr());
             let run = |c_m_axis: usize| -> TractResult<Tensor> {
                 let c_n_axis = 1 - c_m_axis;
-                let mut shape = [m; 2];
-                shape[c_n_axis] = n + guard;
+                let mut shape = [m_guard; 2];
+                shape[c_n_axis] = n_guard;
                 let mut v = unsafe { Tensor::uninitialized_dt(self.output_dt, &shape)? };
                 v.as_bytes_mut().fill(0x55);
                 let c = unsafe {
@@ -425,9 +425,11 @@ impl<K: MatMatMulKer> PackedPackedProblem<K> {
                     .collect();
                 ops.push(FusedSpec::Store(c));
                 unsafe { self.ker.run(m, n, &ops)? };
-                let past_the_end = v.slice(c_n_axis, n, n + guard)?;
-                ensure!(past_the_end.as_bytes().iter().all(|byte| *byte == 0x55));
-                v.slice(c_n_axis, 0, n)?.move_axis(c_m_axis, 0)
+                for past_the_end in [v.slice(c_m_axis, m, m_guard)?, v.slice(c_n_axis, n, n_guard)?]
+                {
+                    ensure!(past_the_end.as_bytes().iter().all(|byte| *byte == 0x55));
+                }
+                v.slice(c_m_axis, 0, m)?.slice(c_n_axis, 0, n)?.move_axis(c_m_axis, 0)
             };
             v = run(0)?;
             ensure!(run(1)?.as_bytes() == v.as_bytes());

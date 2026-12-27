@@ -1,5 +1,5 @@
 {# vim: set syntax=asm : #}
-// void avx512amx_product_i32_32x32(a, b, chunks, block, live_columns, quarters), System V ABI.
+// void avx512amx_product_i32_32x32(a, b, chunks, second_block, live_columns, quarters), System V ABI.
 //
 // The int8 product of 32 rows by 32 columns, in four tiles of accumulators for two of A and two of
 // B: a tdpbssd takes one tile load, where a single tile of accumulators takes two.
@@ -8,11 +8,11 @@
 //   rsi  b             PackedI8K4(32): per 4 K, 64 bytes for 16 columns, then 64 for the others,
 //                      that a panel of 16 live columns or less does not have
 //   rdx  chunks        the steps of 64 K, at least one
-//   rcx  block         the bytes of a block of A
-//   r8   live_columns  how many columns are read, if not all 32, else 0
+//   rcx  second_block  where in A is its second block, 0 to compute the first 16 rows only
+//   r8   live_columns  how many columns to compute, 1 to 32
 //   r9   quarters      the output, 64-byte aligned: four row-major 16x16 i32, the first 16 rows by
 //                      the first 16 columns, then by the others, then the other rows alike. Those
-//                      of the other columns are left undefined if 16 columns or less are live.
+//                      of rows or columns that are not computed are left undefined
 
 {# Asks for the rows of A of the step that comes a page later: the hardware prefetchers stop at the
 end of a page, and the panels of A are read once. #}
@@ -60,13 +60,13 @@ end of a page, and the panels of A are read once. #}
     tilezero    tmm{{tile}}
     {% endfor %}
 
-    // An r8 of 0, for all the columns, wraps to more than 15.
-    lea         r11, [r8 - 1]
-    cmp         r11, 16
-    jb          {{L}}half_the_columns
+    cmp         r8, 16
+    jbe         {{L}}half_the_columns
+    test        rcx, rcx
+    jz          {{L}}half_the_rows
 
 .p2align 5
-{{L}}all_the_columns:
+{{L}}whole_tile:
     {{ prefetch_a() }}
     tileloadd   tmm4, [rdi + rax * 1]
     tileloadd   tmm6, [rsi + rax * 2]
@@ -80,16 +80,36 @@ end of a page, and the panels of A are read once. #}
     add         r10, 1024
     add         rsi, 2048
     dec         rdx
-    jnz         {{L}}all_the_columns
+    jnz         {{L}}whole_tile
     {% for tile in range(0, 4) %}
     tilestored  [r9 + rax * 1 + {{tile * 1024}}], tmm{{tile}}
     {% endfor %}
     jmp         {{L}}return
 
-    // The result of a tdpbssd takes 52 cycles and one starts every 16: the steps go in turn to two
-    // pairs of accumulators.
 .p2align 5
+{{L}}half_the_rows:
+    tileloadd   tmm4, [rdi + rax * 1]
+    tileloadd   tmm6, [rsi + rax * 2]
+    tdpbssd     tmm0, tmm4, tmm6
+    tileloadd   tmm7, [rsi + rax * 2 + 64]
+    tdpbssd     tmm1, tmm4, tmm7
+    add         rdi, 1024
+    add         rsi, 2048
+    dec         rdx
+    jnz         {{L}}half_the_rows
+    tilestored  [r9 + rax * 1], tmm0
+    tilestored  [r9 + rax * 1 + 1024], tmm1
+    jmp         {{L}}return
+
+    // The result of a tdpbssd takes 52 cycles and one starts every 16: the steps go in turn to two
+    // pairs of accumulators, the second one unused if there is one step.
 {{L}}half_the_columns:
+    mov         r8, rdx
+    test        rcx, rcx
+    jz          {{L}}quarter
+
+.p2align 5
+{{L}}half_the_columns_loop:
     {% for pair in range(0, 2) %}
     {{ prefetch_a() }}
     tileloadd   tmm4, [rdi + rax * 1]
@@ -103,18 +123,35 @@ end of a page, and the panels of A are read once. #}
     dec         rdx
     jz          {{L}}sum_the_pairs
     {% endfor %}
-    jmp         {{L}}half_the_columns
+    jmp         {{L}}half_the_columns_loop
+
+.p2align 5
+{{L}}quarter:
+    {% for pair in range(0, 2) %}
+    tileloadd   tmm4, [rdi + rax * 1]
+    tileloadd   tmm6, [rsi + rax * 1]
+    tdpbssd     tmm{{pair}}, tmm4, tmm6
+    add         rdi, 1024
+    add         rsi, 1024
+    dec         rdx
+    jz          {{L}}sum_the_pairs
+    {% endfor %}
+    jmp         {{L}}quarter
 
 {{L}}sum_the_pairs:
-    {% for tile in range(0, 4) %}
-    tilestored  [r9 + rax * 1 + {{tile * 1024}}], tmm{{tile}}
-    {% endfor %}
     {% for quarter in [0, 2] %}
+    tilestored  [r9 + rax * 1 + {{quarter * 1024}}], tmm{{quarter}}
+    cmp         r8, 1
+    je          {{L}}summed_{{quarter}}
+    tilestored  [r9 + rax * 1 + {{quarter * 1024 + 1024}}], tmm{{quarter + 1}}
     {% for row in range(0, 16) %}
     vmovdqa32   zmm16, [r9 + {{quarter * 1024 + row * 64}}]
     vpaddd      zmm16, zmm16, [r9 + {{quarter * 1024 + 1024 + row * 64}}]
     vmovdqa32   [r9 + {{quarter * 1024 + row * 64}}], zmm16
     {% endfor %}
+{{L}}summed_{{quarter}}:
+    test        rcx, rcx
+    jz          {{L}}return
     {% endfor %}
 
 {{L}}return:

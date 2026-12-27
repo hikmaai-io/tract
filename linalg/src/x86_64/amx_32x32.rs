@@ -9,7 +9,8 @@ use tract_data::internal::tract_smallvec::SmallVec;
 use crate::frame::mmm::{FusedKerSpec, OutputStoreKer};
 
 extern_kernel!(fn avx512amx_product_i32_32x32(
-    a: *const u8, b: *const u8, chunks: usize, block: usize, live_columns: usize, quarters: *mut i32
+    a: *const u8, b: *const u8, chunks: usize, second_block: usize, live_columns: usize,
+    quarters: *mut i32
 ) -> ());
 extern_kernel!(fn avx512amx_mmm_i32_16x16(op: *const FusedKerSpec<i32>) -> isize);
 
@@ -24,13 +25,47 @@ struct Quarters([Quarter; 4]);
 #[repr(C, align(64))]
 struct Quarter([[i32; HALF]; HALF]);
 
+/// The rows and the columns of a tile that a product computes, from bits 8 and 16 of its packing.
+#[derive(Clone, Copy)]
+struct Live {
+    rows: usize,
+    columns: usize,
+}
+
+impl Live {
+    const ALL: Live = Live { rows: 2 * HALF, columns: 2 * HALF };
+
+    fn of(packing: usize) -> Live {
+        let count = |bits: usize| if bits & 0xff == 0 { 2 * HALF } else { bits & 0xff };
+        let live = Live { rows: count(packing >> 8), columns: count(packing >> 16) };
+        debug_assert!(live.rows <= 2 * HALF && live.columns <= 2 * HALF);
+        live
+    }
+
+    fn min(self, other: Live) -> Live {
+        Live { rows: self.rows.min(other.rows), columns: self.columns.min(other.columns) }
+    }
+
+    /// The first row, the first column and the live part of each quarter that has one.
+    fn quarters(self) -> impl Iterator<Item = (usize, usize, Live)> {
+        [(0, 0), (0, HALF), (HALF, 0), (HALF, HALF)]
+            .into_iter()
+            .filter(move |(m, n)| *m < self.rows && *n < self.columns)
+            .map(move |(m, n)| {
+                let live =
+                    Live { rows: HALF.min(self.rows - m), columns: HALF.min(self.columns - n) };
+                (m, n, live)
+            })
+    }
+}
+
 /// A product of int8, corrected by terms of the rows and of the columns and stored as i32: the steps
 /// of a quantized product, short enough for the calls to another kernel to outweigh them.
 struct QuantizedTile<'a> {
     k: usize,
     a: *const u8,
     b: *const u8,
-    live_columns: usize,
+    live: Live,
     corrections: &'a [FusedKerSpec<i32>],
     store: OutputStoreKer,
 }
@@ -61,7 +96,7 @@ impl QuantizedTile<'_> {
                     k,
                     a,
                     b,
-                    live_columns: (packing >> 16) & 0xff,
+                    live: Live::of(packing),
                     corrections: std::slice::from_raw_parts(first, len),
                     store,
                 }
@@ -73,17 +108,14 @@ impl QuantizedTile<'_> {
     unsafe fn run(&self) {
         unsafe {
             let mut quarters = MaybeUninit::<Quarters>::uninit();
-            product(self.k, self.a, self.b, self.live_columns, quarters.as_mut_ptr());
+            product(self.k, self.a, self.b, self.live, quarters.as_mut_ptr());
             let quarters = quarters.as_ptr() as *const i32;
-            let columns = if self.live_columns == 0 { 2 * HALF } else { self.live_columns };
-            for (m, n) in [(0, 0), (0, HALF), (HALF, 0), (HALF, HALF)] {
-                if n < columns {
-                    let quarter = quarters.add((m * 2 + n) * HALF);
-                    let mut tile: [__m512i; HALF] =
-                        std::array::from_fn(|row| _mm512_load_si512(quarter.add(row * HALF) as _));
-                    self.correct(&mut tile, m, n);
-                    self.store(&mut tile, m, n, HALF.min(columns - n));
-                }
+            for (m, n, live) in self.live.quarters() {
+                let quarter = quarters.add((m * 2 + n) * HALF);
+                let mut tile: [__m512i; HALF] =
+                    std::array::from_fn(|row| _mm512_load_si512(quarter.add(row * HALF) as _));
+                self.correct(&mut tile, m, n);
+                self.store(&mut tile, m, n, live);
             }
         }
     }
@@ -129,26 +161,24 @@ impl QuantizedTile<'_> {
         }
     }
 
-    /// Stores the first `live` columns of the quarter that starts at row `m` and column `n`.
+    /// Stores the live part of the quarter that starts at row `m` and column `n`.
     #[inline]
     #[target_feature(enable = "avx512f")]
-    unsafe fn store(&self, tile: &mut [__m512i; HALF], m: usize, n: usize, live: usize) {
+    unsafe fn store(&self, tile: &mut [__m512i; HALF], m: usize, n: usize, live: Live) {
         unsafe {
+            let mask = |count| 0xffffu16 >> (HALF - count);
             let OutputStoreKer { ptr, row_byte_stride, col_byte_stride, .. } = self.store;
             let ptr = ptr.offset(m as isize * row_byte_stride).offset(n as isize * col_byte_stride);
             if col_byte_stride == 4 {
-                let live = 0xffff >> (HALF - live);
-                for (row, values) in tile.iter().enumerate() {
+                for (row, values) in tile.iter().take(live.rows).enumerate() {
                     let ptr = ptr.offset(row as isize * row_byte_stride);
-                    _mm512_mask_storeu_epi32(ptr as _, live, *values);
+                    _mm512_mask_storeu_epi32(ptr as _, mask(live.columns), *values);
                 }
             } else {
                 transpose(tile);
-                for (column, values) in tile.iter().take(live).enumerate() {
-                    _mm512_storeu_si512(
-                        ptr.offset(column as isize * col_byte_stride) as _,
-                        *values,
-                    );
+                for (column, values) in tile.iter().take(live.columns).enumerate() {
+                    let ptr = ptr.offset(column as isize * col_byte_stride);
+                    _mm512_mask_storeu_epi32(ptr as _, mask(live.rows), *values);
                 }
             }
         }
@@ -186,9 +216,10 @@ fn transpose(rows: &mut [__m512i; HALF]) {
     }
 }
 
-unsafe fn product(k: usize, a: *const u8, b: *const u8, live_columns: usize, to: *mut Quarters) {
+unsafe fn product(k: usize, a: *const u8, b: *const u8, live: Live, to: *mut Quarters) {
     let chunks = k.div_ceil(64);
-    unsafe { avx512amx_product_i32_32x32(a, b, chunks, chunks * 64 * HALF, live_columns, to as _) }
+    let second_block = if live.rows > HALF { chunks * 64 * HALF } else { 0 };
+    unsafe { avx512amx_product_i32_32x32(a, b, chunks, second_block, live.columns, to as _) }
 }
 
 /// # Safety
@@ -202,17 +233,17 @@ pub unsafe fn kernel(ops: *const FusedKerSpec<i32>) -> isize {
         }
         by_quarters(
             ops,
-            |k, a, b, live_columns, quarters| product(k, a, b, live_columns, quarters),
+            |k, a, b, live, quarters| product(k, a, b, live, quarters),
             |ops| avx512amx_mmm_i32_16x16(ops),
         )
     }
 }
 
-/// Runs `ops` with `product` for the int8 products, from K, A, B and the live columns, and
-/// `quarter`, a 16x16 kernel, for all the rest.
+/// Runs `ops` with `product` for the int8 products, from K, A, B and the live part, and `quarter`,
+/// a 16x16 kernel, for all the rest.
 unsafe fn by_quarters(
     ops: *const FusedKerSpec<i32>,
-    product: impl Fn(usize, *const u8, *const u8, usize, *mut Quarters),
+    product: impl Fn(usize, *const u8, *const u8, Live, *mut Quarters),
     quarter: impl Fn(*const FusedKerSpec<i32>) -> isize,
 ) -> isize {
     use FusedKerSpec::*;
@@ -220,7 +251,7 @@ unsafe fn by_quarters(
         let mut first = MaybeUninit::<Quarters>::uninit();
         let mut others: Vec<Box<MaybeUninit<Quarters>>> = vec![];
         let mut products = 0;
-        let mut columns = 2 * HALF;
+        let mut live = Live::ALL;
         let mut len = 0;
         while *ops.add(len) != Done {
             if let AddMatMul { k, pa, pb, packing } = *ops.add(len) {
@@ -231,106 +262,98 @@ unsafe fn by_quarters(
                     others[products - 1].as_mut_ptr()
                 };
                 products += 1;
-                let live_columns = (packing >> 16) & 0xff;
-                debug_assert!(live_columns <= 2 * HALF);
-                if live_columns > 0 {
-                    columns = columns.min(live_columns);
-                }
+                let of_product = Live::of(packing);
+                live = live.min(of_product);
                 if packing & 0xff == 0 || k == 0 {
                     i32_product(k, pa as _, pb as _, quarters);
                 } else {
-                    product(k, pa, pb, live_columns, quarters);
+                    product(k, pa, pb, of_product, quarters);
                 }
             }
             len += 1;
         }
         let ops = std::slice::from_raw_parts(ops, len);
-        for row in 0..2 {
-            for column in 0..columns.div_ceil(HALF) {
-                let (m, n) = (row * HALF, column * HALF);
-                let live = HALF.min(columns - n);
-                let mut stored = MaybeUninit::<Quarter>::uninit();
-                let corner = |store: OutputStoreKer| OutputStoreKer {
-                    ptr: store
-                        .ptr
-                        .offset(m as isize * store.row_byte_stride)
-                        .offset(n as isize * store.col_byte_stride),
-                    ..store
-                };
-                let add_i32 = |ptr: *const i32, row_byte_stride, col_byte_stride| {
-                    AddUnicast(OutputStoreKer {
-                        ptr: ptr as _,
-                        row_byte_stride,
-                        col_byte_stride,
-                        item_size: 4,
-                    })
-                };
-                let mut products = std::iter::once(first.as_ptr())
-                    .chain(others.iter().map(|other| other.as_ptr()));
-                let mut quarter_ops = SmallVec::<[FusedKerSpec<i32>; 16]>::new();
-                for op in ops {
-                    if matches!(op, LoadTile(..)) {
-                        quarter_ops.push(Clear);
-                    }
-                    quarter_ops.push(match *op {
-                        AddMatMul { .. } => {
-                            let quarters = products.next().unwrap() as *const i32;
-                            add_i32(quarters.add((row * 2 + column) * HALF * HALF), 64, 4)
-                        }
-                        LoadTile(col_major, _) => add_i32(col_major.add(n * 2 * HALF + m), 4, 128),
-                        PerRowMin(v) => PerRowMin(v.add(m)),
-                        PerRowMax(v) => PerRowMax(v.add(m)),
-                        PerRowAdd(v) => PerRowAdd(v.add(m)),
-                        PerRowMul(v) => PerRowMul(v.add(m)),
-                        PerRowSub(v) => PerRowSub(v.add(m)),
-                        PerRowSubF(v) => PerRowSubF(v.add(m)),
-                        PerColMin(v) => PerColMin(v.add(n)),
-                        PerColMax(v) => PerColMax(v.add(n)),
-                        PerColAdd(v) => PerColAdd(v.add(n)),
-                        PerColMul(v) => PerColMul(v.add(n)),
-                        PerColSub(v) => PerColSub(v.add(n)),
-                        PerColSubF(v) => PerColSubF(v.add(n)),
-                        AddRowColProducts(rows, cols) => {
-                            AddRowColProducts(rows.add(m), cols.add(n))
-                        }
-                        AddUnicast(store) => AddUnicast(corner(store)),
-                        Store(store) if live < HALF => Store(OutputStoreKer {
-                            ptr: stored.as_mut_ptr() as _,
-                            row_byte_stride: 64,
-                            col_byte_stride: 4,
-                            ..store
-                        }),
-                        Store(store) => Store(corner(store)),
-                        Done
-                        | Clear
-                        | ScalarMin(_)
-                        | ScalarMax(_)
-                        | ScalarAdd(_)
-                        | ScalarMul(_)
-                        | ScalarSub(_)
-                        | ScalarSubF(_)
-                        | LeakyRelu(_)
-                        | QScale(..)
-                        | RoundingShiftRight(..)
-                        | ShiftLeft(_) => *op,
-                    });
+        for (m, n, live) in live.quarters() {
+            let partial = live.rows < HALF || live.columns < HALF;
+            let mut stored = MaybeUninit::<Quarter>::uninit();
+            let corner = |store: OutputStoreKer| OutputStoreKer {
+                ptr: store
+                    .ptr
+                    .offset(m as isize * store.row_byte_stride)
+                    .offset(n as isize * store.col_byte_stride),
+                ..store
+            };
+            let add_i32 = |ptr: *const i32, row_byte_stride, col_byte_stride| {
+                AddUnicast(OutputStoreKer {
+                    ptr: ptr as _,
+                    row_byte_stride,
+                    col_byte_stride,
+                    item_size: 4,
+                })
+            };
+            let mut products =
+                std::iter::once(first.as_ptr()).chain(others.iter().map(|other| other.as_ptr()));
+            let mut quarter_ops = SmallVec::<[FusedKerSpec<i32>; 16]>::new();
+            for op in ops {
+                if matches!(op, LoadTile(..)) {
+                    quarter_ops.push(Clear);
                 }
-                quarter_ops.push(Done);
-                let error = quarter(quarter_ops.as_ptr());
-                if error != 0 {
-                    return error;
-                }
-                if let Some(Store(store)) = ops.last()
-                    && live < HALF
-                {
-                    let OutputStoreKer { ptr, row_byte_stride, col_byte_stride, item_size } =
-                        corner(*store);
-                    for (m, n) in (0..HALF).flat_map(|m| (0..live).map(move |n| (m, n))) {
-                        let from = (stored.as_ptr() as *const u8).add(m * 64 + n * 4);
-                        ptr.offset(m as isize * row_byte_stride)
-                            .offset(n as isize * col_byte_stride)
-                            .copy_from_nonoverlapping(from, item_size);
+                quarter_ops.push(match *op {
+                    AddMatMul { .. } => {
+                        let quarters = products.next().unwrap() as *const i32;
+                        add_i32(quarters.add((m * 2 + n) * HALF), 64, 4)
                     }
+                    LoadTile(col_major, _) => add_i32(col_major.add(n * 2 * HALF + m), 4, 128),
+                    PerRowMin(v) => PerRowMin(v.add(m)),
+                    PerRowMax(v) => PerRowMax(v.add(m)),
+                    PerRowAdd(v) => PerRowAdd(v.add(m)),
+                    PerRowMul(v) => PerRowMul(v.add(m)),
+                    PerRowSub(v) => PerRowSub(v.add(m)),
+                    PerRowSubF(v) => PerRowSubF(v.add(m)),
+                    PerColMin(v) => PerColMin(v.add(n)),
+                    PerColMax(v) => PerColMax(v.add(n)),
+                    PerColAdd(v) => PerColAdd(v.add(n)),
+                    PerColMul(v) => PerColMul(v.add(n)),
+                    PerColSub(v) => PerColSub(v.add(n)),
+                    PerColSubF(v) => PerColSubF(v.add(n)),
+                    AddRowColProducts(rows, cols) => AddRowColProducts(rows.add(m), cols.add(n)),
+                    AddUnicast(store) => AddUnicast(corner(store)),
+                    Store(store) if partial => Store(OutputStoreKer {
+                        ptr: stored.as_mut_ptr() as _,
+                        row_byte_stride: 64,
+                        col_byte_stride: 4,
+                        ..store
+                    }),
+                    Store(store) => Store(corner(store)),
+                    Done
+                    | Clear
+                    | ScalarMin(_)
+                    | ScalarMax(_)
+                    | ScalarAdd(_)
+                    | ScalarMul(_)
+                    | ScalarSub(_)
+                    | ScalarSubF(_)
+                    | LeakyRelu(_)
+                    | QScale(..)
+                    | RoundingShiftRight(..)
+                    | ShiftLeft(_) => *op,
+                });
+            }
+            quarter_ops.push(Done);
+            let error = quarter(quarter_ops.as_ptr());
+            if error != 0 {
+                return error;
+            }
+            if let Some(Store(store)) = ops.last()
+                && partial
+            {
+                let OutputStoreKer { ptr, row_byte_stride, col_byte_stride, item_size } =
+                    corner(*store);
+                for (m, n) in (0..live.rows).flat_map(|m| (0..live.columns).map(move |n| (m, n))) {
+                    let from = (stored.as_ptr() as *const u8).add(m * 64 + n * 4);
+                    ptr.offset(m as isize * row_byte_stride)
+                        .offset(n as isize * col_byte_stride)
+                        .copy_from_nonoverlapping(from, item_size);
                 }
             }
         }

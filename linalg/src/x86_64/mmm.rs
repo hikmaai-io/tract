@@ -327,7 +327,7 @@ MMMExternKernel! { x86_64; avx512amx_mmm_i32_16x16<i32>(16,16)@(64,4) isa(X86_64
 // leaves all but the product to the 16x16 kernel.
 #[cfg(tract_amx_int8)]
 MMMRustKernel! { x86_64; super::amx_32x32::kernel => avx512amx_mmm_i32_32x32<i32>(32,32)@(64,4) isa(X86_64Avx512f, X86_64AmxInt8)
-    packing[1] = i8i8 => |k| k.with_thread_setup(super::amx::tiles_16x16::SETUP).with_live_columns_store().with_packing(PackedAmxA::new(32), PackedI8K4::new(32).with_k_alignment(64).with_tail(16));
+    packing[1] = i8i8 => |k| k.with_thread_setup(super::amx::tiles_16x16::SETUP).with_live_columns_store().with_live_rows_store().with_packing(PackedAmxA::new(32), PackedI8K4::new(32).with_k_alignment(64).with_tail(16));
 
     boost(|| 101)
     store(i8)
