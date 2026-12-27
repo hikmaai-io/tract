@@ -14,6 +14,7 @@ pub mod silu;
 mod softmax;
 
 pub use self::byte_sum::OptByteSum;
+pub use self::byte_sum::OptZeroPointTerms;
 pub use self::clamped_swiglu::ClampedSwiGlu;
 pub use self::data_formats::{BaseDataShape, DataFormat, DataShape, SymDataShape};
 pub use self::gelu_approximate::GeluApproximate;

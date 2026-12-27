@@ -105,15 +105,20 @@ pub(crate) fn compensate_zero_points(
     let b0 =
         model.wire_node(format!("{name}.cast_b0"), ops::cast::cast(i32::datum_type()), &[b0])?[0];
 
+    let a0_k_minus_a = center_sum(model, name, k, a0, sum_a)?;
+    add_zero_point_terms(model, name, result, a0, b0, a0_k_minus_a, sum_b)
+}
+
+/// `a0 * k - sum(A)`, all i32, from the sum over the `k` values of A.
+pub(crate) fn center_sum(
+    model: &mut TypedModel,
+    name: &str,
+    k: TDim,
+    a0: OutletId,
+    sum_a: OutletId,
+) -> TractResult<OutletId> {
     let k = model.add_const(format!("{name}.k"), rctensor0(k))?;
     let k = model.wire_node(format!("{name}.cast_k"), ops::cast::cast(i32::datum_type()), &[k])?[0];
-
-    let a0_sum_b = wire_with_rank_broadcast(
-        format!("{name}.a0_sum_b"),
-        model,
-        ops::math::mul(),
-        &[a0, sum_b],
-    )?[0];
 
     let a0_k =
         wire_with_rank_broadcast(format!("{name}.a0_k"), model, ops::math::mul(), &[a0, k])?[0];
@@ -123,6 +128,27 @@ pub(crate) fn compensate_zero_points(
         model,
         ops::math::sub(),
         &[a0_k, sum_a],
+    )?[0];
+
+    Ok(a0_k_minus_a)
+}
+
+/// Adds to `result`, the product of the stored values `A.B`, the terms of the zero points:
+/// `b0 * (a0 * k - sum(A)) - a0 * sum(B)`. All are i32.
+pub(crate) fn add_zero_point_terms(
+    model: &mut TypedModel,
+    name: &str,
+    result: OutletId,
+    a0: OutletId,
+    b0: OutletId,
+    a0_k_minus_a: OutletId,
+    sum_b: OutletId,
+) -> TractResult<OutletId> {
+    let a0_sum_b = wire_with_rank_broadcast(
+        format!("{name}.a0_sum_b"),
+        model,
+        ops::math::mul(),
+        &[a0, sum_b],
     )?[0];
 
     let b0_a = wire_with_rank_broadcast(

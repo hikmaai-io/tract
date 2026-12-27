@@ -13,9 +13,9 @@ use crate::ops::matmul::optimized::{
 };
 use crate::ops::matmul::pack::{OptMatMulPack, OptSimpleMatMulPack};
 use crate::ops::matmul::quant::{
-    combine_scales, compensate_zero_points, requant, wire_ensure_q8_flavour,
+    add_zero_point_terms, center_sum, combine_scales, requant, wire_ensure_q8_flavour,
 };
-use crate::ops::nn::{Reduce, Reducer};
+use crate::ops::nn::{OptZeroPointTerms, Reduce, Reducer};
 
 pub fn merge_consecutive_same_role_axes(model: &mut TypedModel) -> TractResult<()> {
     Rewriter::default()
@@ -834,7 +834,14 @@ fn wire_axes_fix(
     mapping: &AxesMapping,
     mut outlet: TVec<OutletId>,
 ) -> TractResult<TVec<OutletId>> {
-    for (ix, axis_op) in mapping.translate_to_axis_ops()?.into_iter().enumerate() {
+    let axis_ops = mapping.translate_to_axis_ops()?;
+    if let [AxisOp::Rm(removed), AxisOp::Add(added)] = &*axis_ops
+        && removed == added
+        && patch.outlet_fact(outlet[0])?.shape[*removed].is_one()
+    {
+        return Ok(outlet);
+    }
+    for (ix, axis_op) in axis_ops.into_iter().enumerate() {
         outlet = patch.wire_node(format!("{name}.fix_{var}.{ix})"), axis_op, &outlet)?;
     }
     Ok(outlet)
@@ -864,6 +871,39 @@ fn wire_sum_over_k(
     patch.wire_node(format!("{name}.sum_{operand}"), reduce, &as_i32)
 }
 
+/// The sum over `axis` (k) of the quantized operand `input` in one node with its zero point, both
+/// i32: that of [`wire_sum_over_k`], or if `centered` the one of [`center_sum`]. `stored` and
+/// `zero_point` are the operand and its zero point before `input` was made i8.
+///
+/// None if one is a constant, whose part is computed once for all instead, or if there are several
+/// zero points.
+#[allow(clippy::too_many_arguments)]
+fn wire_zero_point_terms(
+    patch: &mut TypedModelPatch,
+    name: &str,
+    operand: &str,
+    input: OutletId,
+    axis: usize,
+    stored: OutletId,
+    zero_point: OutletId,
+    centered: bool,
+    zero_point_rank: usize,
+) -> TractResult<Option<TVec<OutletId>>> {
+    let zero_point_fact = patch.outlet_fact(zero_point)?;
+    rule_if!(zero_point_fact.konst.is_none() && zero_point_fact.shape.volume().is_one());
+    rule_if!(patch.outlet_fact(input)?.konst.is_none());
+    rule_if!(patch.outlet_fact(input)?.datum_type == i8::datum_type());
+    let offset =
+        if patch.outlet_fact(stored)?.datum_type.unquantized().is_signed() { 0 } else { 128 };
+    patch
+        .wire_node(
+            format!("{name}.terms_{operand}"),
+            OptZeroPointTerms { axis, offset, centered, zero_point_rank },
+            &[input, zero_point],
+        )
+        .map(Some)
+}
+
 fn dequant(
     model: &TypedModel,
     node: &TypedNode,
@@ -876,6 +916,7 @@ fn dequant(
     let k_axis = op.k_axis();
 
     let mut taps = patch.taps(model, &node.inputs)?;
+    let stored = taps.clone();
     for (slot, tap) in taps.iter_mut().enumerate().skip(3) {
         *tap = wire_axes_fix(
             &mut patch,
@@ -899,13 +940,30 @@ fn dequant(
         &[a, b],
     )?;
 
-    let sum_a = wire_sum_over_k(&mut patch, name, "a", a, k_axis.inputs[0][0])?;
-    let sum_b = wire_sum_over_k(&mut patch, name, "b", b, k_axis.inputs[1][0])?;
-
-    let sum_a =
-        wire_axes_fix(&mut patch, name, "sum_a", &op.axes.extract_sub_mapping(&[0], &[0])?, sum_a)?;
-    let sum_b =
-        wire_axes_fix(&mut patch, name, "sum_b", &op.axes.extract_sub_mapping(&[1], &[0])?, sum_b)?;
+    let (a_mapping, b_mapping) =
+        (op.axes.extract_sub_mapping(&[0], &[0])?, op.axes.extract_sub_mapping(&[1], &[0])?);
+    let (k_in_a, k_in_b) = (k_axis.inputs[0][0], k_axis.inputs[1][0]);
+    let rank = patch.outlet_fact(output[0])?.rank();
+    let a_terms =
+        wire_zero_point_terms(&mut patch, name, "a", a, k_in_a, stored[0], stored[3], true, rank)?;
+    let a0_k_minus_a = if let Some(terms) = a_terms {
+        a0 = terms[1];
+        wire_axes_fix(&mut patch, name, "sum_a", &a_mapping, tvec!(terms[0]))?[0]
+    } else {
+        let sum_a = wire_sum_over_k(&mut patch, name, "a", a, k_in_a)?;
+        let sum_a = wire_axes_fix(&mut patch, name, "sum_a", &a_mapping, sum_a)?;
+        let k = model.outlet_fact(node.inputs[0])?.shape[k_in_a].clone();
+        center_sum(&mut patch, name, k, a0, sum_a[0])?
+    };
+    let b_terms =
+        wire_zero_point_terms(&mut patch, name, "b", b, k_in_b, stored[1], stored[5], false, rank)?;
+    let sum_b = if let Some(terms) = b_terms {
+        b0 = terms[1];
+        tvec!(terms[0])
+    } else {
+        wire_sum_over_k(&mut patch, name, "b", b, k_in_b)?
+    };
+    let sum_b = wire_axes_fix(&mut patch, name, "sum_b", &b_mapping, sum_b)?;
     let bias = tvec!(bias);
     let bias =
         wire_axes_fix(&mut patch, name, "bias", &op.axes.extract_sub_mapping(&[2], &[0])?, bias)?;
@@ -914,8 +972,7 @@ fn dequant(
 
     output = patch.wire_node(format!("{name}.add_bias"), add(), &[output[0], bias[0]])?;
 
-    let k = model.outlet_fact(node.inputs[0])?.shape[k_axis.inputs[0][0]].clone();
-    let output = compensate_zero_points(&mut patch, name, output[0], k, a0, b0, sum_a[0], sum_b[0])
+    let output = add_zero_point_terms(&mut patch, name, output[0], a0, b0, a0_k_minus_a, sum_b[0])
         .context("Zero point compensation")?;
     let output = requant(&mut patch, name, output, op.out_dt, abc_scale, c0)?;
     patch.shunt_outside(model, node.id.into(), output)?;
