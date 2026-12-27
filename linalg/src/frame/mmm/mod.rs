@@ -123,6 +123,16 @@ pub trait MatMatMul: Debug + dyn_clone::DynClone + Send + Sync + std::any::Any {
         unsafe { self.run_rows_with_scratch_space(m, n, 0..m, scratch, non_linear) }
     }
 
+    /// Computes several `m × n` products one after the other, each from the next `len` of `specs`.
+    unsafe fn run_batch_with_scratch_space(
+        &self,
+        m: usize,
+        n: usize,
+        scratch: &mut dyn ScratchSpace,
+        specs: &[FusedSpec],
+        len: usize,
+    ) -> TractResult<()>;
+
     /// Computes the panels of the `m × n` output that hold some of its `rows`, and leaves the
     /// others alone.
     unsafe fn run_rows_with_scratch_space(
@@ -235,6 +245,27 @@ impl<K: MatMatMulKer> MatMatMul for K {
         scratch.downcast_ref::<ScratchSpaceImpl<K::Acc>>().is_some()
     }
 
+    unsafe fn run_batch_with_scratch_space(
+        &self,
+        m: usize,
+        n: usize,
+        scratch: &mut dyn ScratchSpace,
+        specs: &[FusedSpec],
+        len: usize,
+    ) -> TractResult<()> {
+        ensure!(len > 0 && specs.len() % len == 0);
+        unsafe {
+            let single_thread =
+                matches!(crate::multithread::current_tract_executor(), Executor::SingleThread);
+            let setup = self.thread_setup().filter(|_| single_thread);
+            let loaded = setup.map(|setup| LoadedThreadSetup::new(setup));
+            for specs in specs.chunks_exact(len) {
+                run_rows(self, m, n, 0..m, scratch, specs, loaded.is_some())?;
+            }
+            Ok(())
+        }
+    }
+
     unsafe fn run_rows_with_scratch_space(
         &self,
         m: usize,
@@ -243,68 +274,82 @@ impl<K: MatMatMulKer> MatMatMul for K {
         scratch: &mut dyn ScratchSpace,
         non_linear: &[FusedSpec],
     ) -> TractResult<()> {
-        ensure!(rows.start <= rows.end && rows.end <= m);
-        if rows.is_empty() {
-            return Ok(());
-        }
-        // Every AddMatMul must pass panels packed the way the named packing index
-        // expects; a mismatch reads the panels at the wrong stride and runs off the
-        // buffer. Guard it here so any caller — not just OptMatMul — is caught.
-        #[cfg(debug_assertions)]
-        {
-            use crate::pack::PackedFormat;
-            // Only raw PackedFormat panels can be read at the wrong stride; exotic
-            // inputs (lazy im2col, block-quant) materialise panels in the kernel's
-            // format via panel_bytes, so a differing wrapper type is fine. When both
-            // sides are PackedFormat, require same element type and row count
-            // (tolerating alignment/padding, but not an f16-vs-f32 element-size swap).
-            fn compatible(expected: &dyn MMMInputFormat, got: &dyn MMMInputFormat) -> bool {
-                if expected.dyn_eq(got) {
-                    return true;
-                }
-                match (expected.downcast_ref::<PackedFormat>(), got.downcast_ref::<PackedFormat>())
-                {
-                    (Some(e), Some(g)) => e.dt == g.dt && e.r == g.r,
-                    _ => true,
-                }
+        unsafe { run_rows(self, m, n, rows, scratch, non_linear, false) }
+    }
+}
+
+/// [`MatMatMul::run_rows_with_scratch_space`], where `setup_loaded` tells that this thread holds
+/// the [`ThreadSetup`] of `ker` and is the only one to run.
+unsafe fn run_rows<K: MatMatMulKer>(
+    ker: &K,
+    m: usize,
+    n: usize,
+    rows: Range<usize>,
+    scratch: &mut dyn ScratchSpace,
+    non_linear: &[FusedSpec],
+    setup_loaded: bool,
+) -> TractResult<()> {
+    ensure!(rows.start <= rows.end && rows.end <= m);
+    if rows.is_empty() {
+        return Ok(());
+    }
+    // Every AddMatMul must pass panels packed the way the named packing index
+    // expects; a mismatch reads the panels at the wrong stride and runs off the
+    // buffer. Guard it here so any caller — not just OptMatMul — is caught.
+    #[cfg(debug_assertions)]
+    {
+        use crate::pack::PackedFormat;
+        // Only raw PackedFormat panels can be read at the wrong stride; exotic
+        // inputs (lazy im2col, block-quant) materialise panels in the kernel's
+        // format via panel_bytes, so a differing wrapper type is fine. When both
+        // sides are PackedFormat, require same element type and row count
+        // (tolerating alignment/padding, but not an f16-vs-f32 element-size swap).
+        fn compatible(expected: &dyn MMMInputFormat, got: &dyn MMMInputFormat) -> bool {
+            if expected.dyn_eq(got) {
+                return true;
             }
-            for spec in non_linear {
-                if let FusedSpec::AddMatMul { a, b, packing } = spec {
-                    let (pa, pb) = &self.packings()[*packing];
-                    debug_assert!(
-                        compatible(&**pa, a.format()),
-                        "A packed as {:?} but {} packing {packing} expects {pa:?}",
-                        a.format(),
-                        self.name(),
-                    );
-                    debug_assert!(
-                        compatible(&**pb, b.format()),
-                        "B packed as {:?} but {} packing {packing} expects {pb:?}",
-                        b.format(),
-                        self.name(),
-                    );
-                }
+            match (expected.downcast_ref::<PackedFormat>(), got.downcast_ref::<PackedFormat>()) {
+                (Some(e), Some(g)) => e.dt == g.dt && e.r == g.r,
+                _ => true,
             }
         }
-        unsafe {
-            let scratch = scratch
-                .downcast_mut::<ScratchSpaceImpl<K::Acc>>()
-                .context("Wrong scratch space type")?;
-            scratch.prepare(self, m, n, non_linear)?;
-            if n == 1 && self.nr() == 1 && rows == (0..m) {
-                run_with_scratch_space_vec(self, m, scratch, non_linear)
-            } else {
-                #[cfg(target_arch = "riscv64")]
-                crate::riscv64::refresh_tlb_before_matmul(m * n * scratch.matmul_k);
-                run_with_scratch_space_2d(
-                    self,
-                    rows,
-                    n,
-                    scratch.prefer_col_outer,
-                    scratch,
-                    non_linear,
-                )
+        for spec in non_linear {
+            if let FusedSpec::AddMatMul { a, b, packing } = spec {
+                let (pa, pb) = &ker.packings()[*packing];
+                debug_assert!(
+                    compatible(&**pa, a.format()),
+                    "A packed as {:?} but {} packing {packing} expects {pa:?}",
+                    a.format(),
+                    ker.name(),
+                );
+                debug_assert!(
+                    compatible(&**pb, b.format()),
+                    "B packed as {:?} but {} packing {packing} expects {pb:?}",
+                    b.format(),
+                    ker.name(),
+                );
             }
+        }
+    }
+    unsafe {
+        let scratch = scratch
+            .downcast_mut::<ScratchSpaceImpl<K::Acc>>()
+            .context("Wrong scratch space type")?;
+        scratch.prepare(ker, m, n, non_linear)?;
+        if n == 1 && ker.nr() == 1 && rows == (0..m) {
+            run_with_scratch_space_vec(ker, m, scratch, non_linear)
+        } else {
+            #[cfg(target_arch = "riscv64")]
+            crate::riscv64::refresh_tlb_before_matmul(m * n * scratch.matmul_k);
+            run_with_scratch_space_2d(
+                ker,
+                rows,
+                n,
+                scratch.prefer_col_outer,
+                scratch,
+                non_linear,
+                setup_loaded,
+            )
         }
     }
 }
@@ -556,6 +601,7 @@ unsafe fn run_blocked<K: MatMatMulKer>(
     llc_share: usize,
     scratch: &ScratchSpaceImpl<K::Acc>,
     non_linear: &[FusedSpec],
+    setup_loaded: bool,
 ) -> TractResult<()> {
     unsafe {
         let panel = scratch.panel_bytes;
@@ -568,7 +614,8 @@ unsafe fn run_blocked<K: MatMatMulKer>(
             let blk_outer = outer_block_edge(panel, blk, m_panels, n_panels, llc_share);
             (blk, blk_outer, col_outer)
         };
-        let _setup = ker.thread_setup().map(|setup| LoadedThreadSetup::new(setup));
+        let setup = ker.thread_setup().filter(|_| !setup_loaded);
+        let _loaded = setup.map(|setup| LoadedThreadSetup::new(setup));
         scratch.run_in_tls_scope(|scratch, tls| {
             for_each_blocked_tile(m, n, blk, blk_outer, col_outer, |ia, ib| {
                 scratch.run_one_tile(ker, non_linear, tls, ia, ib)
@@ -589,6 +636,7 @@ unsafe fn run_with_scratch_space_2d<K: MatMatMulKer>(
     col_outer: bool,
     scratch: &ScratchSpaceImpl<K::Acc>,
     non_linear: &[FusedSpec],
+    setup_loaded: bool,
 ) -> TractResult<()> {
     unsafe {
         let m_panels = rows.start / ker.mr()..rows.end.divceil(ker.mr());
@@ -605,12 +653,20 @@ unsafe fn run_with_scratch_space_2d<K: MatMatMulKer>(
                 concurrency,
                 scratch,
                 non_linear,
+                false,
             )
         };
         match crate::multithread::current_tract_executor() {
-            Executor::SingleThread => {
-                run_blocked(ker, m_panels, 0..n_panels, col_outer, 1, scratch, non_linear)
-            }
+            Executor::SingleThread => run_blocked(
+                ker,
+                m_panels,
+                0..n_panels,
+                col_outer,
+                1,
+                scratch,
+                non_linear,
+                setup_loaded,
+            ),
             #[cfg(feature = "multithread-mm")]
             executor => chunked_dispatch(
                 dispatch_pool(&executor),

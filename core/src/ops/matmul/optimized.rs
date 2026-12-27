@@ -639,7 +639,6 @@ impl OptMatMul {
                 mmm.run_with_scratch_space(m, n, scratch.as_mut(), &uops)?;
                 Ok(tvec!(c.into_tvalue()))
             } else {
-                let mut uops = vec![FusedSpec::ShiftLeft(0); self.micro_ops.len()];
                 let mut looping_shape: TVec<usize> = c_shape.to_smallvec();
                 if let Some(ax) = self.c_m_axis {
                     looping_shape[ax] = 1;
@@ -648,40 +647,29 @@ impl OptMatMul {
                     looping_shape[ax] = 1;
                 }
                 let n_items = looping_shape.iter().product::<usize>();
+                let len = self.micro_ops.len();
+                let mut uops: Vec<FusedSpec> = Vec::with_capacity(n_items * len);
+                for c_coords in indices(&*looping_shape) {
+                    for o in &self.micro_ops {
+                        uops.push(o.resolve(&inputs, c_coords.slice(), &mut c, mmm, mode));
+                    }
+                }
+                let run =
+                    |items: std::ops::Range<usize>,
+                     scratch: &mut dyn tract_linalg::mmm::ScratchSpace| {
+                        let uops = &uops[items.start * len..items.end * len];
+                        mmm.run_batch_with_scratch_space(m, n, scratch, uops, len)
+                            .context("In mmm.run_batch_with_scratch_space")
+                    };
                 if let Some(groups) = self.batch_groups(ctx, mmm, m, n, n_items) {
-                    let items: Vec<TVec<FusedSpec>> = indices(&*looping_shape)
-                        .into_iter()
-                        .map(|c_coords| {
-                            self.micro_ops
-                                .iter()
-                                .map(|o| o.resolve(&inputs, c_coords.slice(), &mut c, mmm, mode))
-                                .collect()
-                        })
-                        .collect();
-                    tract_linalg::multithread::par_ranges(items.len(), groups, |range| {
+                    tract_linalg::multithread::par_ranges(n_items, groups, |range| {
                         let mut scratch = mmm.allocate_scratch_space();
                         multithread_tract_scope(Executor::SingleThread, || {
-                            for uops in &items[range] {
-                                mmm.run_with_scratch_space(m, n, scratch.as_mut(), uops)
-                                    .context("In mmm.run_with_scratch_space")?;
-                            }
-                            Ok(())
+                            run(range, scratch.as_mut())
                         })
                     })?;
-                    return Ok(tvec!(c.into_tvalue()));
-                }
-                for c_coords in indices(&*looping_shape) {
-                    for ix in 0..self.micro_ops.len() {
-                        *uops.get_unchecked_mut(ix) = self.micro_ops.get_unchecked(ix).resolve(
-                            &inputs,
-                            c_coords.slice(),
-                            &mut c,
-                            mmm,
-                            mode,
-                        );
-                    }
-                    mmm.run_with_scratch_space(m, n, scratch.as_mut(), &uops)
-                        .context("In mmm.run_with_scratch_space")?;
+                } else {
+                    run(0..n_items, scratch.as_mut())?;
                 }
                 Ok(tvec!(c.into_tvalue()))
             }
