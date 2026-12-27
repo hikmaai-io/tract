@@ -232,33 +232,24 @@
     mov         x9, #{{nr}}
     {% endif %}
 
-    // The dynamic-quantised hot path is exactly [Clear, AddMatMul i8i8, Store i32]: the
-    // validated sequence skips the spec walk.
+    // A chain that starts with Clear then the product of an i8i8 packing has no tile to load before
+    // the product.
     ldr         x2, [x0]
     cmp         x2, #1
     b.ne        .non_linear
     ldr         x2, [x0, #40]
     cmp         x2, #28
     b.ne        .non_linear
-    ldr         x2, [x0, #80]
-    cmp         x2, #27
-    b.ne        .non_linear
-    ldr         x2, [x0, #120]
-    cbnz        x2, .non_linear
-    ldr         x5, [x0, #72]
-    and         x2, x5, #255
-    cmp         x2, #1
-    b.ne        .non_linear
-    ldr         x2, [x0, #112]
-    cmp         x2, #4
-    b.ne        .non_linear
-    ldr         x3, [x0, #48]
+    ldp         x3, x1, [x0, #48]           // k, a
     cbz         x3, .non_linear
+    ldp         x2, x5, [x0, #64]           // b, packing
+    and         x4, x5, #255
+    cmp         x4, #1
+    b.ne        .non_linear
 
     {% for r in range(first, 32) %}
-    eor         v{{r}}.16b, v{{r}}.16b, v{{r}}.16b
+    movi        v{{r}}.4s, #0
     {% endfor %}
-    ldp         x1, x2, [x0, #56]
     {{ count_live_columns() }}
     {% if i8mm %}
     {{ mmla_loop("fasti8") }}
@@ -266,19 +257,10 @@
     {% else %}
     {{ dot_loop("fasti8") }}
     {% endif %}
-    add         x0, x0, #80
-    ldp         x5, x6, [x0, #8]
-    ldr         x7, [x0, #24]
-    {{ first_column() }}
-    cmp         x6, #4
-    b.ne        .store
-    {% for col in range(first // 2, 16) %}
-    st1         { v{{col * 2}}.4s, v{{col * 2 + 1}}.4s }, [ x5 ]
-    {{ next_column(".fast_stored") }}
-    {% endfor %}
-.fast_stored:
-    mov         x0, #0
-    b           .return
+    ldr         x2, [x0, #80]!
+    cmp         x2, #27
+    b.eq        .store
+    b           .non_linear
 
 {% include "dispatcher.j2" %}
 
