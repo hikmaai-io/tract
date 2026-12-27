@@ -115,6 +115,15 @@ fn m_axis_contiguous(model: &TypedModel, node: &TypedNode, op: &EinSumMatMul) ->
     fact.shape.iter().skip(cm + 1).all(|d| d.is_one())
 }
 
+/// The kernel for as many rows as columns, in unknown number, as in self-attention. A single
+/// column then comes with a single row, too small a product to need a GEMV, and a product of few
+/// rows and columns pads both to the tile: among the largest tiles, the squarest one.
+fn largest_squarest_tile(suitable: &[Impl]) -> Option<usize> {
+    suitable.iter().position_max_by_key(|(k, _, pe)| {
+        (k.nr() > 1, pe.is_none(), k.mr() * k.nr(), std::cmp::Reverse(k.mr().max(k.nr())))
+    })
+}
+
 pub fn strategize(model: &TypedModel, node: &TypedNode, op: &EinSumMatMul) -> TractResult<Strat> {
     let query = query(model, node, op)?;
     let mut suitable = tract_linalg::MmmDispatch::native().suitable(&query);
@@ -159,6 +168,11 @@ pub fn strategize(model: &TypedModel, node: &TypedNode, op: &EinSumMatMul) -> Tr
         return Ok(single_strat(suitable.remove(0)));
     }
     if let Some(ix) = pick_by_shape(&query, &suitable) {
+        return Ok(single_strat(suitable.swap_remove(ix)));
+    }
+    if op.m == op.n
+        && let Some(ix) = largest_squarest_tile(&suitable)
+    {
         return Ok(single_strat(suitable.swap_remove(ix)));
     }
     let mut grouped_by_left_packing = Vec::<(&dyn MMMInputFormat, Vec<_>)>::new();
@@ -332,6 +346,38 @@ mod sme_strided_store {
         let mm = model.nodes.iter().find_map(|n| n.op_as::<OptMatMul>()).expect("OptMatMul");
         let name = mm.mmm[0].name();
         assert!(name.starts_with("apple_amx"), "long-K strided-n GEMM selected {name}");
+    }
+}
+
+#[cfg(test)]
+mod symbolic_square {
+    use crate::internal::*;
+    use crate::ops::einsum::EinSum;
+    use crate::ops::matmul::optimized::OptMatMul;
+    use tract_ndarray::{Array2, Ix2};
+
+    #[test]
+    fn as_many_rows_as_columns_run_on_one_kernel() -> TractResult<()> {
+        let k = 5;
+        let mut model = TypedModel::default();
+        let s = model.symbols.sym("S").to_dim();
+        let a = model.add_source("a", f32::fact(dims![s.clone(), k]))?;
+        let b = model.add_source("b", f32::fact(dims![k, s]))?;
+        let mm = EinSum::new("mk,kn->mn".parse()?, f32::datum_type());
+        let out = model.wire_node("mm", mm, &[a, b])?;
+        model.select_output_outlets(&out)?;
+        let model = model.into_optimized()?;
+        let mm = model.nodes().iter().find_map(|n| n.op_as::<OptMatMul>()).context("OptMatMul")?;
+        ensure!(mm.mmm.len() == 1 && mm.mmm[0].nr() > 1, "{:?}", mm.mmm);
+        let model = model.into_runnable()?;
+        for s in [1, 2, 13, 70] {
+            let a = Array2::from_shape_fn((s, k), |(m, k)| ((m * 7 + k * 3) % 11) as f32 - 5.0);
+            let b = Array2::from_shape_fn((k, s), |(k, n)| ((n * 5 + k * 2) % 13) as f32 - 6.0);
+            let found = model.run(tvec!(a.clone().into_tvalue(), b.clone().into_tvalue()))?;
+            let found = found[0].to_plain_array_view::<f32>()?.into_dimensionality::<Ix2>()?;
+            assert_eq!(found, a.dot(&b), "{s} rows");
+        }
+        Ok(())
     }
 }
 
