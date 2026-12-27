@@ -1,5 +1,6 @@
 {# vim: set syntax=asm : #}
-// void avx512amx_product_i32_32x32(a, b, chunks, second_block, live_columns, quarters), System V ABI.
+// void avx512amx_product_i32_32x32(a, b, chunks, second_block, live_columns, quarters, ask),
+// System V ABI.
 //
 // The int8 product of 32 rows by 32 columns, in four tiles of accumulators for two of A and two of
 // B: a tdpbssd takes one tile load, where a single tile of accumulators takes two.
@@ -13,15 +14,37 @@
 //   r9   quarters      the output, 64-byte aligned: four row-major 16x16 i32, the first 16 rows by
 //                      the first 16 columns, then by the others, then the other rows alike. Those
 //                      of rows or columns that are not computed are left undefined
+//   [rsp + 8]          ask: what of A is prefetched. 0: a page ahead. 1: two steps ahead, on to the
+//                      next panel. 2: the next panel, in eight places at once
 
-{# Asks for the rows of A of the step that comes a page later: the hardware prefetchers stop at the
-end of a page, and the panels of A are read once. #}
-{% macro prefetch_a() %}
-    {% for block in ["rdi", "r10"] %}
+{# Asks for 32 rows of A, once per step. With r8, for four in each eighth of the next panel, from r11
+and rbx. Else for 16 at r11 and 16 at r12 bytes past the second block. When rbx steps are left, r11
+has come to the end of the first block, and goes on to the second block of the next panel, whose
+first block follows the second block of this one. #}
+{% macro ask_for_a(id) %}
+    test        r8, r8
+    jz          {{L}}in_order_{{id}}
+    {% for half in ["r11", "rbx"] %}
+    {% for eighth in ["", " + r8", " + r8 * 2", " + r12"] %}
+    {% for row in range(0, 4) %}
+    prefetcht1  [{{half}}{{eighth}} + {{row * 64}}]
+    {% endfor %}
+    {% endfor %}
+    add         {{half}}, 256
+    {% endfor %}
+    jmp         {{L}}asked_{{id}}
+{{L}}in_order_{{id}}:
+    cmp         rdx, rbx
+    jne         {{L}}same_panel_{{id}}
+    lea         r11, [r11 + rcx * 2]
+{{L}}same_panel_{{id}}:
+    {% for block in ["r11", "r10 + r12"] %}
     {% for row in range(0, 16) %}
-    prefetcht0  [{{block}} + {{4096 + row * 64}}]
+    prefetcht0  [{{block}} + {{row * 64}}]
     {% endfor %}
     {% endfor %}
+    add         r11, 1024
+{{L}}asked_{{id}}:
 {% endmacro %}
 
 .intel_syntax noprefix
@@ -35,6 +58,10 @@ end of a page, and the panels of A are read once. #}
 .cfi_offset rbp, -16
     mov         rbp, rsp
 .cfi_def_cfa_register rbp
+    push        rbx
+.cfi_offset rbx, -24
+    push        r12
+.cfi_offset r12, -32
     sub         rsp, 64
     and         rsp, -64
 
@@ -53,21 +80,43 @@ end of a page, and the panels of A are read once. #}
     // rax <- 64, the byte stride of the rows of A, and half that of B, or all of it if it has 16
     // columns only.
     // r10 <- the second block of A.
+    // [rsp + 8] <- the steps, [rsp + 16] <- the live columns.
     mov         rax, 64
     lea         r10, [rdi + rcx]
+    mov         [rsp + 8], rdx
 
     {% for tile in range(0, 4) %}
     tilezero    tmm{{tile}}
     {% endfor %}
 
-    cmp         r8, 16
+    // What ask_for_a takes: rbx is 0 if r11 stays in the block, and r8 is 0 but for the last case.
+    mov         [rsp + 16], r8
+    xor         r8d, r8d
+    xor         ebx, ebx
+    mov         r12d, 4096
+    cmp         dword ptr [rbp + 16], 1
+    jb          {{L}}ask_ahead
+    mov         ebx, 2
+    mov         r12d, 2048
+    je          {{L}}ask_ahead
+    lea         r11, [rdi + rcx * 2]
+    lea         rbx, [r11 + rcx]
+    mov         r8, rcx
+    shr         r8, 2
+    lea         r12, [r8 + r8 * 2]
+    jmp         {{L}}asks
+{{L}}ask_ahead:
+    lea         r11, [rdi + r12]
+{{L}}asks:
+
+    cmp         qword ptr [rsp + 16], 16
     jbe         {{L}}half_the_columns
     test        rcx, rcx
     jz          {{L}}half_the_rows
 
 .p2align 5
 {{L}}whole_tile:
-    {{ prefetch_a() }}
+    {{ ask_for_a("whole_tile") }}
     tileloadd   tmm4, [rdi + rax * 1]
     tileloadd   tmm6, [rsi + rax * 2]
     tdpbssd     tmm0, tmm4, tmm6
@@ -104,14 +153,13 @@ end of a page, and the panels of A are read once. #}
     // The result of a tdpbssd takes 52 cycles and one starts every 16: the steps go in turn to two
     // pairs of accumulators, the second one unused if there is one step.
 {{L}}half_the_columns:
-    mov         r8, rdx
     test        rcx, rcx
     jz          {{L}}quarter
 
 .p2align 5
 {{L}}half_the_columns_loop:
     {% for pair in range(0, 2) %}
-    {{ prefetch_a() }}
+    {{ ask_for_a("half_the_columns_" ~ pair) }}
     tileloadd   tmm4, [rdi + rax * 1]
     tileloadd   tmm6, [rsi + rax * 1]
     tdpbssd     tmm{{pair}}, tmm4, tmm6
@@ -141,7 +189,7 @@ end of a page, and the panels of A are read once. #}
 {{L}}sum_the_pairs:
     {% for quarter in [0, 2] %}
     tilestored  [r9 + rax * 1 + {{quarter * 1024}}], tmm{{quarter}}
-    cmp         r8, 1
+    cmp         qword ptr [rsp + 8], 1
     je          {{L}}summed_{{quarter}}
     tilestored  [r9 + rax * 1 + {{quarter * 1024 + 1024}}], tmm{{quarter + 1}}
     {% for row in range(0, 16) %}
@@ -160,6 +208,8 @@ end of a page, and the panels of A are read once. #}
     tilerelease
 {{L}}keep_configuration:
     vzeroupper
+    mov         r12, [rbp - 16]
+    mov         rbx, [rbp - 8]
     mov         rsp, rbp
     pop         rbp
 .cfi_def_cfa rsp, 8

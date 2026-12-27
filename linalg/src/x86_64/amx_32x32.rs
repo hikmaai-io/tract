@@ -3,14 +3,16 @@
 
 use std::arch::x86_64::*;
 use std::mem::MaybeUninit;
+use std::sync::OnceLock;
 
 use tract_data::internal::tract_smallvec::SmallVec;
 
+use crate::ace::detect::imp::cpuid;
 use crate::frame::mmm::{FusedKerSpec, OutputStoreKer};
 
 extern_kernel!(fn avx512amx_product_i32_32x32(
     a: *const u8, b: *const u8, chunks: usize, second_block: usize, live_columns: usize,
-    quarters: *mut i32
+    quarters: *mut i32, ask: u32
 ) -> ());
 extern_kernel!(fn avx512amx_mmm_i32_16x16(op: *const FusedKerSpec<i32>) -> isize);
 
@@ -65,7 +67,7 @@ struct QuantizedTile<'a> {
     k: usize,
     a: *const u8,
     b: *const u8,
-    live: Live,
+    packing: usize,
     corrections: &'a [FusedKerSpec<i32>],
     store: OutputStoreKer,
 }
@@ -96,7 +98,7 @@ impl QuantizedTile<'_> {
                     k,
                     a,
                     b,
-                    live: Live::of(packing),
+                    packing,
                     corrections: std::slice::from_raw_parts(first, len),
                     store,
                 }
@@ -108,9 +110,9 @@ impl QuantizedTile<'_> {
     unsafe fn run(&self) {
         unsafe {
             let mut quarters = MaybeUninit::<Quarters>::uninit();
-            product(self.k, self.a, self.b, self.live, quarters.as_mut_ptr());
+            product(self.k, self.a, self.b, self.packing, quarters.as_mut_ptr());
             let quarters = quarters.as_ptr() as *const i32;
-            for (m, n, live) in self.live.quarters() {
+            for (m, n, live) in Live::of(self.packing).quarters() {
                 let quarter = quarters.add((m * 2 + n) * HALF);
                 let mut tile: [__m512i; HALF] =
                     std::array::from_fn(|row| _mm512_load_si512(quarter.add(row * HALF) as _));
@@ -216,10 +218,38 @@ fn transpose(rows: &mut [__m512i; HALF]) {
     }
 }
 
-unsafe fn product(k: usize, a: *const u8, b: *const u8, live: Live, to: *mut Quarters) {
+/// What a product asks memory for ahead of its reads.
+#[derive(Clone, Copy)]
+#[repr(u32)]
+enum Ask {
+    /// The rows of A that come a page later.
+    PageLater = 0,
+    /// The rows of A that come two steps later, on to the next panel.
+    InOrder = 1,
+    /// The next panel of A, in several places at once.
+    SeveralPlaces = 2,
+}
+
+impl Ask {
+    fn of(packing: usize) -> Ask {
+        static NEXT_PANEL: OnceLock<Ask> = OnceLock::new();
+        if packing & (1 << 24) == 0 {
+            return Ask::PageLater;
+        }
+        // From Granite Rapids on, the first one with AMX-FP16, the cores load tiles faster in order.
+        *NEXT_PANEL.get_or_init(|| {
+            let amx_fp16 = cpuid(7, 1).eax & (1 << 21) != 0;
+            if amx_fp16 { Ask::InOrder } else { Ask::SeveralPlaces }
+        })
+    }
+}
+
+unsafe fn product(k: usize, a: *const u8, b: *const u8, packing: usize, to: *mut Quarters) {
+    let live = Live::of(packing);
     let chunks = k.div_ceil(64);
     let second_block = if live.rows > HALF { chunks * 64 * HALF } else { 0 };
-    unsafe { avx512amx_product_i32_32x32(a, b, chunks, second_block, live.columns, to as _) }
+    let ask = Ask::of(packing) as u32;
+    unsafe { avx512amx_product_i32_32x32(a, b, chunks, second_block, live.columns, to as _, ask) }
 }
 
 /// # Safety
@@ -233,17 +263,17 @@ pub unsafe fn kernel(ops: *const FusedKerSpec<i32>) -> isize {
         }
         by_quarters(
             ops,
-            |k, a, b, live, quarters| product(k, a, b, live, quarters),
+            |k, a, b, packing, quarters| product(k, a, b, packing, quarters),
             |ops| avx512amx_mmm_i32_16x16(ops),
         )
     }
 }
 
-/// Runs `ops` with `product` for the int8 products, from K, A, B and the live part, and `quarter`,
+/// Runs `ops` with `product` for the int8 products, from K, A, B and their packing, and `quarter`,
 /// a 16x16 kernel, for all the rest.
 unsafe fn by_quarters(
     ops: *const FusedKerSpec<i32>,
-    product: impl Fn(usize, *const u8, *const u8, Live, *mut Quarters),
+    product: impl Fn(usize, *const u8, *const u8, usize, *mut Quarters),
     quarter: impl Fn(*const FusedKerSpec<i32>) -> isize,
 ) -> isize {
     use FusedKerSpec::*;
@@ -262,12 +292,11 @@ unsafe fn by_quarters(
                     others[products - 1].as_mut_ptr()
                 };
                 products += 1;
-                let of_product = Live::of(packing);
-                live = live.min(of_product);
+                live = live.min(Live::of(packing));
                 if packing & 0xff == 0 || k == 0 {
                     i32_product(k, pa as _, pb as _, quarters);
                 } else {
-                    product(k, pa, pb, of_product, quarters);
+                    product(k, pa, pb, packing, quarters);
                 }
             }
             len += 1;
