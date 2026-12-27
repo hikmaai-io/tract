@@ -2,7 +2,7 @@ use tract_linalg::mmm::{
     EagerPackedInput, MMMInputFormat, MMMInputValue, MatMatMul, PackedExoticFact,
     PackedMatrixStorage,
 };
-use tract_linalg::pack::{PackedFormat, PackedI8K4, PackingWriter};
+use tract_linalg::pack::{PackedFormat, PackedI8K4, PackedI8K8, PackingWriter};
 
 use crate::internal::*;
 use ndarray::prelude::*;
@@ -24,7 +24,8 @@ struct SymbolicGeometry {
     group: usize,
     pool_spec: PoolSpec,
     pool_geometry: PoolGeometry,
-    // The kernel's activation packing: PackedFormat (K-major) or PackedI8K4 (K=4-inner).
+    // The kernel's activation packing: PackedFormat (K-major), or PackedI8K4 or PackedI8K8
+    // (K=4 or 8-inner).
     out_format: Box<dyn MMMInputFormat>,
     k: usize,
 }
@@ -151,9 +152,9 @@ impl EvalOp for Im2Col {
             }
             let dt = input.datum_type();
             let r = geometry.out_format.r();
-            // Buffer geometry. zero_init for PackedI8K4: the K=4-inner writer skips
-            // the K-padding lanes (k..k_aligned), which SMOPA accumulates — they must
-            // be 0. PackedFormat has no K padding; its mn-padding lanes are computed
+            // Buffer geometry. zero_init for PackedI8K4 and PackedI8K8: their writer
+            // skips the K-padding lanes (k..k_aligned), which the kernels accumulate — they
+            // must be 0. PackedFormat has no K padding; its mn-padding lanes are computed
             // on (then discarded) by the kernel, so the partial last panel still
             // needs zeroing — garbage there decodes to denormals that stall the fp
             // pipeline. Done after allocation below.
@@ -162,6 +163,8 @@ impl EvalOp for Im2Col {
                     (pf.single_panel_len(geometry.k), pf.alignment(), false)
                 } else if let Some(p4) = geometry.out_format.downcast_ref::<PackedI8K4>() {
                     (p4.single_panel_len(geometry.k), p4.alignment(), true)
+                } else if let Some(p8) = geometry.out_format.downcast_ref::<PackedI8K8>() {
+                    (p8.single_panel_len(geometry.k), p8.alignment(), true)
                 } else {
                     bail!("Im2Col: unsupported packing format {:?}", geometry.out_format)
                 };
@@ -280,13 +283,16 @@ impl Patcher {
     ) -> TractResult<()> {
         // Pick the packing writer for the kernel's output format, then run the
         // (writer-generic) patcher. PackedFormat keeps the K-major fast path;
-        // PackedI8K4 writes the SMOPA K=4-inner layout in the same single pass.
+        // PackedI8K4 and PackedI8K8 write their K=4 or K=8-inner layout in the same single pass.
         let ptr = unsafe { pack.as_slice_mut_unchecked::<T>().as_mut_ptr() };
         if let Some(pf) = geo.out_format.downcast_ref::<PackedFormat>() {
             let mut w = pf.write_with_k_outer(ptr, geo.k, geo.n);
             self.run::<T, _>(geo, input, g, pad_value, &mut w)
         } else if let Some(p4) = geo.out_format.downcast_ref::<PackedI8K4>() {
             let mut w = p4.write_with_k_outer(ptr, geo.k, geo.n);
+            self.run::<T, _>(geo, input, g, pad_value, &mut w)
+        } else if let Some(p8) = geo.out_format.downcast_ref::<PackedI8K8>() {
+            let mut w = p8.write_with_k_outer(ptr, geo.k, geo.n);
             self.run::<T, _>(geo, input, g, pad_value, &mut w)
         } else {
             bail!("Im2Col: unsupported packing format {:?}", geo.out_format)
@@ -356,8 +362,8 @@ impl Patcher {
                 }
             }
             // mega_matrix is [k, n] (k-major); feed K-outer to the writer, which
-            // lays out the kernel's packing (K-major for PackedFormat, K=4-inner
-            // for PackedI8K4) — byte-identical to PackedFormat::pack for the former.
+            // lays out the kernel's packing (K-major for PackedFormat, K=4 or
+            // 8-inner for PackedI8K4 and PackedI8K8) — byte-identical to PackedFormat::pack for the former.
             let mv = mega_matrix.as_slice_unchecked::<T>();
             for kk in 0..geometry.k {
                 writer.write_slice(&mv[kk * geometry.n..(kk + 1) * geometry.n]);

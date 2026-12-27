@@ -35,7 +35,7 @@ use crate::ops::matmul::optimized::{OptMatMul, ProtoFusedSpec};
 use crate::ops::nn::{BaseDataShape, DataFormat, DataShape};
 
 use tract_linalg::mmm::{MMMInputFormat, MatMatMul, Query};
-use tract_linalg::pack::{PackedFormat, PackedI8K4};
+use tract_linalg::pack::{PackedFormat, PackedI8K4, PackedI8K8};
 
 /// Convolution of `input` by `kernel`, plus `bias`. Quantized convolutions take six more
 /// inputs: the zero points and scales of the input, the kernel and the output.
@@ -295,8 +295,9 @@ impl Conv {
 
         ensure!(
             mmm.packings()[packing].1.downcast_ref::<PackedFormat>().is_some()
-                || mmm.packings()[packing].1.downcast_ref::<PackedI8K4>().is_some(),
-            "Im2Col/QSumB support PackedFormat or PackedI8K4 activation packings"
+                || mmm.packings()[packing].1.downcast_ref::<PackedI8K4>().is_some()
+                || mmm.packings()[packing].1.downcast_ref::<PackedI8K8>().is_some(),
+            "Im2Col/QSumB support PackedFormat, PackedI8K4 or PackedI8K8 activation packings"
         );
         let mut sum_x = model.wire_node(
             format!("{name}.sum_x"),

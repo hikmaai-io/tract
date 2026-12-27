@@ -1121,38 +1121,38 @@ unsafe fn transpose_4x4_neon_armv7_16(
     }
 }
 
-// K=4-inner packing writer (PackedI8K4 layout), fed in K-OUTER order (same feed
-// as KOutWriter, used by the im2col patchers): for each k, all mn. Within a panel,
-// element (k, local_mn) lands at (k/4)*r*4 + local_mn*4 + (k%4), so consecutive mn
-// for a fixed k are stride-4 stores.
+// Writer of panels packed by groups of G consecutive K (PackedI8K4 and PackedI8K8 layouts), fed in
+// K-OUTER order (same feed as KOutWriter, used by the im2col patchers): for each k, all mn. Within
+// a panel, element (k, local_mn) lands at (k/G)*r*G + local_mn*G + (k%G), so consecutive mn for a
+// fixed k are stride-G stores.
 #[derive(Debug)]
-pub struct KOut4Writer<'p, T>
+pub struct KOutGroupsWriter<'p, T, const G: usize>
 where
     T: Copy + std::fmt::Debug,
 {
     base: *mut T,
-    r4: usize,        // r * 4
+    rg: usize,        // r * G
     panel_len: usize, // k_aligned * r
     panels: usize,
     panel_width: usize,
     last_panel_width: usize,
-    kb: usize, // k / 4
-    kr: usize, // k % 4
+    kb: usize, // k / G
+    kr: usize, // k % G
     panel: usize,
     local_mn: usize,
     _phantom: PhantomData<&'p T>,
 }
 
-impl<'p, T> KOut4Writer<'p, T>
+impl<'p, T, const G: usize> KOutGroupsWriter<'p, T, G>
 where
     T: Copy + std::fmt::Debug,
 {
-    pub fn new(base: *mut T, r: usize, panel_len: usize, mn: usize) -> KOut4Writer<'p, T> {
+    pub fn new(base: *mut T, r: usize, panel_len: usize, mn: usize) -> Self {
         let panels = mn.divceil(r).max(1);
         let last_panel_width = mn - (panels - 1) * r;
-        KOut4Writer {
+        KOutGroupsWriter {
             base,
-            r4: r * 4,
+            rg: r * G,
             panel_len,
             panels,
             panel_width: r,
@@ -1177,7 +1177,7 @@ where
             if self.panel == self.panels {
                 self.panel = 0;
                 self.kr += 1;
-                if self.kr == 4 {
+                if self.kr == G {
                     self.kr = 0;
                     self.kb += 1;
                 }
@@ -1186,14 +1186,14 @@ where
     }
 }
 
-impl<T> PackingWriter<T> for KOut4Writer<'_, T>
+impl<T, const G: usize> PackingWriter<T> for KOutGroupsWriter<'_, T, G>
 where
     T: Copy + std::fmt::Debug,
 {
     #[inline(always)]
     fn write(&mut self, t: T) {
         unsafe {
-            let off = self.panel * self.panel_len + self.kb * self.r4 + self.local_mn * 4 + self.kr;
+            let off = self.panel * self.panel_len + self.kb * self.rg + self.local_mn * G + self.kr;
             *self.base.add(off) = t;
         }
         self.advance(1);
@@ -1207,14 +1207,14 @@ where
         }
         let pw = self.panel_width();
         if self.local_mn + n <= pw {
-            // Whole slice stays inside the current (panel, k): tight stride-4 store.
+            // Whole slice stays inside the current (panel, k): tight stride-G store.
             unsafe {
                 let mut d = self.base.add(
-                    self.panel * self.panel_len + self.kb * self.r4 + self.local_mn * 4 + self.kr,
+                    self.panel * self.panel_len + self.kb * self.rg + self.local_mn * G + self.kr,
                 );
                 for &t in ts {
                     *d = t;
-                    d = d.add(4);
+                    d = d.add(G);
                 }
             }
             self.advance(n);
@@ -1382,8 +1382,8 @@ impl PackedI8K4 {
         pb: *mut T,
         k: usize,
         mn: usize,
-    ) -> KOut4Writer<'p, T> {
-        KOut4Writer::new(pb, self.r, self.panel(k), mn)
+    ) -> KOutGroupsWriter<'p, T, 4> {
+        KOutGroupsWriter::new(pb, self.r, self.panel(k), mn)
     }
     // K=4-inner pack from a (possibly strided) view: out[(k/4)*r*4 + m*4 + (k%4)] = src[m,k].
     pub fn pack_view(
@@ -1475,6 +1475,21 @@ impl PackedI8K8 {
 
     pub fn single_panel_len(&self, k: usize) -> usize {
         k.next_multiple_of(8) * self.r
+    }
+
+    pub fn alignment(&self) -> usize {
+        self.align
+    }
+
+    /// The writer of the conv im2col patchers, fed with all mn for each k. It leaves the K of the
+    /// padding untouched.
+    pub fn write_with_k_outer<'p, T: Copy + std::fmt::Debug>(
+        &self,
+        pb: *mut T,
+        k: usize,
+        mn: usize,
+    ) -> KOutGroupsWriter<'p, T, 8> {
+        KOutGroupsWriter::new(pb, self.r, self.single_panel_len(k), mn)
     }
 
     pub fn pack_view(
@@ -2324,40 +2339,41 @@ mod test {
         }
 
         // The conv path: feed the writer in K-outer order (for each k, all mn).
-        fn writer_bytes(&self) -> Vec<i8> {
+        fn writer_bytes(&self, group: usize) -> Vec<i8> {
             let logical = self.logical();
-            let packer = super::PackedI8K4::new(self.r);
-            let total = packer.len(self.k, self.mn);
-            assert_eq!(total, self.mn.div_ceil(self.r) * self.panel_len(4));
-            let mut buf = vec![0i8; total];
-            {
-                let mut w = packer.write_with_k_outer(buf.as_mut_ptr(), self.k, self.mn);
+            let mut buf = vec![0i8; self.mn.div_ceil(self.r) * self.panel_len(group)];
+            let feed = |w: &mut dyn super::PackingWriter<i8>| {
                 for kk in 0..self.k {
                     for m in 0..self.mn {
-                        super::PackingWriter::write(&mut w, logical[[kk, m]]);
+                        w.write(logical[[kk, m]]);
                     }
                 }
+            };
+            let ptr = buf.as_mut_ptr();
+            if group == 4 {
+                feed(&mut super::PackedI8K4::new(self.r).write_with_k_outer(ptr, self.k, self.mn));
+            } else {
+                feed(&mut super::PackedI8K8::new(self.r).write_with_k_outer(ptr, self.k, self.mn));
             }
             buf
         }
 
         fn check(&self) {
-            let reference = self.reference(4);
-            assert_eq!(
-                self.pack_view_bytes(&super::PackedI8K4::new(self.r), 4),
-                reference,
-                "pack_view disagrees with reference for {self:?}"
-            );
-            assert_eq!(
-                self.pack_view_bytes(&super::PackedI8K8::new(self.r), 8),
-                self.reference(8),
-                "pack_view by 8 K disagrees with reference for {self:?}"
-            );
-            assert_eq!(
-                self.writer_bytes(),
-                reference,
-                "write_with_k_outer disagrees with reference for {self:?}"
-            );
+            let packers: [&dyn super::MMMInputFormat; 2] =
+                [&super::PackedI8K4::new(self.r), &super::PackedI8K8::new(self.r)];
+            for (packer, group) in packers.into_iter().zip([4, 8]) {
+                let reference = self.reference(group);
+                assert_eq!(
+                    self.pack_view_bytes(packer, group),
+                    reference,
+                    "pack_view by {group} K disagrees with reference for {self:?}"
+                );
+                assert_eq!(
+                    self.writer_bytes(group),
+                    reference,
+                    "write_with_k_outer by {group} K disagrees with reference for {self:?}"
+                );
+            }
         }
     }
 
