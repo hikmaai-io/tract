@@ -34,7 +34,7 @@ const BLOCK: usize = R * 4;
 /// always fits, from -128 * 256 to 127 * 256. As `!b == -b - 1`, they lack the magnitude of each
 /// negative value.
 ///
-/// The blocks are followed by:
+/// The blocks come after:
 /// * 8 i32, for each row what to subtract from the sum of the products: 128 times its values that
 ///   are not in turned blocks, minus the magnitudes of the negative ones that are,
 /// * 4 u32, the number of groups of each sort,
@@ -50,7 +50,7 @@ impl PackedI8K4Maddubs {
     }
 
     pub fn single_panel_len(&self, k: usize) -> usize {
-        (self.values_len(k) + R * 4 + 4 * 4 + k.div_ceil(4) * 4).next_multiple_of(32)
+        (R * 4 + 4 * 4 + k.div_ceil(4) * 4).next_multiple_of(BLOCK) + self.values_len(k)
     }
 
     pub fn pack_view(
@@ -67,10 +67,16 @@ impl PackedI8K4Maddubs {
         let panel_bytes = self.single_panel_len(k);
         let len = mn.div_ceil(R) * panel_bytes;
         let mut blob = unsafe { Blob::new_for_size_and_align(len, 32) };
-        pack_k_groups::<4>(t, k_axis, mn_axis, R, R, panel_bytes, blob.as_bytes_mut(), |panel| {
-            let (values, rest) = panel.split_at_mut(self.values_len(k));
-            unsafe { group_blocks(values, rest) }
-        })?;
+        pack_k_groups::<4>(
+            t,
+            k_axis,
+            mn_axis,
+            R,
+            R,
+            panel_bytes,
+            blob.as_bytes_mut(),
+            |panel| unsafe { group_blocks(panel, self.values_len(k)) },
+        )?;
         Ok(Box::new(EagerPackedInput {
             fact: PackedExoticFact { format: Box::new(self.clone()), mn: mn.to_dim(), k },
             packed: blob.into(),
@@ -107,11 +113,12 @@ struct Group {
     len: usize,
 }
 
-/// Orders the blocks of `values`, given in the order of K, by groups, and writes what follows them
-/// in the panel. A block enters the oldest of the open groups that it fits in.
+/// Orders by groups the blocks at the start of `panel`, `values_len` bytes in the order of K, and
+/// moves them after what comes first in the panel. A block enters the oldest of the open groups that
+/// it fits in.
 #[target_feature(enable = "avx2")]
-fn group_blocks(values: &mut [u8], rest: &mut [u8]) {
-    let blocks = values.as_chunks::<BLOCK>().0.to_vec();
+fn group_blocks(panel: &mut [u8], values_len: usize) {
+    let blocks = panel[..values_len].as_chunks::<BLOCK>().0.to_vec();
     let capacity = blocks.len();
     let mut sorts = Sorts { blocks: vec![0; capacity * 4], capacity, lens: [0; 4] };
     let zero = _mm256_setzero_si256();
@@ -157,7 +164,8 @@ fn group_blocks(values: &mut [u8], rest: &mut [u8]) {
         sorts.push_group(group);
     }
 
-    let (bias_bytes, rest) = rest.split_at_mut(R * 4);
+    let (header, values) = panel.split_at_mut(panel.len() - values_len);
+    let (bias_bytes, rest) = header.split_at_mut(R * 4);
     let bias_bytes = bias_bytes.as_mut_ptr() as *mut __m256i;
     unsafe { _mm256_storeu_si256(bias_bytes, biases) };
     rest.fill(0);
@@ -248,11 +256,10 @@ mod tests {
         let original: Vec<u8> = values.iter().map(|value| *value as u8).collect();
         let mut panel = original.clone();
         panel.resize(PackedI8K4Maddubs.single_panel_len(original.len() / R), 9);
-        let (values, rest) = panel.split_at_mut(original.len());
-        unsafe { group_blocks(values, rest) };
-        let (values, rest) = panel.split_at(original.len());
+        unsafe { group_blocks(&mut panel, original.len()) };
+        let (header, values) = panel.split_at(panel.len() - original.len());
         let words: Vec<u32> =
-            rest.as_chunks().0.iter().map(|word| u32::from_ne_bytes(*word)).collect();
+            header.as_chunks().0.iter().map(|word| u32::from_ne_bytes(*word)).collect();
         let (original, values) = (original.as_chunks::<BLOCK>().0, values.as_chunks::<BLOCK>().0);
         let counts: [u32; 4] = words[R..][..4].try_into().unwrap();
         let mut left = values.iter().zip(&words[R + 4..]);

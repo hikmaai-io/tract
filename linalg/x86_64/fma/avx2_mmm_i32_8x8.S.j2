@@ -108,8 +108,8 @@ avx2_mmm_i32_8x8_{{suffix}} proc
     jmp             {{L}}non_linear_loop
 
 {{L}}main_loop_packed_packed_i8i8:
-    // A is PackedI8K4Maddubs: blocks of 4 K, 32 bytes, lane m = A[m, 4kb..4kb+3], by groups, then
-    // the biases of its rows, the numbers of groups, and the offsets of the matching blocks of B.
+    // A is PackedI8K4Maddubs: the biases of its rows, the numbers of groups, and the offsets of the
+    // matching blocks of B, then blocks of 4 K, 32 bytes, lane m = A[m, 4kb..4kb+3], by groups.
     // B is PackedI8K4, offset as u8: by block, 32 bytes, lane n = B[n, 4kb..4kb+3] + 128.
     //
     // VPMADDUBSW sums pairs of products of an unsigned and a signed byte in an i16. These sums can
@@ -119,9 +119,11 @@ avx2_mmm_i32_8x8_{{suffix}} proc
 
     add             rcx,    3
     shr             rcx,    2                      // rcx <- ceil(k/4) K=4 blocks
-    shl             rcx,    5
-    lea             r8,     [rax + rcx]            // r8 <- biases, then numbers of groups
-    lea             r13,    [r8 + 48]              // r13 <- offsets in B
+    mov             r8,     rax                    // r8 <- biases, then numbers of groups
+    lea             r13,    [rax + 48]             // r13 <- offsets in B
+    lea             rcx,    [rcx * 4 + 79]
+    and             rcx,    -32
+    add             rax,    rcx                    // rax <- blocks
 
     vpcmpeqd        ymm15,  ymm15,  ymm15
     vpsrlw          ymm10,  ymm15,  15             // 1 in every i16
@@ -148,8 +150,8 @@ avx2_mmm_i32_8x8_{{suffix}} proc
     vmovdqu         ymm8,   ymmword ptr [rax]
     vmovdqu         ymm9,   ymmword ptr [rax + 32]
     vmovdqu         ymm14,  ymmword ptr [rax + 64]
-    prefetcht0      byte ptr [rax + 1024]
-    prefetcht0      byte ptr [rax + 1024 + 64]
+    prefetcht0      byte ptr [rax + 4096]
+    prefetcht0      byte ptr [rax + 4096 + 64]
     {% for n in range(0, columns) %}
     vpbroadcastd    ymm12,  dword ptr [rbx + r9 + {{n * 4}}]
     vpbroadcastd    ymm13,  dword ptr [rbx + r10 + {{n * 4}}]
@@ -177,7 +179,7 @@ avx2_mmm_i32_8x8_{{suffix}} proc
     mov             r10d,   dword ptr [r13 + 4]
     vmovdqu         ymm8,   ymmword ptr [rax]
     vmovdqu         ymm9,   ymmword ptr [rax + 32]
-    prefetcht0      byte ptr [rax + 1024]
+    prefetcht0      byte ptr [rax + 4096]
     {% for n in range(0, columns) %}
     vpbroadcastd    ymm12,  dword ptr [rbx + r9 + {{n * 4}}]
     vpbroadcastd    ymm13,  dword ptr [rbx + r10 + {{n * 4}}]
@@ -200,7 +202,7 @@ avx2_mmm_i32_8x8_{{suffix}} proc
 {{L}}loop_singles_i8i8_{{columns}}:
     mov             r9d,    dword ptr [r13]
     vmovdqu         ymm8,   ymmword ptr [rax]
-    prefetcht0      byte ptr [rax + 1024]
+    prefetcht0      byte ptr [rax + 4096]
     {% for n in range(0, columns) %}
     vpbroadcastd    ymm12,  dword ptr [rbx + r9 + {{n * 4}}]
     vpmaddubsw      ymm12,  ymm12,  ymm8
@@ -220,7 +222,7 @@ avx2_mmm_i32_8x8_{{suffix}} proc
 {{L}}loop_turned_i8i8_{{columns}}:
     mov             r9d,    dword ptr [r13]
     vpabsb          ymm8,   ymmword ptr [rax]
-    prefetcht0      byte ptr [rax + 1024]
+    prefetcht0      byte ptr [rax + 4096]
     vpxor           ymm15,  ymm15,  ymm15
     vpcmpgtb        ymm14,  ymm15,  ymmword ptr [rax]
     vpxor           ymm14,  ymm14,  ymm11          // B[n] + 128 is B[n] ^ 128
