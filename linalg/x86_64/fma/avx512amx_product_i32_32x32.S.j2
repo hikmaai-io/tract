@@ -12,9 +12,6 @@
 //   r9   quarters      the output, 64-byte aligned: four row-major 16x16 i32, the first 16 rows by
 //                      the first 16 columns, then by the others, then the other rows alike. Those
 //                      of the other columns are left undefined if 16 columns or less are live.
-//
-// A walk ends a panel of A with the tile that lacks columns. The next panel comes to L2 meanwhile:
-// weights read once come from memory.
 
 .intel_syntax noprefix
 .text
@@ -43,30 +40,21 @@
 {{L}}configured:
 
     // rax <- 64, the byte stride of the rows of A, and half that of B.
-    // r10 <- the second block of A, r11 <- the next panel of A.
+    // r10 <- the second block of A.
     mov         rax, 64
     lea         r10, [rdi + rcx]
-    lea         r11, [r10 + rcx]
 
     {% for tile in range(0, 4) %}
     tilezero    tmm{{tile}}
     {% endfor %}
 
-    test        r8, r8
-    jz          {{L}}all_columns
-    cmp         r8, 16
-    jbe         {{L}}half_the_columns
+    // An r8 of 0, for all the columns, wraps to more than 15.
+    lea         r11, [r8 - 1]
+    cmp         r11, 16
+    jb          {{L}}half_the_columns
 
-{% for loop_name in ["some_columns", "all_columns"] %}
 .p2align 5
-{{L}}{{loop_name}}:
-    {% if loop_name == "some_columns" %}
-    {% for line in range(0, 16) %}
-    prefetcht1  [r11 + {{line * 64}}]
-    prefetcht1  [r11 + rcx + {{line * 64}}]
-    {% endfor %}
-    add         r11, 1024
-    {% endif %}
+{{L}}all_the_columns:
     tileloadd   tmm4, [rdi + rax * 1]
     tileloadd   tmm6, [rsi + rax * 2]
     tdpbssd     tmm0, tmm4, tmm6
@@ -79,23 +67,17 @@
     add         r10, 1024
     add         rsi, 2048
     dec         rdx
-    jnz         {{L}}{{loop_name}}
+    jnz         {{L}}all_the_columns
     {% for tile in range(0, 4) %}
     tilestored  [r9 + rax * 1 + {{tile * 1024}}], tmm{{tile}}
     {% endfor %}
     jmp         {{L}}return
-{% endfor %}
 
     // The result of a tdpbssd takes 52 cycles and one starts every 16: the steps go in turn to two
     // pairs of accumulators.
 .p2align 5
 {{L}}half_the_columns:
     {% for pair in range(0, 2) %}
-    {% for line in range(0, 16) %}
-    prefetcht1  [r11 + {{line * 64}}]
-    prefetcht1  [r11 + rcx + {{line * 64}}]
-    {% endfor %}
-    add         r11, 1024
     tileloadd   tmm4, [rdi + rax * 1]
     tileloadd   tmm6, [rsi + rax * 2]
     tdpbssd     tmm{{pair}}, tmm4, tmm6
