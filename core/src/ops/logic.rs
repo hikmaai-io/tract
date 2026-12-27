@@ -99,6 +99,14 @@ impl Iff {
     }
 }
 
+/// The value of all the `conditions`, if they have the same.
+fn same_everywhere(conditions: &[bool]) -> Option<bool> {
+    let first = *conditions.first()?;
+    // A loop without an early exit is vectorized.
+    let all_first = |chunk: &[bool]| chunk.iter().fold(true, |all, cond| all & (*cond == first));
+    conditions.chunks(256).all(all_first).then_some(first)
+}
+
 impl Op for Iff {
     fn name(&self) -> StaticName {
         "Iff".into()
@@ -113,6 +121,13 @@ impl EvalOp for Iff {
         let (cond, t, f) = args_3!(inputs);
         anyhow::ensure!(t.datum_type() == f.datum_type());
         let shape: TVec<usize> = multi_broadcast(&[cond.shape(), t.shape(), f.shape()])?;
+        // The mask of an attention over a text without padding masks nothing.
+        if let Some(cond) = same_everywhere(cond.try_as_plain_ram()?.as_slice::<bool>()?) {
+            let branch = if cond { &t } else { &f };
+            if branch.shape() == &*shape {
+                return Ok(tvec!(if cond { t } else { f }));
+            }
+        }
         unsafe {
             let mut result = Tensor::uninitialized_dt(t.datum_type(), &shape)?;
             let cond = cond.to_plain_array_view::<bool>()?;
@@ -662,6 +677,38 @@ mod tests {
         ensure!(!decluttered.nodes().iter().any(|n| n.op_is::<AxisOp>()), "{decluttered}");
         let found = decluttered.into_runnable()?.run(inputs)?;
         found[0].close_enough(&reference[0], Approximation::Exact)
+    }
+
+    /// A condition that is the same everywhere selects a branch without a copy of it, unless the
+    /// branch is to be broadcast.
+    #[test]
+    fn iff_returns_the_branch_a_uniform_condition_selects() -> TractResult<()> {
+        let scores = Tensor::from_shape(&[2, 3, 200], &(0..1200).collect::<Vec<i32>>())?;
+        let fill = Tensor::from_shape(&[1, 1, 1], &[-1i32])?;
+        for (all, but_one) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut cond = vec![all; 600];
+            cond[599] ^= but_one;
+            let cond = Tensor::from_shape(&[1, 3, 200], &cond)?.into_tvalue();
+            for scores_first in [false, true] {
+                let scores = scores.clone().into_tvalue();
+                let read_from = scores.as_bytes().as_ptr();
+                let expected: Vec<i32> = (0..1200)
+                    .map(|i| {
+                        let cond = all ^ (but_one && i % 600 == 599);
+                        if cond == scores_first { i } else { -1 }
+                    })
+                    .collect();
+                let mut inputs = tvec!(cond.clone(), fill.clone().into_tvalue(), scores);
+                if scores_first {
+                    inputs.swap(1, 2);
+                }
+                let found = Iff.eval(&EvalContext::out_of_plan(), inputs)?.remove(0);
+                assert_eq!(*found, Tensor::from_shape(&[2, 3, 200], &expected)?);
+                let same_tensor = found.as_bytes().as_ptr() == read_from;
+                assert_eq!(same_tensor, !but_one && all == scores_first);
+            }
+        }
+        Ok(())
     }
 
     /// Shared between threads, over broadcasts of each of the inputs.
