@@ -438,7 +438,7 @@ fn neon_qmmm_i32(isa: &IsaSet, _suitable: &[Suitable]) -> Option<&'static str> {
     let _ = isa;
     #[cfg(tract_arm64_i8mm)]
     if isa.has(Isa::Aarch64I8mm) {
-        return Some(arm64simd_mmm_i32_8x8_mmla.name.as_str());
+        return Some(arm64simd_mmm_i32_8x12_mmla.name.as_str());
     }
     #[cfg(tract_arm64_dotprod)]
     if isa.has(Isa::Aarch64DotProd) {
@@ -700,13 +700,13 @@ mod i8mm_tests {
                 let mut suitable = dispatch.suitable(&query);
                 if n.is_some() {
                     let (mmm, _, _) = dispatch.preferred(&query, &suitable).context("no kernel")?;
-                    assert_eq!(mmm.name(), "arm64simd_mmm_i32_8x8_mmla");
+                    assert_eq!(mmm.name(), "arm64simd_mmm_i32_8x12_mmla");
                 } else {
                     retain_best(&mut suitable);
                     assert!(
                         suitable
                             .iter()
-                            .all(|(mmm, _, _)| mmm.name() == "arm64simd_mmm_i32_8x8_mmla")
+                            .all(|(mmm, _, _)| mmm.name() == "arm64simd_mmm_i32_8x12_mmla")
                     );
                 }
             }

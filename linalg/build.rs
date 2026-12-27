@@ -597,7 +597,7 @@ fn main() {
                 arm64_cc().file(&out).compile("arm64simd_dot");
                 println!("cargo:rustc-cfg=tract_arm64_dotprod");
                 if assembler_supports_i8mm() {
-                    let out = out_dir.join(format!("arm64simd_mmm_i32_8x8_mmla_{suffix}.S"));
+                    let out = out_dir.join(format!("arm64simd_mmm_i32_8x12_mmla_{suffix}.S"));
                     preprocess_file(tmpl, &out, &[("i8mm", "true")], &suffix, false);
                     arm64_cc().file(&out).compile("arm64simd_mmla");
                     println!("cargo:rustc-cfg=tract_arm64_i8mm");

@@ -166,19 +166,19 @@ MMMExternKernel!(aarch64; arm64simd_mmm_i32_8x8_dot<i32>(8, 8)@(16, 16)
    store(i8)
 );
 
-// SMMLA (FEAT_I8MM) variant of the SDOT kernel, twice the products per instruction.
+// SMMLA (FEAT_I8MM) variant of the SDOT kernel: twice the products per instruction, and 12 columns.
 #[cfg(tract_arm64_i8mm)]
-MMMExternKernel!(aarch64; arm64simd_mmm_i32_8x8_mmla<i32>(8, 8)@(16, 16)
+MMMExternKernel!(aarch64; arm64simd_mmm_i32_8x12_mmla<i32>(8, 12)@(16, 16)
    isa(Aarch64I8mm)
-   packing[1] = i8i8 => |k| k.with_live_columns().with_packing(crate::pack::PackedI8K8::new(8), crate::pack::PackedI8K8::new(8));
+   packing[1] = i8i8 => |k| k.with_live_columns().with_packing(crate::pack::PackedI8K8::new(8), crate::pack::PackedI8K8::new(12));
    boost(|| 1)
    store(i8)
 );
 
 #[cfg(all(test, tract_arm64_i8mm))]
 #[test]
-fn mmla_8x8_live_columns() -> tract_data::TractResult<()> {
-    crate::frame::mmm::tests::packed_packed::check_i8_columns(&*arm64simd_mmm_i32_8x8_mmla, 1)
+fn mmla_8x12_live_columns() -> tract_data::TractResult<()> {
+    crate::frame::mmm::tests::packed_packed::check_i8_columns(&*arm64simd_mmm_i32_8x12_mmla, 1)
 }
 
 MMMExternKernel!(aarch64; arm64simd_mmm_i32_64x1<i32>(64, 1)@(16, 1)

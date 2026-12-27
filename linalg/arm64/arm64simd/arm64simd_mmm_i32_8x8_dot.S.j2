@@ -1,21 +1,25 @@
 // vim: ft=arm
 
-// C tile regs:
-// - v16 to v31, no need to preserve
-// - this kernel only uses v0-v7, v16-v31 and x0-x8, all caller-saved:
-//   no prologue or epilogue saves (q_scale uses v5/v6, not v8/v9)
-// 
-//      v16[0] v18[0] v20[0] v22[0] v24[0] v26[0] v28[0] v30[0]
-//      v16[1] v18[1] 
-//      v16[2] v18[2] 
-//      v16[3] v18[3]
-//                     
-//      v17[0] v19[0] v21[0] v23[0] v25[0] v27[0] v29[0] v31[0]
-//      v17[1] v19[1] 
-//      v17[2] v19[2] 
-//      v17[3] v19[3] 
+// SDOT computes a tile of 8 rows by 8 columns, SMMLA one of 8 by 12: it reads more K from each
+// register of A, and leaves more of them to the tile.
+{% set nr = 12 if i8mm else 8 %}
+{% set first = 32 - 2 * nr %}
 
-// no preservation either for v0-v7...
+// The tile ends at v31, with two registers for each column:
+//
+//      v16[0] v18[0] v20[0] v22[0] v24[0] v26[0] v28[0] v30[0]
+//      v16[1] v18[1]
+//      v16[2] v18[2]
+//      v16[3] v18[3]
+//
+//      v17[0] v19[0] v21[0] v23[0] v25[0] v27[0] v29[0] v31[0]
+//      v17[1] v19[1]
+//      v17[2] v19[2]
+//      v17[3] v19[3]
+//
+// The other registers used are v0-v7 and x0-x8, all caller-saved. Only SMMLA, whose tile starts at
+// v8, has some to preserve.
+
 // packed A buffering (2x8 values): alternating v0, v1 with v2, v3
 // packed B buffering (2x8 values): alternating v4, v5 with v6, v7
 
@@ -77,16 +81,17 @@
 .{{pfx}}_done:
 {% endmacro %}
 
-// With i8mm, SMMLA takes 8 K where SDOT takes 4: v[16 + 4 * j + i] accumulates the products of
-// rows 2i, 2i+1 and columns 2j, 2j+1, as [r0c0, r0c1, r1c0, r1c1]. Both operands come packed by
-// lanes of 8 K: a register holds two rows of A, or two columns of B.
-{% macro mmla_step(pairs, at) %}
-    ldp q0, q1, [ x1, #{{at}} ]
-    ldp q2, q3, [ x1, #{{at + 32}} ]
+// SMMLA takes 8 K where SDOT takes 4: v[first + 4 * j + i] accumulates the products of rows 2i, 2i+1
+// and columns 2j, 2j+1, as [r0c0, r0c1, r1c0, r1c1]. Both operands come packed by lanes of 8 K: a
+// register holds two rows of A, or two columns of B.
+{% macro mmla_step(pairs, step) %}
+    ldp q0, q1, [ x1, #{{64 * step}} ]
+    ldp q2, q3, [ x1, #{{64 * step + 32}} ]
     {% for pair in range(0, pairs) %}
-    ldr q{{4 + pair}}, [ x2, #{{at + 16 * pair}} ]
+    {% set b = 4 + pair % 4 %}
+    ldr q{{b}}, [ x2, #{{8 * nr * step + 16 * pair}} ]
     {% for row in range(0, 4) %}
-    smmla       v{{16 + 4 * pair + row}}.4s, v{{row}}.16b, v{{4 + pair}}.16b
+    smmla       v{{first + 4 * pair + row}}.4s, v{{row}}.16b, v{{b}}.16b
     {% endfor %}
     {% endfor %}
 {% endmacro %}
@@ -98,22 +103,22 @@
     lsr x4, x3, #1
     ubfx x5, x5, #16, #8
     sub x5, x5, #1
-    {% for pairs in range(1, 4) %}
+    {% for pairs in range(1, nr // 2) %}
     cmp x5, #{{2 * pairs}}
     b.lo .{{pfx}}_{{pairs}}
     {% endfor %}
-    b .{{pfx}}_4
+    b .{{pfx}}_{{nr // 2}}
 
-{% for pairs in range(1, 5) %}
+{% for pairs in range(1, nr // 2 + 1) %}
 .{{pfx}}_{{pairs}}:
     cbz x4, .{{pfx}}_single_{{pairs}}
 
 .p2align 4
 .{{pfx}}_loop_{{pairs}}:
     {{ mmla_step(pairs, 0) }}
-    {{ mmla_step(pairs, 64) }}
+    {{ mmla_step(pairs, 1) }}
     add x1, x1, #128
-    add x2, x2, #128
+    add x2, x2, #{{16 * nr}}
     subs x4, x4, #1
     bne .{{pfx}}_loop_{{pairs}}
     tbz x3, #0, .{{pfx}}_done
@@ -128,7 +133,7 @@
 
 // The tile, two columns of two registers at a time, to the pairs of SMMLA and back.
 {% macro tile_to_pairs() %}
-    {% for r in range(16, 32, 4) %}
+    {% for r in range(first, 32, 4) %}
     zip1        v0.4s, v{{r}}.4s, v{{r + 2}}.4s
     zip2        v1.4s, v{{r}}.4s, v{{r + 2}}.4s
     zip1        v{{r + 2}}.4s, v{{r + 1}}.4s, v{{r + 3}}.4s
@@ -139,7 +144,7 @@
 {% endmacro %}
 
 {% macro pairs_to_tile() %}
-    {% for r in range(16, 32, 4) %}
+    {% for r in range(first, 32, 4) %}
     uzp1        v0.4s, v{{r}}.4s, v{{r + 1}}.4s
     uzp2        v1.4s, v{{r}}.4s, v{{r + 1}}.4s
     uzp1        v{{r + 1}}.4s, v{{r + 2}}.4s, v{{r + 3}}.4s
@@ -149,22 +154,36 @@
     {% endfor %}
 {% endmacro %}
 
-{% set name = "mmla" if i8mm else "dot" %}
+// Adds to the tile the products of 8 rows in v0, v1 and nr columns from v4.
+{% macro add_outer_product() %}
+    {% for col in range(0, nr) %}
+    mla         v{{first + 2 * col}}.4s, v0.4s, v{{4 + col // 4}}.s[{{col % 4}}]
+    mla         v{{first + 2 * col + 1}}.4s, v1.4s, v{{4 + col // 4}}.s[{{col % 4}}]
+    {% endfor %}
+{% endmacro %}
+
+{% set name = "8x12_mmla" if i8mm else "8x8_dot" %}
 
 .text
 .align 4
 
 .arch armv8.2-a+{{ "i8mm" if i8mm else "dotprod" }}
-.global {{G}}arm64simd_mmm_i32_8x8_{{name}}_{{suffix}}
-{{G}}arm64simd_mmm_i32_8x8_{{name}}_{{suffix}}:
+.global {{G}}arm64simd_mmm_i32_{{name}}_{{suffix}}
+{{G}}arm64simd_mmm_i32_{{name}}_{{suffix}}:
 
 /*
     prfm        pldl1keep, [x1]
     prfm        pldl1keep, [x2]
 */
-    // The dynamic-quantised hot path is exactly [Clear, AddMatMul i8i8, Store i32]:
-    // no callee-saved register is touched by any path of this kernel (q_scale uses
-    // v5/v6 instead of v8/v9), and the validated sequence skips the spec walk.
+    {% if i8mm %}
+    stp         d8, d9, [sp, #-64]!
+    stp         d10, d11, [sp, #16]
+    stp         d12, d13, [sp, #32]
+    stp         d14, d15, [sp, #48]
+    {% endif %}
+
+    // The dynamic-quantised hot path is exactly [Clear, AddMatMul i8i8, Store i32]: the
+    // validated sequence skips the spec walk.
     ldr         x2, [x0]
     cmp         x2, #1
     b.ne        .non_linear
@@ -186,7 +205,7 @@
     ldr         x3, [x0, #48]
     cbz         x3, .non_linear
 
-    {% for r in range(16, 32) %}
+    {% for r in range(first, 32) %}
     eor         v{{r}}.16b, v{{r}}.16b, v{{r}}.16b
     {% endfor %}
     ldp         x1, x2, [x0, #56]
@@ -201,15 +220,15 @@
     ldr         x7, [x0, #24]
     cmp         x6, #4
     b.ne        .fast_store_strided
-    {% for col in range(8, 16) %}
+    {% for col in range(first // 2, 16) %}
     st1         { v{{col * 2}}.4s, v{{col * 2 + 1}}.4s }, [ x5 ]
     add         x5, x5, x7
     {% endfor %}
     mov         x0, #0
-    ret
+    b           .return
 
 .fast_store_strided:
-    {% for col in range(8, 16) %}
+    {% for col in range(first // 2, 16) %}
     mov         x4, x5
     {% for reg in range(0, 2) %}
     {% for lane in range(0, 4) %}
@@ -219,7 +238,7 @@
     add         x5, x5, x7
     {% endfor %}
     mov         x0, #0
-    ret
+    b           .return
 
 {% include "dispatcher.j2" %}
 
@@ -237,28 +256,9 @@
 
 .packed_packed_loop_1:
 
-    ld1	        { v0.4s, v1.4s }, [ x1 ], #32
-    ld1	        { v4.4s, v5.4s }, [ x2 ], #32
-
-    mla         v16.4s, v0.4s, v4.s[0]
-    mla         v17.4s, v1.4s, v4.s[0]
-    mla         v18.4s, v0.4s, v4.s[1]
-    mla         v19.4s, v1.4s, v4.s[1]
-
-    mla         v20.4s, v0.4s, v4.s[2]
-    mla         v21.4s, v1.4s, v4.s[2]
-    mla         v22.4s, v0.4s, v4.s[3]
-    mla         v23.4s, v1.4s, v4.s[3]
-
-    mla         v24.4s, v0.4s, v5.s[0]
-    mla         v25.4s, v1.4s, v5.s[0]
-    mla         v26.4s, v0.4s, v5.s[1]
-    mla         v27.4s, v1.4s, v5.s[1]
-
-    mla         v28.4s, v0.4s, v5.s[2]
-    mla         v29.4s, v1.4s, v5.s[2]
-    mla         v30.4s, v0.4s, v5.s[3]
-    mla         v31.4s, v1.4s, v5.s[3]
+    ld1         { v0.4s, v1.4s }, [ x1 ], #32
+    ld1         { v4.4s-v{{3 + nr // 4}}.4s }, [ x2 ], #{{4 * nr}}
+    {{ add_outer_product() }}
 
     subs        x3, x3, #1
     bne .packed_packed_loop_1
@@ -280,10 +280,10 @@
 
     b .non_linear_loop
 
-{% set from = 16 %}{% set to = 31 %}{% include "arm64simd_mmm_i32_scalars.j2" %}
-{% set mr = 8 %}{% set from = 16 %}{% set to = 31 %}{% include "arm64simd_mmm_i32_per_rows.j2" %}
-{% set mr = 8 %}{% set from = 16 %}{% set to = 31 %}{% include "arm64simd_mmm_i32_per_cols.j2" %}
-{% set from = 16 %}{% set to = 31 %}{% include "arm64simd_mmm_load_tile.j2" %}
+{% set from = first %}{% set to = 31 %}{% include "arm64simd_mmm_i32_scalars.j2" %}
+{% set mr = 8 %}{% set from = first %}{% set to = 31 %}{% include "arm64simd_mmm_i32_per_rows.j2" %}
+{% set mr = 8 %}{% set from = first %}{% set to = 31 %}{% include "arm64simd_mmm_i32_per_cols.j2" %}
+{% set from = first %}{% set to = 31 %}{% include "arm64simd_mmm_load_tile.j2" %}
 
 .add_unicast:
     ldp         x5, x6, [x0, #8]
@@ -292,7 +292,7 @@
     cmp         x8, #4
     beq         non_linear_addc_i32
 
-    {% for col in range(8, 16) %}
+    {% for col in range(first // 2, 16) %}
         mov x4, x5
         {% for reg in range(0, 2) %}
             {% for lane in range(0, 4) %}
@@ -308,7 +308,7 @@
     b           .non_linear_loop
 
 non_linear_addc_i32:
-    {% for col in range(8, 16) %}
+    {% for col in range(first // 2, 16) %}
         mov x4, x5
         {% for reg in range(0, 2) %}
             {% for lane in range(0, 4) %}
@@ -326,12 +326,8 @@ non_linear_addc_i32:
     ldr     x3, [x0, #16]
 
     ld1         { v0.4s, v1.4s }, [ x2 ]
-    ld1         { v4.4s, v5.4s }, [ x3 ]
-
-    {% for col in range(0, 8) %}
-        mla         v{{ 16 + 2 * col }}.4s, v0.4s, v{{ 4 + col // 4 }}.s[{{ col % 4 }}]
-        mla         v{{ 17 + 2 * col }}.4s, v1.4s, v{{ 4 + col // 4 }}.s[{{ col % 4 }}]
-    {% endfor %}
+    ld1         { v4.4s-v{{3 + nr // 4}}.4s }, [ x3 ]
+    {{ add_outer_product() }}
 
     b           .non_linear_loop
 
@@ -344,7 +340,7 @@ non_linear_addc_i32:
     cmp         x8, #4
     beq         .store_strides_i32
 
-    {% for col in range(8, 16) %}
+    {% for col in range(first // 2, 16) %}
         mov x4, x5
         {% for reg in range(0, 2) %}
             {% for lane in range(0, 4) %}
@@ -360,7 +356,7 @@ non_linear_addc_i32:
     cmp         x6, #4
     beq         .store_contiguous_i32
 
-    {% for col in range(8, 16) %}
+    {% for col in range(first // 2, 16) %}
         mov x4, x5
         {% for reg in range(0, 2) %}
             {% for lane in range(0, 4) %}
@@ -373,7 +369,7 @@ non_linear_addc_i32:
     b           .non_linear_loop
 
 .store_contiguous_i32:
-    {% for col in range(8, 16) %}
+    {% for col in range(first // 2, 16) %}
         st1 { v{{ col * 2 }}.4s, v{{ col * 2 + 1 }}.4s }, [ x5 ]
         add x5, x5, x7
     {% endfor %}
@@ -381,5 +377,11 @@ non_linear_addc_i32:
     b           .non_linear_loop
 
 .return:
+    {% if i8mm %}
+    ldp         d14, d15, [sp, #48]
+    ldp         d12, d13, [sp, #32]
+    ldp         d10, d11, [sp, #16]
+    ldp         d8, d9, [sp], #64
+    {% endif %}
     ret
 
