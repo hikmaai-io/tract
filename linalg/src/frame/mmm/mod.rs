@@ -49,6 +49,10 @@ pub trait MatMatMul: Debug + dyn_clone::DynClone + Send + Sync + std::any::Any {
     /// it and benches skip it.
     fn emulated(&self) -> bool;
 
+    /// Whether the kernel stores a tile in one go when its rows, rather than its columns, are
+    /// contiguous in the output.
+    fn stores_row_major_tile(&self) -> bool;
+
     /// The preference this kernel's author spelled out, before the instruction-set default.
     fn boost(&self) -> isize;
 
@@ -177,6 +181,10 @@ impl<K: MatMatMulKer> MatMatMul for K {
 
     fn emulated(&self) -> bool {
         MatMatMulKer::emulated(self)
+    }
+
+    fn stores_row_major_tile(&self) -> bool {
+        MatMatMulKer::stores_row_major_tile(self)
     }
 
     fn boost(&self) -> isize {

@@ -551,7 +551,12 @@ impl TypedOp for EinSumMatMul {
         } else if self.m == self.n {
             // Either side fits the kernel equally, so keep the constant on A: it
             // is packed once at load, while a dynamic A is packed every call.
-            a.konst.is_none() && b.konst.is_some()
+            // Between two dynamic sides, M is the one whose tile columns the kernel stores whole.
+            match (a.konst.is_some(), b.konst.is_some()) {
+                (false, true) => true,
+                (false, false) => super::kernel_selection::stores_columns_whole(model, node, self)?,
+                _ => false,
+            }
         } else {
             match (self.m.as_i64(), self.n.as_i64()) {
                 (Some(m), Some(n)) => m < n,

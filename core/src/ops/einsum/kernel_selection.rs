@@ -83,6 +83,25 @@ fn n_axis_contiguous(model: &TypedModel, node: &TypedNode, op: &EinSumMatMul) ->
     fact.shape.iter().skip(cn + 1).all(|d| d.is_one())
 }
 
+/// Whether turning the product round, M for N, gives the kernel C columns to store in one go: only
+/// its N axis is contiguous, and the kernel is not one that stores rows.
+pub fn stores_columns_whole(
+    model: &TypedModel,
+    node: &TypedNode,
+    op: &EinSumMatMul,
+) -> TractResult<bool> {
+    if op.c_n().is_none()
+        || m_axis_contiguous(model, node, op)
+        || !n_axis_contiguous(model, node, op)
+    {
+        return Ok(false);
+    }
+    let (_, _, kernels) = strategize(model, node, op)?;
+    Ok(!kernels.iter().any(|(k, _, _)| {
+        k.stores_row_major_tile() || tile_store_needs_n_contiguous(k.name(), k.nr())
+    }))
+}
+
 /// SME 32×32 `st1w` writes a contiguous 128-byte row; a strided n axis would
 /// need a scatter, which is illegal in streaming mode without
 /// FEAT_SME_FA64, which Apple does not enable. `sme_mmm_f32_32x32` is the

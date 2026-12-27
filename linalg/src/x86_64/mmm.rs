@@ -273,6 +273,7 @@ MMMExternKernel! { x86_64; avx512vnni_mmm_i32_16x16<i32>(16,16)@(64,4) isa(X86_6
 
     boost(AVX512VNNI_WIDE_TILE)
     store(i8)
+    row_major_store(true)
 }
 
 // AVX-512 VNNI int8 GEMM, zmm-wide 32x12: a K=4 block of B is broadcast once for the two vectors
@@ -330,6 +331,7 @@ MMMExternKernel! { x86_64; avx512amx_mmm_i32_16x16<i32>(16,16)@(64,4) isa(X86_64
 
     boost(|| 100)
     store(i8)
+    row_major_store(true)
 }
 
 // 32x32 i32 sibling, over four tiles of accumulators: half the tile loads per multiplication. It
@@ -340,6 +342,7 @@ MMMRustKernel! { x86_64; super::amx_32x32::kernel => avx512amx_mmm_i32_32x32<i32
 
     boost(|| 101)
     store(i8)
+    row_major_store(true)
 }
 
 // AMX bf16 16x16 kernel for f32 matmul: uses TDPBF16PS (bf16 x bf16 -> f32).
@@ -361,6 +364,7 @@ MMMExternKernel! { x86_64; avx512amx_mmm_f32_16x16<f32>(16,16)@(64,4) isa(X86_64
     packing[1] = f32f32_bf16 => |k| k.with_packing(PackedAmxBf16A::new(16), PackedBf16K2::new(16));
 
     boost(AMX_BF16_OPT_IN)
+    row_major_store(true)
 }
 
 /// The zmm kernels do more work per instruction than the ymm 8x8, but that only becomes
