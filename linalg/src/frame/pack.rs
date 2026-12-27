@@ -1124,7 +1124,7 @@ unsafe fn transpose_4x4_neon_armv7_16(
 // Writer of panels packed by groups of G consecutive K (PackedI8K4 and PackedI8K8 layouts), fed in
 // K-OUTER order (same feed as KOutWriter, used by the im2col patchers): for each k, all mn. Within
 // a panel, element (k, local_mn) lands at (k/G)*r*G + local_mn*G + (k%G), so consecutive mn for a
-// fixed k are stride-G stores.
+// fixed k are stride-G stores. In the last panel r is the lanes left, up to a multiple of `tail`.
 #[derive(Debug)]
 pub struct KOutGroupsWriter<'p, T, const G: usize>
 where
@@ -1132,6 +1132,7 @@ where
 {
     base: *mut T,
     rg: usize,        // r * G
+    last_rg: usize,   // the same for the last panel
     panel_len: usize, // k_aligned * r
     panels: usize,
     panel_width: usize,
@@ -1147,12 +1148,13 @@ impl<'p, T, const G: usize> KOutGroupsWriter<'p, T, G>
 where
     T: Copy + std::fmt::Debug,
 {
-    pub fn new(base: *mut T, r: usize, panel_len: usize, mn: usize) -> Self {
+    pub fn new(base: *mut T, r: usize, tail: usize, panel_len: usize, mn: usize) -> Self {
         let panels = mn.divceil(r).max(1);
         let last_panel_width = mn - (panels - 1) * r;
         KOutGroupsWriter {
             base,
             rg: r * G,
+            last_rg: last_panel_width.next_multiple_of(tail) * G,
             panel_len,
             panels,
             panel_width: r,
@@ -1167,6 +1169,11 @@ where
     #[inline(always)]
     fn panel_width(&self) -> usize {
         if self.panel == self.panels - 1 { self.last_panel_width } else { self.panel_width }
+    }
+    #[inline(always)]
+    fn offset(&self) -> usize {
+        let rg = if self.panel == self.panels - 1 { self.last_rg } else { self.rg };
+        self.panel * self.panel_len + self.kb * rg + self.local_mn * G + self.kr
     }
     #[inline(always)]
     fn advance(&mut self, by: usize) {
@@ -1193,8 +1200,7 @@ where
     #[inline(always)]
     fn write(&mut self, t: T) {
         unsafe {
-            let off = self.panel * self.panel_len + self.kb * self.rg + self.local_mn * G + self.kr;
-            *self.base.add(off) = t;
+            *self.base.add(self.offset()) = t;
         }
         self.advance(1);
     }
@@ -1209,9 +1215,7 @@ where
         if self.local_mn + n <= pw {
             // Whole slice stays inside the current (panel, k): tight stride-G store.
             unsafe {
-                let mut d = self.base.add(
-                    self.panel * self.panel_len + self.kb * self.rg + self.local_mn * G + self.kr,
-                );
+                let mut d = self.base.add(self.offset());
                 for &t in ts {
                     *d = t;
                     d = d.add(G);
@@ -1227,13 +1231,18 @@ where
 }
 
 /// Packs a view of bytes in panels of `r` lanes holding `G` consecutive K for each lane in turn:
-/// `packed[panel][(k/G)*r*G + lane*G + k%G]`. Missing lanes and K are zeros. Panels start every
-/// `panel_bytes`, and go each through `finish`: what follows their values is left for it.
+/// `packed[panel][(k/G)*r*G + lane*G + k%G]`. In the last panel, `r` is the lanes left rounded up to
+/// a multiple of `tail`, of which `r` is one. Missing lanes and K are zeros.
+///
+/// Panels take `panel_bytes`, and the last one its share of them, then go each through `finish`:
+/// what follows their values is left for it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn pack_k_groups<const G: usize>(
     t: &TensorView,
     k_axis: usize,
     mn_axis: usize,
     r: usize,
+    tail: usize,
     panel_bytes: usize,
     packed: &mut [u8],
     finish: impl Fn(&mut [u8]) + Sync,
@@ -1241,14 +1250,30 @@ pub(crate) fn pack_k_groups<const G: usize>(
     if packed.is_empty() {
         return Ok(());
     }
-    let len = packed.len();
-    crate::multithread::par_chunks_mut(packed, panel_bytes, len, |first, packed| {
-        for (ix, panel) in packed.chunks_exact_mut(panel_bytes).enumerate() {
-            pack_k_groups_panel::<G>(t, k_axis, mn_axis, r, first + ix, panel);
-            finish(panel);
-        }
-        Ok(())
-    })
+    let mn = t.shape()[mn_axis];
+    let full = mn / r;
+    let (packed, last) = packed.split_at_mut(full * panel_bytes);
+    if full > 0 {
+        let len = packed.len();
+        crate::multithread::par_chunks_mut(packed, panel_bytes, len, |first, packed| {
+            for (ix, panel) in packed.chunks_exact_mut(panel_bytes).enumerate() {
+                pack_k_groups_panel::<G>(t, k_axis, mn_axis, r, (first + ix) * r, panel);
+                finish(panel);
+            }
+            Ok(())
+        })?;
+    }
+    if !last.is_empty() {
+        let lanes = (mn % r).next_multiple_of(tail);
+        pack_k_groups_panel::<G>(t, k_axis, mn_axis, lanes, full * r, last);
+        finish(last);
+    }
+    Ok(())
+}
+
+/// The bytes of `mn` lanes packed by [`pack_k_groups`].
+pub(crate) fn k_groups_bytes(mn: usize, r: usize, tail: usize, panel_bytes: usize) -> usize {
+    mn / r * panel_bytes + (mn % r).next_multiple_of(tail) * (panel_bytes / r)
 }
 
 /// Packs in groups of 4 K whole blocks of 16 consecutive K, for the first `lanes` of the `r` lanes
@@ -1279,24 +1304,40 @@ unsafe fn pack_quads_of_lanes(
     }
 }
 
+/// Packs `G` K of `L` lanes contiguous in memory, `k_stride` bytes between K.
+#[inline(always)]
+unsafe fn transpose_lanes<const G: usize, const L: usize>(
+    src: *const u8,
+    k_stride: isize,
+    out: &mut [u8],
+) {
+    let rows: [[u8; L]; G] =
+        std::array::from_fn(|kk| unsafe { *(src.offset(kk as isize * k_stride) as *const _) });
+    for (lane, out) in out.chunks_exact_mut(G).enumerate() {
+        for (out, row) in out.iter_mut().zip(&rows) {
+            *out = row[lane];
+        }
+    }
+}
+
 fn pack_k_groups_panel<const G: usize>(
     t: &TensorView,
     k_axis: usize,
     mn_axis: usize,
     r: usize,
-    ix: usize,
+    first_mn: usize,
     panel: &mut [u8],
 ) {
     let (k, mn) = (t.shape()[k_axis], t.shape()[mn_axis]);
     let (k_stride, mn_stride) = (t.strides()[k_axis], t.strides()[mn_axis]);
     let panel = &mut panel[..k.next_multiple_of(G) * r];
-    let lanes = r.min(mn - ix * r);
+    let lanes = r.min(mn - first_mn);
     if lanes < r || !k.is_multiple_of(G) {
         panel.fill(0);
     }
     let quads = if G == 4 && k_stride == 1 { lanes / 4 * 4 } else { 0 };
     unsafe {
-        let src = t.as_ptr_unchecked::<u8>().offset((ix * r) as isize * mn_stride);
+        let src = t.as_ptr_unchecked::<u8>().offset(first_mn as isize * mn_stride);
         pack_quads_of_lanes(src, mn_stride, quads, r, &mut panel[..k / 16 * 16 * r]);
     }
     for (g, group) in panel.chunks_exact_mut(r * G).enumerate() {
@@ -1308,20 +1349,20 @@ fn pack_k_groups_panel<const G: usize>(
         unsafe {
             let src = t
                 .as_ptr_unchecked::<u8>()
-                .offset((ix * r) as isize * mn_stride + (g * G) as isize * k_stride);
+                .offset(first_mn as isize * mn_stride + (g * G) as isize * k_stride);
             if len == G && k_stride == 1 {
                 for (lane, out) in group.chunks_exact_mut(G).enumerate().take(lanes).skip(first) {
                     out.copy_from_slice(
                         &*(src.offset(lane as isize * mn_stride) as *const [u8; G]),
                     );
                 }
-            } else if len == G && mn_stride == 1 && lanes == 8 {
-                let rows: [[u8; 8]; G] =
-                    std::array::from_fn(|kk| *(src.offset(kk as isize * k_stride) as *const _));
-                for (lane, out) in group.chunks_exact_mut(G).take(8).enumerate() {
-                    for (out, row) in out.iter_mut().zip(&rows) {
-                        *out = row[lane];
-                    }
+            } else if len == G && mn_stride == 1 && lanes.is_multiple_of(4) {
+                let (eights, four) = group[..lanes * G].split_at_mut(lanes / 8 * 8 * G);
+                for (ix, out) in eights.chunks_exact_mut(8 * G).enumerate() {
+                    transpose_lanes::<G, 8>(src.add(ix * 8), k_stride, out);
+                }
+                if !four.is_empty() {
+                    transpose_lanes::<G, 4>(src.add(lanes / 8 * 8), k_stride, four);
                 }
             } else {
                 for (lane, out) in group.chunks_exact_mut(G).take(lanes).enumerate() {
@@ -1345,10 +1386,17 @@ pub struct PackedI8K4 {
     pub offset_as_u8: bool,
     /// Panels hold K rounded up to a multiple of it, itself a multiple of 4, padded with zeros.
     pub k_alignment: usize,
+    /// The last panel holds the lanes left, rounded up to a multiple of it, instead of `r`.
+    pub tail: usize,
 }
 impl PackedI8K4 {
     pub fn new(r: usize) -> Self {
-        PackedI8K4 { r, align: 16, offset_as_u8: false, k_alignment: 4 }
+        PackedI8K4 { r, align: 16, offset_as_u8: false, k_alignment: 4, tail: r }
+    }
+    /// For the kernels that read less of a panel when told of its live columns.
+    pub fn with_tail(self, tail: usize) -> Self {
+        assert!(tail > 0 && self.r.is_multiple_of(tail));
+        PackedI8K4 { tail, ..self }
     }
     /// For the kernels that read `k_alignment` K at once, whatever K is.
     pub fn with_k_alignment(self, k_alignment: usize) -> Self {
@@ -1371,7 +1419,7 @@ impl PackedI8K4 {
         self.panel(k)
     }
     pub fn len(&self, k: usize, mn: usize) -> usize {
-        mn.divceil(self.r) * self.panel(k)
+        k_groups_bytes(mn, self.r, self.tail, self.panel(k))
     }
     pub fn alignment(&self) -> usize {
         self.align
@@ -1383,7 +1431,7 @@ impl PackedI8K4 {
         k: usize,
         mn: usize,
     ) -> KOutGroupsWriter<'p, T, 4> {
-        KOutGroupsWriter::new(pb, self.r, self.panel(k), mn)
+        KOutGroupsWriter::new(pb, self.r, self.tail, self.panel(k), mn)
     }
     // K=4-inner pack from a (possibly strided) view: out[(k/4)*r*4 + m*4 + (k%4)] = src[m,k].
     pub fn pack_view(
@@ -1397,8 +1445,10 @@ impl PackedI8K4 {
         let mn = t.shape()[mn_axis];
         let pl = self.panel(k);
         let mut blob = unsafe { Blob::new_for_size_and_align(self.len(k, mn), self.align) };
-        pack_k_groups::<4>(t, k_axis, mn_axis, self.r, pl, blob.as_bytes_mut(), |panel| {
-            panel[k.next_multiple_of(4) * self.r..].fill(0);
+        let bytes = blob.as_bytes_mut();
+        pack_k_groups::<4>(t, k_axis, mn_axis, self.r, self.tail, pl, bytes, |panel| {
+            let lanes = panel.len() / k.next_multiple_of(self.k_alignment);
+            panel[k.next_multiple_of(4) * lanes..].fill(0);
             self.finish(panel)
         })?;
         Ok(Box::new(EagerPackedInput {
@@ -1446,6 +1496,7 @@ impl MMMInputFormat for PackedI8K4 {
                 x.r == self.r
                     && x.offset_as_u8 == self.offset_as_u8
                     && x.k_alignment == self.k_alignment
+                    && x.tail == self.tail
             })
             .map(|_| self as _)
     }
@@ -1466,11 +1517,19 @@ impl MMMInputFormat for PackedI8K4 {
 pub struct PackedI8K8 {
     pub r: usize,
     pub align: usize,
+    /// The last panel holds the lanes left, rounded up to a multiple of it, instead of `r`.
+    pub tail: usize,
 }
 
 impl PackedI8K8 {
     pub fn new(r: usize) -> Self {
-        PackedI8K8 { r, align: 16 }
+        PackedI8K8 { r, align: 16, tail: r }
+    }
+
+    /// For the kernels that read less of a panel when told of its live columns.
+    pub fn with_tail(self, tail: usize) -> Self {
+        assert!(tail > 0 && self.r.is_multiple_of(tail));
+        PackedI8K8 { tail, ..self }
     }
 
     pub fn single_panel_len(&self, k: usize) -> usize {
@@ -1489,7 +1548,7 @@ impl PackedI8K8 {
         k: usize,
         mn: usize,
     ) -> KOutGroupsWriter<'p, T, 8> {
-        KOutGroupsWriter::new(pb, self.r, self.single_panel_len(k), mn)
+        KOutGroupsWriter::new(pb, self.r, self.tail, self.single_panel_len(k), mn)
     }
 
     pub fn pack_view(
@@ -1502,9 +1561,10 @@ impl PackedI8K8 {
         let k = t.shape()[k_axis];
         let mn = t.shape()[mn_axis];
         let panel_bytes = self.single_panel_len(k);
-        let mut blob =
-            unsafe { Blob::new_for_size_and_align(mn.div_ceil(self.r) * panel_bytes, self.align) };
-        pack_k_groups::<8>(t, k_axis, mn_axis, self.r, panel_bytes, blob.as_bytes_mut(), |_| ())?;
+        let len = k_groups_bytes(mn, self.r, self.tail, panel_bytes);
+        let mut blob = unsafe { Blob::new_for_size_and_align(len, self.align) };
+        let bytes = blob.as_bytes_mut();
+        pack_k_groups::<8>(t, k_axis, mn_axis, self.r, self.tail, panel_bytes, bytes, |_| ())?;
         Ok(Box::new(EagerPackedInput {
             fact: PackedExoticFact { format: Box::new(self.clone()), mn: mn.to_dim(), k },
             packed: blob.into(),
@@ -1546,7 +1606,9 @@ impl MMMInputFormat for PackedI8K8 {
         &'a self,
         o: &'b dyn MMMInputFormat,
     ) -> Option<&'o dyn MMMInputFormat> {
-        o.downcast_ref::<PackedI8K8>().filter(|x| x.r == self.r).map(|_| self as _)
+        o.downcast_ref::<PackedI8K8>()
+            .filter(|x| x.r == self.r && x.tail == self.tail)
+            .map(|_| self as _)
     }
     fn mem_size(&self, k: TDim, mn: TDim) -> TDim {
         mn.divceil(self.r) * self.single_panel_len(k.to_usize().unwrap_or(0))
@@ -2292,8 +2354,14 @@ mod test {
             self.k.next_multiple_of(group) * self.r
         }
 
-        // The layout every producer must reproduce, by groups of 4 or 8 K.
-        fn reference(&self, group: usize) -> Vec<i8> {
+        // The lanes of a panel, that the last one rounds up to a multiple of `tail`.
+        fn lanes(&self, panel: usize, tail: usize) -> usize {
+            self.r.min((self.mn - panel * self.r).next_multiple_of(tail))
+        }
+
+        // The layout every producer must reproduce, by groups of 4 or 8 K. The conv im2col gives
+        // the last panel the bytes of the others.
+        fn reference(&self, group: usize, tail: usize) -> Vec<i8> {
             let logical = self.logical();
             let r = self.r;
             let pl = self.panel_len(group);
@@ -2301,10 +2369,11 @@ mod test {
             let mut out = vec![0i8; panels * pl];
             for p in 0..panels {
                 let pw = r.min(self.mn - p * r);
+                let lanes = self.lanes(p, tail);
                 for kk in 0..self.k {
                     for lm in 0..pw {
                         let m = p * r + lm;
-                        let off = p * pl + (kk / group) * r * group + lm * group + (kk % group);
+                        let off = p * pl + (kk / group) * lanes * group + lm * group + (kk % group);
                         out[off] = logical[[kk, m]];
                     }
                 }
@@ -2313,7 +2382,12 @@ mod test {
         }
 
         // The matmul path: pack a TensorView, then read it back panel by panel.
-        fn pack_view_bytes(&self, packer: &dyn super::MMMInputFormat, group: usize) -> Vec<i8> {
+        fn pack_view_bytes(
+            &self,
+            packer: &dyn super::MMMInputFormat,
+            group: usize,
+            tail: usize,
+        ) -> Vec<i8> {
             let logical = self.logical();
             let (tensor, k_axis, mn_axis) = if self.is_a {
                 // [mn, k] with entry [m, kk] == logical[kk, m]; reads are strided.
@@ -2332,47 +2406,53 @@ mod test {
             unsafe {
                 for p in 0..panels {
                     let ptr = packed.panel_bytes(p, None).unwrap() as *const i8;
-                    std::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr().add(p * pl), pl);
+                    let len = pl / self.r * self.lanes(p, tail);
+                    std::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr().add(p * pl), len);
                 }
             }
             out
         }
 
         // The conv path: feed the writer in K-outer order (for each k, all mn).
-        fn writer_bytes(&self, group: usize) -> Vec<i8> {
+        fn writer_bytes(&self, group: usize, tail: usize) -> Vec<i8> {
+            let (k, mn, r) = (self.k, self.mn, self.r);
             let logical = self.logical();
-            let mut buf = vec![0i8; self.mn.div_ceil(self.r) * self.panel_len(group)];
+            let mut buf = vec![0i8; mn.div_ceil(r) * self.panel_len(group)];
             let feed = |w: &mut dyn super::PackingWriter<i8>| {
-                for kk in 0..self.k {
-                    for m in 0..self.mn {
+                for kk in 0..k {
+                    for m in 0..mn {
                         w.write(logical[[kk, m]]);
                     }
                 }
             };
             let ptr = buf.as_mut_ptr();
             if group == 4 {
-                feed(&mut super::PackedI8K4::new(self.r).write_with_k_outer(ptr, self.k, self.mn));
+                feed(&mut super::PackedI8K4::new(r).with_tail(tail).write_with_k_outer(ptr, k, mn));
             } else {
-                feed(&mut super::PackedI8K8::new(self.r).write_with_k_outer(ptr, self.k, self.mn));
+                feed(&mut super::PackedI8K8::new(r).with_tail(tail).write_with_k_outer(ptr, k, mn));
             }
             buf
         }
 
         fn check(&self) {
-            let packers: [&dyn super::MMMInputFormat; 2] =
-                [&super::PackedI8K4::new(self.r), &super::PackedI8K8::new(self.r)];
-            for (packer, group) in packers.into_iter().zip([4, 8]) {
-                let reference = self.reference(group);
-                assert_eq!(
-                    self.pack_view_bytes(packer, group),
-                    reference,
-                    "pack_view by {group} K disagrees with reference for {self:?}"
-                );
-                assert_eq!(
-                    self.writer_bytes(group),
-                    reference,
-                    "write_with_k_outer by {group} K disagrees with reference for {self:?}"
-                );
+            for tail in [self.r, self.r / 2, 2] {
+                let packers: [&dyn super::MMMInputFormat; 2] = [
+                    &super::PackedI8K4::new(self.r).with_tail(tail),
+                    &super::PackedI8K8::new(self.r).with_tail(tail),
+                ];
+                for (packer, group) in packers.into_iter().zip([4, 8]) {
+                    let reference = self.reference(group, tail);
+                    assert_eq!(
+                        self.pack_view_bytes(packer, group, tail),
+                        reference,
+                        "pack_view of {packer:?} disagrees with reference for {self:?}"
+                    );
+                    assert_eq!(
+                        self.writer_bytes(group, tail),
+                        reference,
+                        "write_with_k_outer of {packer:?} disagrees with reference for {self:?}"
+                    );
+                }
             }
         }
     }
@@ -2382,7 +2462,12 @@ mod test {
         type Strategy = BoxedStrategy<PackI8K4Problem>;
         fn arbitrary_with(_: ()) -> Self::Strategy {
             // r is the tile width used by the int8 kernels (SMOPA 32, SDOT 8, ...).
-            (any::<bool>(), prop::sample::select(vec![4usize, 8, 16, 32]), 1usize..40, 1usize..40)
+            (
+                any::<bool>(),
+                prop::sample::select(vec![4usize, 8, 12, 16, 32]),
+                1usize..40,
+                1usize..40,
+            )
                 .prop_map(|(is_a, r, k, mn)| PackI8K4Problem { k, mn, r, is_a })
                 .boxed()
         }

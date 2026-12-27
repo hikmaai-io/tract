@@ -75,17 +75,22 @@ impl QSumB {
     ) -> TractResult<()> {
         let (r, k, n) = (input.format().r(), input.k(), input.mn());
         // PackedI8K4 and PackedI8K8 are packed by groups of 4 and 8 K, PackedFormat of one.
-        let (group, offset_as_u8) = if let Some(k4) = input.format().downcast_ref::<PackedI8K4>() {
-            (4, k4.offset_as_u8)
-        } else {
-            (if input.format().is::<PackedI8K8>() { 8 } else { 1 }, false)
-        };
-        let panel_len = r * k.next_multiple_of(group);
+        let (group, tail, offset_as_u8) =
+            if let Some(k4) = input.format().downcast_ref::<PackedI8K4>() {
+                (4, k4.tail, k4.offset_as_u8)
+            } else if let Some(k8) = input.format().downcast_ref::<PackedI8K8>() {
+                (8, k8.tail, false)
+            } else {
+                (1, r, false)
+            };
         let panels = n.divceil(r);
         for ipanel in 0..panels {
+            let len = r.min(n - r * ipanel);
+            let lanes = len.next_multiple_of(tail);
+            let panel_len = lanes * k.next_multiple_of(group);
             let panel = input.panel_bytes(ipanel, None)?;
             let panel: &[T] = unsafe { std::slice::from_raw_parts(panel as *const T, panel_len) };
-            let mut vec = vec![0i32; r];
+            let mut vec = vec![0i32; lanes];
             if offset_as_u8 {
                 let panel =
                     unsafe { std::slice::from_raw_parts(panel.as_ptr() as *const u8, panel_len) };
@@ -98,7 +103,6 @@ impl QSumB {
                     _ => sum_groups::<T, 1>(panel, k, &mut vec),
                 }
             }
-            let len = r.min(n - r * ipanel);
             output[r * ipanel..][..len].copy_from_slice(&vec[..len]);
         }
         Ok(())

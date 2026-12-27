@@ -150,6 +150,8 @@ struct LocDependent {
     // offset of its associated dynamic-size buffers
     buffer_a: Option<usize>,
     buffer_b: Option<usize>,
+    // for a product, the live columns its last panel of B was packed with, as bits of its packing
+    live_columns: usize,
     // eager packed operands: panel pointers are plain base + panel * stride
     eager: Option<EagerPanels>,
     // direct store: tile pointer is base + tile strides
@@ -242,6 +244,7 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
                 loc,
                 buffer_a: None,
                 buffer_b: None,
+                live_columns: 0,
                 eager: None,
                 store: None,
             }
@@ -365,6 +368,11 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
                         _ => None,
                     };
                     let mut ld = ld(ix, self.ker_specs.len(), offset);
+                    // B may have more columns than the product, and its panel be laid out for them.
+                    let last_panel = b.mn() - self.valid_right_tiles * ker.nr();
+                    if ker.reads_live_columns() && last_panel < ker.nr() {
+                        ld.live_columns = last_panel << 16;
+                    }
                     ld.eager = eager;
                     offset += std::mem::size_of::<AddMatMulTemp>();
                     if let Some(tmp) = a_buffer {
@@ -518,8 +526,16 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
             let ScratchSpaceImpl { ker_specs, loc_dependent, .. } = self;
             // Empty products have no kernel spec.
             debug_assert!(ker_specs.len() <= specs.len() + 2);
-            for LocDependent { spec, ker_spec, loc, buffer_a, buffer_b, eager, store } in
-                loc_dependent
+            for LocDependent {
+                spec,
+                ker_spec,
+                loc,
+                buffer_a,
+                buffer_b,
+                eager,
+                store,
+                live_columns: _,
+            } in loc_dependent
             {
                 if let Some(e) = eager {
                     *tls.ker_specs::<TI>().get_unchecked_mut(*ker_spec) = FKS::AddMatMul {
@@ -625,11 +641,18 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
                 && down >= self.valid_down_tiles
                 && right < self.valid_right_tiles;
             let live_rows = if direct { m_remnant << 8 } else { 0 };
-            let live_columns =
-                if ker.reads_live_columns() && n_remnant < ker.nr() { n_remnant << 16 } else { 0 };
-            for LocDependent { spec, ker_spec: uspec, loc, buffer_a, buffer_b, eager, store: _ } in
-                &self.loc_dependent
+            for LocDependent {
+                spec,
+                ker_spec: uspec,
+                loc,
+                buffer_a,
+                buffer_b,
+                live_columns,
+                eager,
+                store: _,
+            } in &self.loc_dependent
             {
+                let live_columns = if right < self.valid_right_tiles { 0 } else { *live_columns };
                 if let Some(e) = eager {
                     *tls.ker_specs::<TI>().get_unchecked_mut(*uspec) = FKS::AddMatMul {
                         k: e.k,

@@ -89,14 +89,15 @@
     ldp q2, q3, [ x1, #{{64 * step + 32}} ]
     {% for pair in range(0, pairs) %}
     {% set b = 4 + pair % 4 %}
-    ldr q{{b}}, [ x2, #{{8 * nr * step + 16 * pair}} ]
+    ldr q{{b}}, [ x2, #{{16 * pairs * step + 16 * pair}} ]
     {% for row in range(0, 4) %}
     smmla       v{{first + 4 * pair + row}}.4s, v{{row}}.16b, v{{b}}.16b
     {% endfor %}
     {% endfor %}
 {% endmacro %}
 
-// x5 is the packing, with the count of live columns in bits 16 to 23, 0 for all.
+// x5 is the packing, with the count of live columns in bits 16 to 23, 0 for all. The panel of B
+// holds the pairs of the live columns only.
 {% macro mmla_loop(pfx) %}
     add x3, x3, #7
     lsr x3, x3, #3
@@ -118,7 +119,7 @@
     {{ mmla_step(pairs, 0) }}
     {{ mmla_step(pairs, 1) }}
     add x1, x1, #128
-    add x2, x2, #{{16 * nr}}
+    add x2, x2, #{{32 * pairs}}
     subs x4, x4, #1
     bne .{{pfx}}_loop_{{pairs}}
     tbz x3, #0, .{{pfx}}_done

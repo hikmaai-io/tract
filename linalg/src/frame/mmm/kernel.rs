@@ -75,7 +75,8 @@ pub trait MatMatMulKer: Clone + Debug + Send + Sync + 'static {
     }
 
     /// Whether the kernel reads in bits 16..24 of the packing of a product how many columns of the
-    /// tile are live, 0 for all of them, and leaves the product out of the others.
+    /// tile are live, 0 for all of them, and leaves the product out of the others. They are the
+    /// columns that the panel of B was packed with.
     fn reads_live_columns(&self) -> bool {
         false
     }

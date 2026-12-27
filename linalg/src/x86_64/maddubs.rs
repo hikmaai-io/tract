@@ -67,7 +67,7 @@ impl PackedI8K4Maddubs {
         let panel_bytes = self.single_panel_len(k);
         let len = mn.div_ceil(R) * panel_bytes;
         let mut blob = unsafe { Blob::new_for_size_and_align(len, 32) };
-        pack_k_groups::<4>(t, k_axis, mn_axis, R, panel_bytes, blob.as_bytes_mut(), |panel| {
+        pack_k_groups::<4>(t, k_axis, mn_axis, R, R, panel_bytes, blob.as_bytes_mut(), |panel| {
             let (values, rest) = panel.split_at_mut(self.values_len(k));
             unsafe { group_blocks(values, rest) }
         })?;

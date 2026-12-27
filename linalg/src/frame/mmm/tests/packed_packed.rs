@@ -192,7 +192,7 @@ macro_rules! mmm_packed_packed_tests {
     };
 }
 
-#[derive(Debug, new)]
+#[derive(Clone, Debug, new)]
 pub struct PackedPackedProblem<K>
 where
     K: MatMatMulKer,
@@ -203,6 +203,8 @@ where
     pub output_dt: DatumType,
     /// How many `AddMatMul` of `a` by `b` one kernel run accumulates before the store.
     pub products: usize,
+    /// How many columns the first `AddMatMul` finds packed after those of `b`.
+    pub spare_columns: usize,
     pub a: Vec<f32>,
     pub b: Vec<f32>,
 }
@@ -234,6 +236,7 @@ pub fn arbitrary_problem<K: MatMatMulKer>(
                 packing,
                 output_dt: K::Acc::datum_type(),
                 products: 1,
+                spare_columns: 0,
                 a,
                 b,
             }
@@ -253,7 +256,11 @@ pub fn check_i8_columns<K: MatMatMulKer>(ker: &K, packing: usize) -> TractResult
                 let b: Vec<f32> = (0..n * k).map(b).collect();
                 let problem = PackedPackedProblem::frame(ker, packing, m, n, a, b);
                 problem.check()?;
-                problem.with_products(2).check()?;
+                problem.clone().with_products(2).check()?;
+                for spare in [1, 2, ker.nr()] {
+                    problem.clone().with_spare_columns(spare).check()?;
+                    problem.clone().with_spare_columns(spare).with_products(2).check()?;
+                }
             }
         }
     }
@@ -273,6 +280,7 @@ impl<K: MatMatMulKer> PackedPackedProblem<K> {
             packing,
             output_dt: K::Acc::datum_type(),
             products: 1,
+            spare_columns: 0,
             a: a.into(),
             b: b.into(),
         }
@@ -292,6 +300,7 @@ impl<K: MatMatMulKer> PackedPackedProblem<K> {
             packing,
             output_dt: K::Acc::datum_type(),
             products: 1,
+            spare_columns: 0,
             a: a.into(),
             b: b.into(),
         }
@@ -307,6 +316,13 @@ impl<K: MatMatMulKer> PackedPackedProblem<K> {
     /// Accumulates the product `products` times in one kernel run, as that many `AddMatMul`.
     pub fn with_products(mut self, products: usize) -> Self {
         self.products = products;
+        self
+    }
+
+    /// Packs the first B of a frame test with `spare` columns more than the product has.
+    pub fn with_spare_columns(mut self, spare: usize) -> Self {
+        assert!(self.frame_test.is_some());
+        self.spare_columns = spare;
         self
     }
 
@@ -382,6 +398,8 @@ impl<K: MatMatMulKer> PackedPackedProblem<K> {
         let (a, b) = self.padded_inputs()?;
         let pa = pack_a.prepare_one(&a, 1, 0)?;
         let pb = pack_b.prepare_one(&b, 0, 1)?;
+        let spare = Tensor::zero_dt(b.datum_type(), &[k_aligned, self.spare_columns])?;
+        let pb_spare = pack_b.prepare_one(&Tensor::stack_tensors(1, &[&b, &spare])?, 0, 1)?;
 
         let mut v = unsafe { Tensor::uninitialized_dt(self.output_dt, &[m, n])? };
         let item_size = self.output_dt.size_of();
@@ -390,9 +408,9 @@ impl<K: MatMatMulKer> PackedPackedProblem<K> {
             unsafe {
                 let c = self.ker.c_view(Some(0), Some(1)).wrap(&mut v.view_mut());
                 let mut ops: TVec<FusedSpec> = (0..self.products)
-                    .map(|_| FusedSpec::AddMatMul {
+                    .map(|ix| FusedSpec::AddMatMul {
                         a: AsInputValue::Borrowed(&*pa),
-                        b: AsInputValue::Borrowed(&*pb),
+                        b: AsInputValue::Borrowed(if ix == 0 { &*pb_spare } else { &*pb }),
                         packing: self.packing,
                     })
                     .collect();
