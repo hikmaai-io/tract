@@ -16,19 +16,28 @@ use super::ModePicker;
 ///
 /// Packs a matmul operand for the kernels of `packers`, one batch item at a time.
 ///
-/// A plain [`PackedFormat`] operand of at least `lazy_min_bytes` per batch item, whose mn
-/// axis is contiguous, is not packed here: each batch item becomes a [`LazyPackedInput`]
-/// that the matmul packs one panel at a time into cache-resident scratch. `usize::MAX`
-/// packs everything eagerly. Only runtime A operands get a finite threshold: a folded
-/// constant would be repacked on every run, and the matmul walks A panels in the outer
-/// loop, so a lazy B panel would be repacked for every one of them.
+/// A plain [`PackedFormat`] operand large enough for `lazy`, whose k or mn axis is contiguous, is
+/// not packed here: each batch item becomes a [`LazyPackedInput`]
+/// that the matmul packs one panel at a time into cache-resident scratch. Only runtime
+/// operands may be lazy: a folded constant would be repacked on every run. As a lazy B panel is
+/// repacked for every A panel, B may be where A is a single panel.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct OptMatMulPack {
     pub(crate) packers: Vec<Box<dyn MMMInputFormat>>,
     pub(crate) mode_picker: ModePicker,
     pub(crate) k_axis: usize,
     pub(crate) mn_axis: usize,
-    pub(crate) lazy_min_bytes: usize,
+    pub(crate) lazy: LazyPack,
+}
+
+/// The size from which an operand is left to the matmul to pack panel by panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum LazyPack {
+    Never,
+    /// Bytes of one batch item.
+    Item(usize),
+    /// Bytes of all the batch items together.
+    Batch(usize),
 }
 
 impl Op for OptMatMulPack {
@@ -42,10 +51,10 @@ impl Op for OptMatMulPack {
             self.packers,
             self.k_axis,
             self.mn_axis,
-            if self.lazy_min_bytes < usize::MAX {
-                format!(", lazy from {} bytes", self.lazy_min_bytes)
-            } else {
-                String::new()
+            match self.lazy {
+                LazyPack::Never => String::new(),
+                LazyPack::Item(bytes) => format!(", lazy from {bytes} bytes"),
+                LazyPack::Batch(bytes) => format!(", lazy from {bytes} bytes in all"),
             }
         )])
     }
@@ -265,13 +274,16 @@ impl TypedOp for OptMatMulPack {
 }
 
 impl OptMatMulPack {
-    /// Whether `input` is left to the matmul to pack panel by panel: one matmul operand
-    /// (one batch item) of at least `lazy_min_bytes`.
+    /// Whether `input` is left to the matmul to pack panel by panel.
     fn packs_lazily(&self, input: &Tensor) -> bool {
-        let shape = input.shape();
-        self.lazy_min_bytes < usize::MAX
-            && shape[self.k_axis] * shape[self.mn_axis] * input.datum_type().size_of()
-                >= self.lazy_min_bytes
+        let size = input.datum_type().size_of();
+        match self.lazy {
+            LazyPack::Never => false,
+            LazyPack::Item(bytes) => {
+                input.shape()[self.k_axis] * input.shape()[self.mn_axis] * size >= bytes
+            }
+            LazyPack::Batch(bytes) => input.len() * size >= bytes,
+        }
     }
 
     fn do_eval(&self, _ctx: &EvalContext, input: TValue) -> TractResult<TVec<TValue>> {

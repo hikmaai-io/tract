@@ -23,7 +23,7 @@ use crate::ops::matmul::ModePicker;
 use crate::ops::matmul::optimized::AddMatMulGeometry;
 use crate::ops::matmul::optimized::MapOutputAxisToInput;
 use crate::ops::matmul::optimized::MatMulOperand;
-use crate::ops::matmul::pack::{OptMatMulPack, OptSimpleMatMulPack};
+use crate::ops::matmul::pack::{LazyPack, OptMatMulPack, OptSimpleMatMulPack};
 use crate::ops::matmul::quant::wire_ensure_q8_flavour;
 use crate::ops::nn::Reduce;
 
@@ -169,7 +169,7 @@ impl Conv {
                     k_axis: 2,
                     mn_axis: 1,
                     mode_picker: ModePicker::Single,
-                    lazy_min_bytes: usize::MAX,
+                    lazy: LazyPack::Never,
                 },
                 &[kernel],
             )?

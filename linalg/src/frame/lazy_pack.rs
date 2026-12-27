@@ -18,7 +18,7 @@ use crate::pack::PackedFormat;
 
 /// One batch item of `tensor`, packed lazily to `format`.
 ///
-/// Only built over a source whose mn axis has element stride 1 and whose every addressed
+/// Only built over a source whose k or mn axis has element stride 1 and whose every addressed
 /// element lies inside the allocation: `panel_bytes` reads it unchecked.
 #[derive(Clone, Hash, PartialEq, Eq)]
 pub struct LazyPackedInput {
@@ -29,11 +29,12 @@ pub struct LazyPackedInput {
     k: usize,
     mn: usize,
     k_stride: isize,
+    mn_stride: isize,
 }
 
 impl LazyPackedInput {
     /// Wrap one `k_axis` x `mn_axis` matmul of `tensor`, starting `byte_offset` bytes in, for
-    /// `format`. None when the mn axis is not contiguous or the addressed range does not fit
+    /// `format`. None when neither axis is contiguous or the addressed range does not fit
     /// the allocation: the caller packs eagerly then.
     pub fn new(
         format: &PackedFormat,
@@ -55,8 +56,9 @@ impl LazyPackedInput {
         let k = tensor.shape()[k_axis];
         let mn = tensor.shape()[mn_axis];
         let k_stride = tensor.strides()[k_axis];
-        if tensor.strides()[mn_axis] != 1
-            || !spans_allocation(&tensor, byte_offset, k, mn, k_stride)
+        let mn_stride = tensor.strides()[mn_axis];
+        if (k_stride != 1 && mn_stride != 1)
+            || !spans_allocation(&tensor, byte_offset, k, mn, k_stride, mn_stride)
         {
             return Ok(None);
         }
@@ -69,13 +71,15 @@ impl LazyPackedInput {
             k,
             mn,
             k_stride,
+            mn_stride,
         }))
     }
 
     fn source_at(&self, k: usize, mn: usize) -> TractResult<f32> {
         let dt = self.tensor.datum_type();
         let size = dt.size_of() as isize;
-        let at = self.byte_offset + (k as isize * self.k_stride + mn as isize) * size;
+        let at =
+            self.byte_offset + (k as isize * self.k_stride + mn as isize * self.mn_stride) * size;
         let bytes = &self.tensor.as_bytes()[at as usize..][..size as usize];
         Ok(match dt.unquantized() {
             DatumType::F16 => f16::from_le_bytes([bytes[0], bytes[1]]).to_f32(),
@@ -93,6 +97,7 @@ fn spans_allocation(
     k: usize,
     mn: usize,
     k_stride: isize,
+    mn_stride: isize,
 ) -> bool {
     if k == 0 || mn == 0 {
         return true;
@@ -103,7 +108,8 @@ fn spans_allocation(
         [0, mn as isize - 1].iter().all(|&im| {
             let off = ik
                 .checked_mul(k_stride)
-                .and_then(|o| o.checked_add(im))
+                .zip(im.checked_mul(mn_stride))
+                .and_then(|(o, im)| o.checked_add(im))
                 .and_then(|o| o.checked_mul(elem))
                 .and_then(|o| o.checked_add(byte_offset));
             off.is_some_and(|off| off >= 0 && off + elem <= bytes)
@@ -144,7 +150,7 @@ impl MMMInputValue for LazyPackedInput {
                 src as *const _,
                 self.mn,
                 self.k_stride,
-                1,
+                self.mn_stride,
                 0..self.k,
                 i * r..(i + 1) * r
             ));
@@ -209,7 +215,7 @@ mod tests {
         let eager = format.pack_tensor(&tensor, k_axis, mn_axis).unwrap();
         let lazy = LazyPackedInput::new(&format, Arc::new(tensor), 0, k_axis, mn_axis)
             .unwrap()
-            .expect("contiguous mn should be lazy");
+            .expect("a contiguous axis should be lazy");
         assert_eq!(lazy.panels_count(), eager.panels_count());
         let layout = lazy.scratch_panel_buffer_layout().unwrap();
         let panel_bytes = layout.size();
@@ -249,8 +255,15 @@ mod tests {
     }
 
     #[test]
-    fn non_contiguous_mn_is_not_lazy() {
-        let tensor = Tensor::zero::<f32>(&[64, 8]).unwrap();
+    fn k_contiguous_panels_match_eager_pack() {
+        panels_match_eager(f32::datum_type(), 3, &[37, 41], 1, 0);
+        panels_match_eager(f16::datum_type(), 16, &[37, 41], 1, 0);
+        panels_match_eager(f32::datum_type(), 12, &[2, 5, 9], 2, 1);
+    }
+
+    #[test]
+    fn without_a_contiguous_axis_is_not_lazy() {
+        let tensor = Tensor::zero::<f32>(&[64, 8, 2]).unwrap();
         let format = PackedFormat::new(f32::datum_type(), 8, 16);
         assert!(LazyPackedInput::new(&format, Arc::new(tensor), 0, 1, 0).unwrap().is_none());
     }

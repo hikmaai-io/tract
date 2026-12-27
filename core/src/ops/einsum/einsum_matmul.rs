@@ -11,7 +11,7 @@ use crate::ops::matmul::ModePicker;
 use crate::ops::matmul::optimized::{
     AddMatMulGeometry, MapOutputAxisToInput, MatMulOperand, OptMatMul, ProtoFusedSpec,
 };
-use crate::ops::matmul::pack::{OptMatMulPack, OptSimpleMatMulPack};
+use crate::ops::matmul::pack::{LazyPack, OptMatMulPack, OptSimpleMatMulPack};
 use crate::ops::matmul::quant::{
     add_zero_point_terms, center_sum, combine_scales, requant, wire_ensure_q8_flavour,
 };
@@ -1034,7 +1034,7 @@ fn optimized_mat_mul(
                 mode_picker: ModePicker::Single,
                 k_axis: op.a_k(),
                 mn_axis: op.a_m(),
-                lazy_min_bytes: usize::MAX,
+                lazy: LazyPack::Never,
             })
         }
     } else if strided_a {
@@ -1043,7 +1043,7 @@ fn optimized_mat_mul(
             mode_picker: mode_picker.clone(),
             k_axis: op.a_k(),
             mn_axis: op.a_m(),
-            lazy_min_bytes: usize::MAX,
+            lazy: LazyPack::Never,
         })
     } else {
         Box::new(OptMatMulPack {
@@ -1058,10 +1058,10 @@ fn optimized_mat_mul(
             mode_picker: mode_picker.clone(),
             k_axis: op.a_k(),
             mn_axis: op.a_m(),
-            lazy_min_bytes: if impls.iter().all(|(_, _, pe)| pe.is_none()) {
-                crate::ops::matmul::pack::TRACT_LAZY_PACK_MIN_BYTES.get()
+            lazy: if impls.iter().all(|(_, _, pe)| pe.is_none()) {
+                LazyPack::Item(crate::ops::matmul::pack::TRACT_LAZY_PACK_MIN_BYTES.get())
             } else {
-                usize::MAX
+                LazyPack::Never
             },
         })
     };
@@ -1074,7 +1074,15 @@ fn optimized_mat_mul(
             mn_axis: op.b_n(),
             packers: impls.iter().map(|(mmm, p, _)| mmm.packings()[*p].1.clone()).collect(),
             mode_picker: mode_picker.clone(),
-            lazy_min_bytes: usize::MAX,
+            // The copy of a B that fits in L1 is still there when the product reads it.
+            lazy: if input_facts[1].konst.is_none()
+                && let Ok(m) = op.m.to_usize()
+                && impls.iter().all(|(mmm, _, _)| m <= mmm.mr())
+            {
+                LazyPack::Batch(tract_linalg::cache::cache_info().l1_data_or_default())
+            } else {
+                LazyPack::Never
+            },
         },
         &[taps[1]],
     )?[0];
