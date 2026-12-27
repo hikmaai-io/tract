@@ -14,6 +14,16 @@
 //                      the first 16 columns, then by the others, then the other rows alike. Those
 //                      of the other columns are left undefined if 16 columns or less are live.
 
+{# Asks for the rows of A of the step that comes a page later: the hardware prefetchers stop at the
+end of a page, and the panels of A are read once. #}
+{% macro prefetch_a() %}
+    {% for block in ["rdi", "r10"] %}
+    {% for row in range(0, 16) %}
+    prefetcht0  [{{block}} + {{4096 + row * 64}}]
+    {% endfor %}
+    {% endfor %}
+{% endmacro %}
+
 .intel_syntax noprefix
 .text
 .p2align 5
@@ -57,6 +67,7 @@
 
 .p2align 5
 {{L}}all_the_columns:
+    {{ prefetch_a() }}
     tileloadd   tmm4, [rdi + rax * 1]
     tileloadd   tmm6, [rsi + rax * 2]
     tdpbssd     tmm0, tmm4, tmm6
@@ -80,6 +91,7 @@
 .p2align 5
 {{L}}half_the_columns:
     {% for pair in range(0, 2) %}
+    {{ prefetch_a() }}
     tileloadd   tmm4, [rdi + rax * 1]
     tileloadd   tmm6, [rsi + rax * 1]
     tdpbssd     tmm{{pair}}, tmm4, tmm6
