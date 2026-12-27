@@ -1390,8 +1390,11 @@ pub struct PackedI8K4 {
     pub tail: usize,
 }
 impl PackedI8K4 {
+    /// Panels are aligned to the vector that holds the 4 K of their lanes, up to a cache line: a
+    /// load of it never spans two.
     pub fn new(r: usize) -> Self {
-        PackedI8K4 { r, align: 16, offset_as_u8: false, k_alignment: 4, tail: r }
+        let align = (4 * r).next_power_of_two().clamp(16, 64);
+        PackedI8K4 { r, align, offset_as_u8: false, k_alignment: 4, tail: r }
     }
     /// For the kernels that read less of a panel when told of its live columns.
     pub fn with_tail(self, tail: usize) -> Self {
