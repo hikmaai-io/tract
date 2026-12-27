@@ -845,7 +845,9 @@ fn armv7_has_neon() -> bool {
 ///
 /// The result must stay byte-identical to feeding [`KInWriter`] mn-outer /
 /// k-inner. Stores are strided by `r`, so the block moves as 4x4 tiles, k-outer
-/// so that each panel is filled front to back; the tails go element by element.
+/// so that each panel is filled front to back; the k tail goes element by element.
+/// The last tile of a panel overlaps the one before when 4 does not divide its width.
+/// In panels of 3 rows, a tile spills over the start of the next k, which comes next.
 #[inline(never)]
 unsafe fn pack_k_major<T: Copy>(
     b: *const T,
@@ -875,26 +877,22 @@ unsafe fn pack_k_major<T: Copy>(
             let panel_width = r.min(mn_len - panel_mn);
             let src = b.offset(panel_mn as isize * mn_stride);
             let dst = packed.add(panel * panel_len);
-            let tiled_mn = if tile { panel_width / 4 * 4 } else { 0 };
-            let tiled_k = k_len / 4 * 4;
+            let row = |x: usize| src.offset(x as isize * mn_stride);
+            let tiled_k = match panel_width {
+                4.. if tile => k_len / 4 * 4,
+                3 if tile && r == 3 => k_len.saturating_sub(1) / 4 * 4,
+                _ => 0,
+            };
             for k in (0..tiled_k).step_by(4) {
-                for x in (0..tiled_mn).step_by(4) {
-                    transpose_4x4(
-                        src.offset(x as isize * mn_stride + k as isize),
-                        mn_stride,
-                        dst.add(k * r + x),
-                        r,
-                    );
+                for x in (0..panel_width).step_by(4) {
+                    let x = x.min(panel_width.saturating_sub(4));
+                    let rows = std::array::from_fn(|i| row((x + i).min(panel_width - 1)).add(k));
+                    transpose_4x4(rows, dst.add(k * r + x), r);
                 }
             }
-            for k in tiled_k..k_len {
-                for x in 0..tiled_mn {
-                    *dst.add(k * r + x) = *src.offset(x as isize * mn_stride + k as isize);
-                }
-            }
-            for x in tiled_mn..panel_width {
-                let row = src.offset(x as isize * mn_stride);
-                for k in 0..k_len {
+            for x in 0..panel_width {
+                let row = row(x);
+                for k in tiled_k..k_len {
                     *dst.add(k * r + x) = *row.add(k);
                 }
             }
@@ -902,23 +900,28 @@ unsafe fn pack_k_major<T: Copy>(
     }
 }
 
-/// Transpose a 4x4 tile: `src` rows are `src_stride` apart with contiguous
-/// elements, `dst` rows are `dst_stride` apart with contiguous elements. Both
-/// strides count elements and may leave the tiles unaligned. Specialised by
-/// element width where a vector transpose exists, portable everywhere else.
+/// Transpose a 4x4 tile: `src` points at its four rows, `dst` rows are
+/// `dst_stride` elements apart, both with contiguous elements and maybe
+/// unaligned. Specialised by element width where a vector transpose exists,
+/// portable everywhere else.
 #[inline(always)]
-unsafe fn transpose_4x4<T: Copy>(src: *const T, src_stride: isize, dst: *mut T, dst_stride: usize) {
+unsafe fn transpose_4x4<T: Copy>(src: [*const T; 4], dst: *mut T, dst_stride: usize) {
     unsafe {
         // Alignment is part of the test: a 4-byte T of alignment 2 (Complex<i16>)
         // must not be moved through a lane type it cannot be aligned for.
         #[cfg(target_arch = "aarch64")]
         if std::mem::size_of::<T>() == 4 && std::mem::align_of::<T>() == 4 {
-            transpose_4x4_neon_32(src as _, src_stride, dst as _, dst_stride);
+            transpose_4x4_neon_32(src.map(|row| row as _), dst as _, dst_stride);
             return;
         }
         #[cfg(target_arch = "aarch64")]
         if std::mem::size_of::<T>() == 2 && std::mem::align_of::<T>() == 2 {
-            transpose_4x4_neon_16(src as _, src_stride, dst as _, dst_stride);
+            transpose_4x4_neon_16(src.map(|row| row as _), dst as _, dst_stride);
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if std::mem::size_of::<T>() == 4 && std::mem::align_of::<T>() == 4 {
+            transpose_4x4_sse_32(src.map(|row| row as _), dst as _, dst_stride);
             return;
         }
         // 32-bit arm: NEON via asm, since both the intrinsics and
@@ -927,18 +930,15 @@ unsafe fn transpose_4x4<T: Copy>(src: *const T, src_stride: isize, dst: *mut T, 
         // solely when has_neon() is true, so the NEON these emit is present.
         #[cfg(target_arch = "arm")]
         if std::mem::size_of::<T>() == 4 && std::mem::align_of::<T>() == 4 {
-            transpose_4x4_neon_armv7_32(src as _, src_stride, dst as _, dst_stride);
+            transpose_4x4_neon_armv7_32(src.map(|row| row as _), dst as _, dst_stride);
             return;
         }
         #[cfg(target_arch = "arm")]
         if std::mem::size_of::<T>() == 2 && std::mem::align_of::<T>() == 2 {
-            transpose_4x4_neon_armv7_16(src as _, src_stride, dst as _, dst_stride);
+            transpose_4x4_neon_armv7_16(src.map(|row| row as _), dst as _, dst_stride);
             return;
         }
-        let tile: [[T; 4]; 4] = std::array::from_fn(|i| {
-            let row = src.offset(i as isize * src_stride);
-            std::array::from_fn(|j| *row.add(j))
-        });
+        let tile: [[T; 4]; 4] = src.map(|row| std::array::from_fn(|j| *row.add(j)));
         for j in 0..4 {
             let out = dst.add(j * dst_stride);
             for (i, row) in tile.iter().enumerate() {
@@ -970,18 +970,10 @@ pub unsafe fn even_8_of_16_x16(src: *const u16) -> [u16; 8] {
 /// 4x4 transpose of 32-bit lanes: four `ld1`, eight `trn`, four `st1`.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn transpose_4x4_neon_32(
-    src: *const u32,
-    src_stride: isize,
-    dst: *mut u32,
-    dst_stride: usize,
-) {
+unsafe fn transpose_4x4_neon_32(src: [*const u32; 4], dst: *mut u32, dst_stride: usize) {
     use std::arch::aarch64::*;
     unsafe {
-        let a = vld1q_u32(src);
-        let b = vld1q_u32(src.offset(src_stride));
-        let c = vld1q_u32(src.offset(2 * src_stride));
-        let d = vld1q_u32(src.offset(3 * src_stride));
+        let [a, b, c, d] = src.map(|row| vld1q_u32(row));
         let ab_even = vreinterpretq_u64_u32(vtrn1q_u32(a, b));
         let ab_odd = vreinterpretq_u64_u32(vtrn2q_u32(a, b));
         let cd_even = vreinterpretq_u64_u32(vtrn1q_u32(c, d));
@@ -996,18 +988,10 @@ unsafe fn transpose_4x4_neon_32(
 /// 4x4 transpose of 16-bit lanes, on 64-bit halves of the vector registers.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn transpose_4x4_neon_16(
-    src: *const u16,
-    src_stride: isize,
-    dst: *mut u16,
-    dst_stride: usize,
-) {
+unsafe fn transpose_4x4_neon_16(src: [*const u16; 4], dst: *mut u16, dst_stride: usize) {
     use std::arch::aarch64::*;
     unsafe {
-        let a = vld1_u16(src);
-        let b = vld1_u16(src.offset(src_stride));
-        let c = vld1_u16(src.offset(2 * src_stride));
-        let d = vld1_u16(src.offset(3 * src_stride));
+        let [a, b, c, d] = src.map(|row| vld1_u16(row));
         let ab_even = vreinterpret_u32_u16(vtrn1_u16(a, b));
         let ab_odd = vreinterpret_u32_u16(vtrn2_u16(a, b));
         let cd_even = vreinterpret_u32_u16(vtrn1_u16(c, d));
@@ -1016,6 +1000,22 @@ unsafe fn transpose_4x4_neon_16(
         vst1_u16(dst.add(dst_stride), vreinterpret_u16_u32(vtrn1_u32(ab_odd, cd_odd)));
         vst1_u16(dst.add(2 * dst_stride), vreinterpret_u16_u32(vtrn2_u32(ab_even, cd_even)));
         vst1_u16(dst.add(3 * dst_stride), vreinterpret_u16_u32(vtrn2_u32(ab_odd, cd_odd)));
+    }
+}
+
+/// 4x4 transpose of 32-bit lanes: four `movups`, four `unpck`, four `movlh`/`movhl`, four `movups`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn transpose_4x4_sse_32(src: [*const f32; 4], dst: *mut f32, dst_stride: usize) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let [a, b, c, d] = src.map(|row| _mm_loadu_ps(row));
+        let (ab_low, ab_high) = (_mm_unpacklo_ps(a, b), _mm_unpackhi_ps(a, b));
+        let (cd_low, cd_high) = (_mm_unpacklo_ps(c, d), _mm_unpackhi_ps(c, d));
+        _mm_storeu_ps(dst, _mm_movelh_ps(ab_low, cd_low));
+        _mm_storeu_ps(dst.add(dst_stride), _mm_movehl_ps(cd_low, ab_low));
+        _mm_storeu_ps(dst.add(2 * dst_stride), _mm_movelh_ps(ab_high, cd_high));
+        _mm_storeu_ps(dst.add(3 * dst_stride), _mm_movehl_ps(cd_high, ab_high));
     }
 }
 
@@ -1030,16 +1030,10 @@ unsafe fn transpose_4x4_neon_16(
 /// `pack_k_major` does by only tiling under `arm32::has_neon()`.
 #[cfg(target_arch = "arm")]
 #[inline(always)]
-unsafe fn transpose_4x4_neon_armv7_32(
-    src: *const u32,
-    src_stride: isize,
-    dst: *mut u32,
-    dst_stride: usize,
-) {
+unsafe fn transpose_4x4_neon_armv7_32(src: [*const u32; 4], dst: *mut u32, dst_stride: usize) {
     use std::arch::asm;
-    let ss = src_stride * 4;
     let ds = (dst_stride * 4) as isize;
-    let src = src as *const u8;
+    let [s0, s1, s2, s3] = src;
     let dst = dst as *mut u8;
     unsafe {
         asm!(
@@ -1056,10 +1050,10 @@ unsafe fn transpose_4x4_neon_armv7_32(
             "vst1.32 {{d2, d3}}, [{o1}]",
             "vst1.32 {{d4, d5}}, [{o2}]",
             "vst1.32 {{d6, d7}}, [{o3}]",
-            s0 = in(reg) src,
-            s1 = in(reg) src.offset(ss),
-            s2 = in(reg) src.offset(2 * ss),
-            s3 = in(reg) src.offset(3 * ss),
+            s0 = in(reg) s0,
+            s1 = in(reg) s1,
+            s2 = in(reg) s2,
+            s3 = in(reg) s3,
             o0 = in(reg) dst,
             o1 = in(reg) dst.offset(ds),
             o2 = in(reg) dst.offset(2 * ds),
@@ -1078,16 +1072,10 @@ unsafe fn transpose_4x4_neon_armv7_32(
 /// safety contract as [`transpose_4x4_neon_armv7_32`].
 #[cfg(target_arch = "arm")]
 #[inline(always)]
-unsafe fn transpose_4x4_neon_armv7_16(
-    src: *const u16,
-    src_stride: isize,
-    dst: *mut u16,
-    dst_stride: usize,
-) {
+unsafe fn transpose_4x4_neon_armv7_16(src: [*const u16; 4], dst: *mut u16, dst_stride: usize) {
     use std::arch::asm;
-    let ss = src_stride * 2;
     let ds = (dst_stride * 2) as isize;
-    let src = src as *const u8;
+    let [s0, s1, s2, s3] = src;
     let dst = dst as *mut u8;
     unsafe {
         asm!(
@@ -1104,10 +1092,10 @@ unsafe fn transpose_4x4_neon_armv7_16(
             "vst1.16 {{d1}}, [{o1}]",
             "vst1.16 {{d2}}, [{o2}]",
             "vst1.16 {{d3}}, [{o3}]",
-            s0 = in(reg) src,
-            s1 = in(reg) src.offset(ss),
-            s2 = in(reg) src.offset(2 * ss),
-            s3 = in(reg) src.offset(3 * ss),
+            s0 = in(reg) s0,
+            s1 = in(reg) s1,
+            s2 = in(reg) s2,
+            s3 = in(reg) s3,
             o0 = in(reg) dst,
             o1 = in(reg) dst.offset(ds),
             o2 = in(reg) dst.offset(2 * ds),
