@@ -5,40 +5,32 @@
 // MAC/s of the units are the same at both widths, but the zmm kernel spends half
 // the instructions on them.
 //
-// Elsewhere it is on cores that can retire a 512-bit VPDPBUSD as fast as a
-// 256-bit one -- i.e. cores with *two* 512-bit FMA units (Cascade/Cooper Lake,
-// Ice Lake-SP, Sapphire/Emerald/Granite Rapids). On a single-512-FMA core (every
-// AVX-512 Intel *client* part -- Cannon/Ice-U/Tiger/Rocket Lake) one 512-bit
-// VPDPBUSD/cycle delivers the same MAC/s as two 256-bit VPDPBUSD/cycle, so the
-// 16x16 tile gives *zero* throughput upside while adding A-packing, the
-// 16-column +128 bias correction and a bigger epilogue -- a net regression on
+// Elsewhere it is on cores that can retire a 512-bit VPDPBUSD as fast as a 256-bit one -- i.e.
+// cores with *two* 512-bit FMA units (Ice Lake-SP, Granite Rapids, most of Cascade/Cooper Lake
+// and Sapphire/Emerald Rapids). On a single-512-FMA core (every AVX-512 Intel *client* part --
+// Cannon/Ice-U/Tiger/Rocket Lake) one 512-bit VPDPBUSD/cycle delivers the same MAC/s as two
+// 256-bit VPDPBUSD/cycle, so the 16x16 tile gives *zero* throughput upside while adding
+// A-packing, the 16-column +128 bias correction and a bigger epilogue -- a net regression on
 // real matmuls (measured on an i9-11900KB: int8 LLM/TDNN prefill -4..-11%).
 //
-// We answer the question by **measuring** rather than by a CPUID model table.
-// The table would be a proxy (model -> assumed port count) with two blind spots:
-// it cannot tell a 1-FMA Bronze/Silver server SKU from its 2-FMA Gold/Platinum
-// sibling (same DisplayModel), and every future dual-FMA part needs a code edit.
-// A micro-probe instead measures the thing we actually optimise -- the achieved
-// MAC/s of a 512-bit VPDPBUSD loop vs a 256-bit one on *this* core, right now,
-// including the AVX-512 frequency-license downclock and any hypervisor 512-bit
-// throttling. On a host that throttles 512-bit, 8x8 genuinely wins and the probe
-// correctly says so, where a nameplate table would wrongly pick 16x16.
+// The Intel models whose cores all have the same number of units are known by their CPUID
+// signature (see `units_of_model`). A signature does not tell the others: a 1-FMA Bronze or
+// Silver Cascade Lake, or a Bronze Sapphire or Emerald Rapids, from its 2-FMA siblings, one Ice
+// Lake-D from another, or a part to come. There we **measure**, once per process, the MAC/s of
+// a 512-bit VPDPBUSD loop against those of a 256-bit one (see `probe_fma_units`).
 //
-// Method (see `probe_fma_units`): time a tight, dependency-free VPDPBUSD loop at
-// both widths and compare MAC/s. The only subtlety is the AVX-512 frequency
-// license: after heavy 512-bit work the core stays downclocked for ~2 ms, so we
-// measure **ymm first** (core still at its high frequency), then warm up and
-// measure zmm at its own settled frequency. `mac_ratio = 2 * t_ymm / t_zmm`
-// lands near 2.0 on a dual-FMA core and at/below 1.0 on a single-FMA one; we
-// split at 1.5. Best-of-N (minimum elapsed = peak throughput) rejects scheduling
-// noise, since interference only ever slows a sample. The whole probe is ~1-2 ms
-// and runs at most once per process (memoised).
+// The verdict holds for the life of the process, and one core must get the same at every start,
+// however busy it is. The two mistakes do not cost the same either: a dual-FMA core on the 8x8
+// runs its int8 products at close to half its speed, a single-FMA one on the wide tiles loses
+// the few percent above. So the probe alternates short windows of the two loops, for what slows
+// one to slow the other, and believes in a single unit only when all its rounds agree.
 //
-// `TRACT_AVX512_FMA_UNITS` (`1` or `2`) skips the probe entirely -- an escape
-// hatch for locked-down hosts, reproducible benchmarking, or forcing a verdict.
+// `TRACT_AVX512_FMA_UNITS` (`1` or `2`) decides instead of both.
 
 use std::sync::OnceLock;
 use std::time::Instant;
+
+use crate::ace::detect::imp::cpuid;
 
 /// Number of 512-bit FMA/VNNI issue ports on this core (1 or 2). Memoised.
 pub fn avx512_fma_units() -> u8 {
@@ -74,6 +66,9 @@ fn detect_fma_units() -> u8 {
     if !std::is_x86_feature_detected!("avx512vnni") {
         return 1;
     }
+    if let Some(units) = units_of_model() {
+        return units;
+    }
     // Safety: AVX-512-VNNI (hence the AVX-512F/BW/VL the probe touches) is
     // present per the check above.
     let units = unsafe { probe_fma_units() };
@@ -82,6 +77,23 @@ fn detect_fma_units() -> u8 {
         if units == 1 { "" } else { "s" }
     );
     units
+}
+
+/// The units of the Intel models that have the same number in all their parts.
+fn units_of_model() -> Option<u8> {
+    let signature = cpuid(1, 0).eax;
+    let family = signature >> 8 & 0xf;
+    let model = signature >> 12 & 0xf0 | signature >> 4 & 0xf;
+    if super::vendor() != super::Vendor::Intel || family != 6 {
+        return None;
+    }
+    match model {
+        // Ice Lake-SP, Granite Rapids and Granite Rapids-D.
+        0x6a | 0xad | 0xae => Some(2),
+        // The clients: Ice Lake, Tiger Lake and Rocket Lake.
+        0x7d | 0x7e | 0x8c | 0x8d | 0xa7 => Some(1),
+        _ => None,
+    }
 }
 
 /// One inner block = 16 independent VPDPBUSD on zmm0..zmm15 (sources zmm16/17),
@@ -160,50 +172,33 @@ unsafe fn vnni_ymm_burst(iters: u64) {
     }
 }
 
+/// Compares the fastest window of each loop, as what else runs on the core only ever slows one.
+/// Windows of ~5 us alternate, so that a slowdown longer than one meets both loops. A core starts
+/// 512-bit work at a reduced rate, for over 1 ms when it is busy, and looks like a single-FMA one
+/// until then: the rounds outlast it.
 #[target_feature(enable = "avx512f,avx512vl,avx512vnni")]
 unsafe fn probe_fma_units() -> u8 {
-    const TRIALS: u32 = 5;
-    const WINDOW_NS: u128 = 150_000; // ~150 us per timed window
-    const MAX_ITERS: u64 = 1 << 22;
+    const ITERS: u64 = 1 << 11;
+    const WINDOWS: usize = 16;
+    const ROUNDS: usize = 32;
 
-    // Calibrate iteration count on the (cheaper) ymm path so each timed window
-    // is long enough to dwarf Instant resolution but stays sub-millisecond.
-    let mut iters: u64 = 1 << 10;
-    loop {
-        let t = Instant::now();
-        unsafe { vnni_ymm_burst(iters) };
-        if t.elapsed().as_nanos() >= WINDOW_NS || iters >= MAX_ITERS {
-            break;
-        }
-        iters <<= 1;
-    }
-
-    let best = |zmm: bool| -> u128 {
-        let mut best = u128::MAX;
-        for _ in 0..TRIALS {
-            let t = Instant::now();
-            if zmm {
-                unsafe { vnni_zmm_burst(iters) };
-            } else {
-                unsafe { vnni_ymm_burst(iters) };
-            }
-            best = best.min(t.elapsed().as_nanos().max(1));
-        }
-        best
+    let time = |burst: unsafe fn(u64)| {
+        let start = Instant::now();
+        unsafe { burst(ITERS) };
+        start.elapsed().as_nanos().max(1) as f64
     };
-
-    // Measure ymm first, while the core is still at its high (light-license)
-    // frequency; then warm up and measure zmm at its settled AVX-512 frequency.
-    let t_ymm = best(false);
-    unsafe { vnni_zmm_burst(iters) }; // freq-settle warmup, untimed
-    let t_zmm = best(true);
-
-    // Equal iteration counts, so zmm does 2x the MACs of ymm per op:
-    //   mac_ratio = (16*64*iters / t_zmm) / (16*32*iters / t_ymm) = 2 * t_ymm / t_zmm
-    // ~2.0 on a dual-512-FMA core, <=~1.0 on a single-FMA one. Split at 1.5.
-    let mac_ratio = 2.0 * (t_ymm as f64) / (t_zmm as f64);
-    log::debug!(
-        "avx512_fma_units probe: iters={iters} t_ymm={t_ymm}ns t_zmm={t_zmm}ns mac_ratio={mac_ratio:.2}"
-    );
-    if mac_ratio >= 1.5 { 2 } else { 1 }
+    for round in 0..ROUNDS {
+        let (mut ymm, mut zmm) = (f64::MAX, f64::MAX);
+        for _ in 0..WINDOWS {
+            ymm = ymm.min(time(vnni_ymm_burst));
+            zmm = zmm.min(time(vnni_zmm_burst));
+        }
+        // A zmm instruction does the MACs of two ymm ones: 2 with two units, 1 with one.
+        let mac_ratio = 2.0 * ymm / zmm;
+        log::debug!("avx512_fma_units probe, round {round}: mac_ratio={mac_ratio:.2}");
+        if mac_ratio >= 1.4 {
+            return 2;
+        }
+    }
+    1
 }

@@ -130,18 +130,17 @@ the `qmmm_i32` picker names the 16×16 kernel, and the einsum scorer prefers it 
 the 8×8, only when `wide_vnni_tile_pays()` is true. On AMD it is, whatever the width of the units: the zmm kernel spends half the
 instructions on the same MACs. The other single-FMA cores keep `main`'s always-8×8 behaviour.
 
-Off AMD, `wide_vnni_tile_pays()` **measures** rather than guessing from a CPU model table:
-at first use it times a tight, dependency-free `vpdpbusd` loop at both widths and
-compares MAC/s (`mac_ratio = 2·t_ymm/t_zmm`, ≈2 on dual-FMA, ≲1 on single-FMA,
-split at 1.5; best-of-N rejects noise). This measures exactly what we optimise —
-achieved throughput on *this* core, including the AVX-512 frequency downclock and
-any hypervisor 512-bit throttling — so it also catches the 1-FMA Bronze/Silver
-server SKUs and unknown future parts that a model table can't. The one subtlety
-is the AVX-512 frequency license: heavy zmm leaves the core downclocked for ~2 ms,
-so ymm is measured first (high frequency) then zmm after a settle warmup. ~1–2 ms,
-memoised once. `TRACT_AVX512_FMA_UNITS=1|2` skips the probe (locked-down hosts,
-reproducible benchmarking). The AMX kernels need no such gate: AMX implies a
-2-FMA server core.
+Off AMD, `wide_vnni_tile_pays()` knows the Intel models whose parts all have the same number of
+ports by their CPUID signature, and **measures** the others: Cascade Lake and Sapphire/Emerald
+Rapids, with 1-FMA SKUs (Bronze, and Silver of the first) next to 2-FMA ones, Ice Lake-D and
+unknown future parts. At first use it times a tight, dependency-free `vpdpbusd` loop at both
+widths, in short alternating windows, and compares the MAC/s of the fastest window of each
+(`mac_ratio = 2·t_ymm/t_zmm`, ≈2 on dual-FMA, ≲1 on single-FMA, split at 1.4). A single port is
+believed only when 32 rounds of 16 pairs of windows agree: a busy core must get the verdict of
+an idle one, and to run a dual-FMA core on the 8×8 costs far more than the opposite. ~0.2 ms
+with two ports, ~10 ms with one, memoised once. `TRACT_AVX512_FMA_UNITS=1|2` decides instead
+(reproducible benchmarking). The AMX kernels need no such gate: their products do not run on the
+FMA ports.
 
 For paths that don't go through `qmmm_i32` (symbolic / unknown shapes via the
 einsum kernel scorer), selection among equal-quality kernels uses
