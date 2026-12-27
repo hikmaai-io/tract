@@ -359,49 +359,55 @@ pub fn par_chunks_mut<T: Send>(
 ) -> TractResult<()> {
     #[cfg(feature = "multithread-mm")]
     {
-        use rayon::prelude::*;
         debug_assert!(row_len >= 1 && out.len() % row_len == 0);
-        let n_rows = out.len() / row_len;
         // Checked before the executor lock. Hundreds of nodes sit under the threshold.
-        if n_rows < 2 || total_elems < least_element_threshold().saturating_mul(2) {
-            return f(0, out);
-        }
-        let executor = current_tract_executor();
-        let threads = executor.threads().max(1);
-        let threshold = executor.element_threshold();
-        if total_elems < threshold.saturating_mul(2) {
-            return f(0, out);
-        }
-        let n_chunks = total_elems.checked_div(threshold).map_or_else(
-            || n_rows.min(threads),
-            |work| work.max(threads).min(4 * threads).min(n_rows),
-        );
-        if n_chunks < 2 {
-            return f(0, out);
-        }
-        let chunk_rows = n_rows.div_ceil(n_chunks);
-        let run = |out: &mut [T]| -> TractResult<()> {
-            out.par_chunks_mut(chunk_rows * row_len)
-                .enumerate()
-                .try_for_each(|(i, chunk)| f(i * chunk_rows, chunk))
-        };
-        match executor {
-            Executor::MultiThread(pool) if pool.current_num_threads() > 1 => {
-                pool.install(|| run(out))
-            }
-            Executor::RayonGlobal => run(out),
-            Executor::Spin(pool) if pool.threads() > 1 => pool
-                .for_each_owned(out.chunks_mut(chunk_rows * row_len).collect(), |i, chunk| {
-                    f(i * chunk_rows, chunk)
-                }),
-            // SingleThread, or a one-thread pool, runs inline serially.
-            _ => f(0, out),
+        if out.len() / row_len >= 2 && total_elems >= least_element_threshold().saturating_mul(2) {
+            return launch_chunks_mut(out, row_len, total_elems, &f);
         }
     }
     #[cfg(not(feature = "multithread-mm"))]
-    {
-        let _ = (row_len, total_elems);
-        f(0, out)
+    let _ = (row_len, total_elems);
+    f(0, out)
+}
+
+/// What [`par_chunks_mut`] does past its first check. `f` is behind a pointer to compile the code
+/// of the executors once for each `T`, not for each caller.
+#[cfg(feature = "multithread-mm")]
+fn launch_chunks_mut<T: Send>(
+    out: &mut [T],
+    row_len: usize,
+    total_elems: usize,
+    f: &(dyn Fn(usize, &mut [T]) -> TractResult<()> + Sync),
+) -> TractResult<()> {
+    use rayon::prelude::*;
+    let n_rows = out.len() / row_len;
+    let executor = current_tract_executor();
+    let threads = executor.threads().max(1);
+    let threshold = executor.element_threshold();
+    if total_elems < threshold.saturating_mul(2) {
+        return f(0, out);
+    }
+    let n_chunks = total_elems
+        .checked_div(threshold)
+        .map_or_else(|| n_rows.min(threads), |work| work.max(threads).min(4 * threads).min(n_rows));
+    if n_chunks < 2 {
+        return f(0, out);
+    }
+    let chunk_rows = n_rows.div_ceil(n_chunks);
+    let run = |out: &mut [T]| -> TractResult<()> {
+        out.par_chunks_mut(chunk_rows * row_len)
+            .enumerate()
+            .try_for_each(|(i, chunk)| f(i * chunk_rows, chunk))
+    };
+    match executor {
+        Executor::MultiThread(pool) if pool.current_num_threads() > 1 => pool.install(|| run(out)),
+        Executor::RayonGlobal => run(out),
+        Executor::Spin(pool) if pool.threads() > 1 => pool
+            .for_each_owned(out.chunks_mut(chunk_rows * row_len).collect(), |i, chunk| {
+                f(i * chunk_rows, chunk)
+            }),
+        // SingleThread, or a one-thread pool, runs inline serially.
+        _ => f(0, out),
     }
 }
 
