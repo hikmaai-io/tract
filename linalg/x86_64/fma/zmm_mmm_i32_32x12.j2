@@ -63,15 +63,6 @@ _text segment
 .cfi_def_cfa_offset 64
 {% endif %}
 
-    stmxcsr     [rsp + 4]
-{% if msvc %}
-    mov         rax, 1FC0h
-{% else %}
-    mov         rax, 0x1FC0
-{% endif %}
-    mov         [rsp], eax
-    ldmxcsr     [rsp]
-
 {% include "dispatcher.j2" %}
 
 {{L}}clear:
@@ -472,7 +463,6 @@ _text segment
 
 {{L}}return:
     vzeroupper
-    ldmxcsr     [rsp + 4]
     add         rsp, 8
 
     pop r15

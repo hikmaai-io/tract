@@ -73,15 +73,6 @@ avx512amx_mmm_i32_8x8_{{suffix}} proc
 .cfi_def_cfa_offset 64
 {% endif %}
 
-    stmxcsr     [rsp + 4]
-{% if msvc %}
-    mov         rax, 1FC0h
-{% else %}
-    mov         rax, 0x1FC0
-{% endif %}
-    mov         [rsp], eax
-    ldmxcsr     [rsp]
-
     // Reserve 64 bytes of stack for the AMX tile-config block, zero it,
     // populate palette + tile dimensions, then ldtilecfg. The tile config
     // stays live for the whole function; tilerelease is emitted at return.
@@ -673,7 +664,6 @@ i128_shuffle dd              0, 4
     add         rsp, 64
 
     vzeroupper
-    ldmxcsr     [rsp + 4]
     add         rsp, 8
 
     pop r15

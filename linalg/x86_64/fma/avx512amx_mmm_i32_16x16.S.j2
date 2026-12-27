@@ -79,15 +79,6 @@ avx512amx_mmm_i32_16x16_{{suffix}} proc
 .cfi_def_cfa_offset 64
 {% endif %}
 
-    stmxcsr     [rsp + 4]
-{% if msvc %}
-    mov         rax, 1FC0h
-{% else %}
-    mov         rax, 0x1FC0
-{% endif %}
-    mov         [rsp], eax
-    ldmxcsr     [rsp]
-
     // The caller may have loaded the tile configuration for a whole walk of tiles, for it takes
     // about as long as a product. Load it if it is not there: [rsp] says if it is to be released.
     sub         rsp, 64
@@ -775,7 +766,6 @@ avx512amx_mmm_i32_16x16_{{suffix}} proc
     add         rsp, 64
 
     vzeroupper
-    ldmxcsr     [rsp + 4]
     add         rsp, 8
 
     pop r15
