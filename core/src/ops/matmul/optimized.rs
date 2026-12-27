@@ -1181,7 +1181,8 @@ impl OptMatMul {
     }
 
     /// Fuse the addition of the product of a row and a column, as the zero points of weights
-    /// quantized by channel make.
+    /// quantized by channel make. Other nodes may read that product too: adding it from its row and
+    /// its column costs no more than reading it.
     fn fuse_row_col_product(
         &self,
         model: &TypedModel,
@@ -1190,8 +1191,6 @@ impl OptMatMul {
     ) -> TractResult<Option<TypedModelPatch>> {
         let product = model.node(value.node);
         rule_if!(product.op_as::<TypedBinOp>().is_some_and(|op| op.0.is::<Mul>()));
-        rule_if!(product.outputs[0].successors.len() == 1);
-        rule_if!(!model.outputs.contains(&value));
         rule_if_some!(m_axis = self.c_m_axis);
         rule_if_some!(n_axis = self.c_n_axis);
         let is_vector = |outlet: OutletId, axis: usize| -> TractResult<bool> {
