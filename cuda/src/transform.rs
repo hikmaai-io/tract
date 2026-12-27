@@ -1014,14 +1014,17 @@ mod tests {
     fn only_token_masks_become_floats_on_the_host() -> TractResult<()> {
         use tract_core::ops::cast::cast;
         use tract_core::ops::math::sub;
-        let given = |shape: &dyn Fn(TDim) -> TVec<TDim>, axes: &[AxisOp]| -> TractResult<bool> {
+        type Given = (ShapeFact, Vec<AxisOp>);
+        let given = |given: &dyn Fn(TDim) -> Given| -> TractResult<bool> {
             let mut model = TypedModel::default();
-            let s = model.symbols.sym("S").to_dim();
-            let mut wire = tvec!(model.add_source("values", i32::fact(shape(s)))?);
-            for (ix, axis) in axes.iter().enumerate() {
-                wire = model.wire_node(format!("axis.{ix}"), axis.clone(), &wire)?;
+            let (shape, axes) = given(model.symbols.sym("S").to_dim());
+            let mut wire = tvec!(model.add_source("values", i32::fact(shape))?);
+            for (ix, axis) in axes.into_iter().enumerate() {
+                wire = model.wire_node(format!("axis.{ix}"), axis, &wire)?;
             }
             let rank = model.outlet_fact(wire[0])?.rank();
+            let one = model.add_const("one", tensor0(1i32).broadcast_into_rank(rank)?)?;
+            wire = model.wire_node("less_one", sub(), &[wire[0], one])?;
             let mean = model.add_const("mean", tensor0(1f32).broadcast_into_rank(rank)?)?;
             let floats = model.wire_node("floats", cast(f32::datum_type()), &wire)?[0];
             let centered = model.wire_node("centered", sub(), &[floats, mean])?;
@@ -1029,13 +1032,12 @@ mod tests {
             CudaTransform.transform(&mut model)?;
             Ok(model.nodes.iter().any(|n| n.name == "floats" && n.op_is::<Cast>()))
         };
-        let pixels = |s: TDim| tvec!(1.to_dim(), 3.to_dim(), s.clone(), s);
-        let as_text = [AxisOp::Rm(0), AxisOp::Add(0)];
-        assert!(given(&|s| tvec!(1.to_dim(), s), &[])?);
-        assert!(given(&|s| tvec!(1.to_dim(), s), &[AxisOp::Add(1), AxisOp::Add(2)])?);
-        assert!(!given(&pixels, &[])?);
-        assert!(!given(&pixels, &as_text)?);
-        assert!(!given(&|_| tvec!(1.to_dim(), (1 << 20).to_dim()), &[])?);
+        assert!(given(&|s| (dims!(1, s), vec![]))?);
+        assert!(given(&|s| (dims!(1, s), vec![AxisOp::Add(1), AxisOp::Add(2)]))?);
+        assert!(!given(&|_| (dims!(1, 1 << 20), vec![]))?);
+        assert!(!given(&|s| (dims!(1, 3, s, 8), vec![]))?);
+        let rows = |s: TDim| AxisOp::Reshape(1, tvec!(3.to_dim(), s.clone()), tvec!(s * 3));
+        assert!(!given(&|s| (dims!(1, 3, s, 8), vec![rows(s), AxisOp::Rm(0)]))?);
         Ok(())
     }
 

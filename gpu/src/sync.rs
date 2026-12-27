@@ -213,7 +213,7 @@ fn keeps_value_count(node: &TypedNode) -> bool {
 
 /// Whether `outlet` is on the host and holds indices, or values computed there from indices only.
 /// This tells a mask from the output of an operator that a device lacks. With `per_token`, the
-/// indices must be `[batch, tokens]` before any change of axes, and not known to be many.
+/// indices must be `[batch, tokens]` where the host gets them, and not known to be many.
 fn comes_from_indices_on_host(
     model: &TypedModel,
     outlet: OutletId,
@@ -231,13 +231,10 @@ fn comes_from_indices_on_host(
             return Ok(false);
         }
         let node = model.node(outlet.node);
-        if !is_index(fact) {
-            if !keeps_value_count(node) {
-                return Ok(false);
-            }
+        if keeps_value_count(node) && (per_token || !is_index(fact)) {
             pending.extend(&node.inputs);
-        } else if per_token && node.op_is::<AxisOp>() {
-            pending.extend(&node.inputs);
+        } else if !is_index(fact) {
+            return Ok(false);
         } else if per_token
             && (fact.rank() > 2 || fact.shape.volume().to_usize().is_ok_and(|it| it > MANY))
         {
