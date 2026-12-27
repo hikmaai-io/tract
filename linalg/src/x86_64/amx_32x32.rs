@@ -13,7 +13,8 @@ use crate::frame::mmm::{FusedKerSpec, OutputStoreKer};
 extern_kernel!(fn avx512amx_product_i32_32x32(
     a: *const u8, b: *const u8, chunks: usize, second_block: usize, live_columns: usize,
     quarters: *mut i32, ask: u32
-) -> ());
+) -> bool);
+extern_kernel!(fn avx512amx_stay_awake() -> ());
 extern_kernel!(fn avx512amx_mmm_i32_16x16(op: *const FusedKerSpec<i32>) -> isize);
 
 /// The rows and the columns of a quarter.
@@ -110,9 +111,14 @@ impl QuantizedTile<'_> {
     unsafe fn run(&self) {
         unsafe {
             let mut quarters = MaybeUninit::<Quarters>::uninit();
-            product(self.k, self.a, self.b, self.packing, quarters.as_mut_ptr());
+            let configured = product(self.k, self.a, self.b, self.packing, quarters.as_mut_ptr());
             let quarters = quarters.as_mut_ptr() as *mut [__m512i; HALF];
             for (m, n, live) in Live::of(self.packing).quarters() {
+                // The core puts its tile multiplier to sleep after a third of a microsecond without
+                // work, about what a tile takes here, and as much is lost to wake it up.
+                if configured && (m, n) == (HALF, 0) {
+                    avx512amx_stay_awake();
+                }
                 let quarter = &mut *quarters.add((m * 2 + n) / HALF);
                 self.correct(quarter, m, n);
                 self.store(quarter, m, n, live);
@@ -242,7 +248,8 @@ impl Ask {
     }
 }
 
-unsafe fn product(k: usize, a: *const u8, b: *const u8, packing: usize, to: *mut Quarters) {
+/// Returns whether the tiles stay configured.
+unsafe fn product(k: usize, a: *const u8, b: *const u8, packing: usize, to: *mut Quarters) -> bool {
     let live = Live::of(packing);
     let chunks = k.div_ceil(64);
     let second_block = if live.rows > HALF { chunks * 64 * HALF } else { 0 };
@@ -261,7 +268,7 @@ pub unsafe fn kernel(ops: *const FusedKerSpec<i32>) -> isize {
         }
         by_quarters(
             ops,
-            |k, a, b, packing, quarters| product(k, a, b, packing, quarters),
+            |k, a, b, packing, quarters| _ = product(k, a, b, packing, quarters),
             |ops| avx512amx_mmm_i32_16x16(ops),
         )
     }

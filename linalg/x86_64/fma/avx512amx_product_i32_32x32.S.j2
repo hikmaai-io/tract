@@ -1,5 +1,5 @@
 {# vim: set syntax=asm : #}
-// void avx512amx_product_i32_32x32(a, b, chunks, second_block, live_columns, quarters, ask),
+// bool avx512amx_product_i32_32x32(a, b, chunks, second_block, live_columns, quarters, ask),
 // System V ABI.
 //
 // The int8 product of 32 rows by 32 columns, in four tiles of accumulators for two of A and two of
@@ -16,6 +16,8 @@
 //                      of rows or columns that are not computed are left undefined
 //   [rsp + 8]          ask: what of A is prefetched. 0: a page ahead. 1: two steps ahead, on to the
 //                      next panel. 2: the next panel, in eight places at once
+//
+// Returns whether it leaves the tiles configured, which avx512amx_stay_awake needs.
 
 {# Asks for 32 rows of A, once per step. With r8, for four in each eighth of the next panel, from r11
 and rbx. Else for 16 at r11 and 16 at r12 bytes past the second block. When rbx steps are left, r11
@@ -203,7 +205,9 @@ first block follows the second block of this one. #}
     {% endfor %}
 
 {{L}}return:
+    xor         eax, eax
     cmp         dword ptr [rsp], 0
+    sete        al
     je          {{L}}keep_configuration
     tilerelease
 {{L}}keep_configuration:
@@ -213,6 +217,15 @@ first block follows the second block of this one. #}
     mov         rsp, rbp
     pop         rbp
 .cfi_def_cfa rsp, 8
+    ret
+.cfi_endproc
+
+// void avx512amx_stay_awake(), on tiles configured as below: a product of what they hold.
+.p2align 5
+.globl {{G}}avx512amx_stay_awake_{{suffix}}
+{{G}}avx512amx_stay_awake_{{suffix}}:
+.cfi_startproc
+    tdpbssd     tmm5, tmm6, tmm7
     ret
 .cfi_endproc
 
