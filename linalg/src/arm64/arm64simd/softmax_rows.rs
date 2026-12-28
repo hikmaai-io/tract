@@ -21,76 +21,108 @@ unsafe fn simplex_exp_ps(x: std::arch::aarch64::float32x4_t) -> std::arch::aarch
     }
 }
 
-/// Rows whose length is not a multiple of four. This reproduces the per-row
-/// `ReduceMax` + `Softmax2` + `MulByScalar` sequence bit for bit: the map-reduce
-/// aligns each row pointer to sixteen bytes, runs the four-wide exponential on
-/// a padded temporary for the prefix and remainder, accumulates the four lanes
-/// of the aligned middle in one vector and adds the prefix, middle and remainder
-/// sums in that order. Only the dispatch overhead and the repeated setup of the
-/// per-row kernels are removed.
+/// The largest of `len` values.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn max_of(p: *const f32, len: usize) -> f32 {
+    unsafe {
+        use std::arch::aarch64::*;
+        let mut max = [vdupq_n_f32(f32::NEG_INFINITY); 4];
+        let mut i = 0;
+        while i + 16 <= len {
+            for (j, max) in max.iter_mut().enumerate() {
+                *max = vmaxq_f32(*max, vld1q_f32(p.add(i + 4 * j)));
+            }
+            i += 16;
+        }
+        while i + 4 <= len {
+            max[0] = vmaxq_f32(max[0], vld1q_f32(p.add(i)));
+            i += 4;
+        }
+        while i < len {
+            max[0] = vmaxq_f32(max[0], vld1q_dup_f32(p.add(i)));
+            i += 1;
+        }
+        let max = vmaxq_f32(vmaxq_f32(max[0], max[1]), vmaxq_f32(max[2], max[3]));
+        vmaxvq_f32(max)
+    }
+}
+
+/// `exp(x - max)` in place over `len` values, a multiple of four, and their sum by lane.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn exp_sum(
+    p: *mut f32,
+    len: usize,
+    max: std::arch::aarch64::float32x4_t,
+) -> std::arch::aarch64::float32x4_t {
+    unsafe {
+        use std::arch::aarch64::*;
+        let mut sum = vdupq_n_f32(0.0);
+        let mut i = 0;
+        while i + 16 <= len {
+            let mut ys = [max; 4];
+            for (j, y) in ys.iter_mut().enumerate() {
+                *y = simplex_exp_ps(vsubq_f32(vld1q_f32(p.add(i + 4 * j)), max));
+            }
+            for (j, y) in ys.into_iter().enumerate() {
+                vst1q_f32(p.add(i + 4 * j), y);
+                sum = vaddq_f32(sum, y);
+            }
+            i += 16;
+        }
+        while i < len {
+            let y = simplex_exp_ps(vsubq_f32(vld1q_f32(p.add(i)), max));
+            vst1q_f32(p.add(i), y);
+            sum = vaddq_f32(sum, y);
+            i += 4;
+        }
+        sum
+    }
+}
+
+/// Masks of four lanes: read at `8 - n` it keeps the first `n` lanes, at `n` the last `n`.
+#[cfg(target_arch = "aarch64")]
+const LANES: [u32; 12] = [0, 0, 0, 0, !0, !0, !0, !0, 0, 0, 0, 0];
+
+/// Rows whose length is not a multiple of four, summed in the order of the per-row `Softmax2`:
+/// the lanes before the first aligned vector, the aligned vectors, then the lanes after them.
+/// Both ends are computed from the four values at that end of the row, before the vectors they
+/// overlap are written.
 #[cfg(target_arch = "aarch64")]
 unsafe fn softmax_rows_odd_f32(buf: &mut [f32], row_len: usize) {
     use std::arch::aarch64::*;
-    let num_rows = buf.len() / row_len;
-    for row_idx in 0..num_rows {
-        let row = unsafe {
-            std::slice::from_raw_parts_mut(buf.as_mut_ptr().add(row_idx * row_len), row_len)
+    unsafe {
+        let lanes = |x: float32x4_t, from: usize| {
+            let mask = vld1q_u32(LANES.as_ptr().add(from));
+            vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(x), mask))
         };
-        let p = row.as_mut_ptr();
-        let mut vmax = vdupq_n_f32(f32::NEG_INFINITY);
-        let mut i = 0;
-        while i + 4 <= row_len {
-            vmax = vmaxq_f32(vmax, vld1q_f32(p.add(i)));
-            i += 4;
-        }
-        if i < row_len {
-            let mut t = [f32::NEG_INFINITY; 4];
-            std::ptr::copy_nonoverlapping(p.add(i), t.as_mut_ptr(), row_len - i);
-            vmax = vmaxq_f32(vmax, vld1q_f32(t.as_ptr()));
-        }
-        let m = vdupq_n_f32(vmaxvq_f32(vmax));
-        let prefix_len = p.align_offset(16).min(row_len);
-        let aligned_len = (row_len - prefix_len) / 4 * 4;
-        let rem = row_len - prefix_len - aligned_len;
-        let mut red = 0.0f32;
-        if prefix_len > 0 {
-            let mut t = [f32::NEG_INFINITY; 4];
-            std::ptr::copy_nonoverlapping(p, t.as_mut_ptr(), prefix_len);
-            let y = simplex_exp_ps(vsubq_f32(vld1q_f32(t.as_ptr()), m));
-            vst1q_f32(t.as_mut_ptr(), y);
-            std::ptr::copy_nonoverlapping(t.as_ptr(), p, prefix_len);
-            red += vaddvq_f32(y);
-        }
-        if aligned_len > 0 {
-            let mut vsum = vdupq_n_f32(0.0);
-            let mut i = prefix_len;
-            while i < prefix_len + aligned_len {
-                let y = simplex_exp_ps(vsubq_f32(vld1q_f32(p.add(i)), m));
-                vst1q_f32(p.add(i), y);
-                vsum = vaddq_f32(vsum, y);
-                i += 4;
-            }
-            red += vaddvq_f32(vsum);
-        }
-        if rem > 0 {
-            let base = prefix_len + aligned_len;
-            let mut t = [f32::NEG_INFINITY; 4];
-            std::ptr::copy_nonoverlapping(p.add(base), t.as_mut_ptr(), rem);
-            let y = simplex_exp_ps(vsubq_f32(vld1q_f32(t.as_ptr()), m));
-            vst1q_f32(t.as_mut_ptr(), y);
-            std::ptr::copy_nonoverlapping(t.as_ptr(), p.add(base), rem);
-            red += vaddvq_f32(y);
-        }
-        let rs = red.recip();
-        let rs4 = vdupq_n_f32(rs);
-        let mut i = 0;
-        while i + 4 <= row_len {
-            let q = p.add(i);
-            vst1q_f32(q, vmulq_f32(vld1q_f32(q), rs4));
-            i += 4;
-        }
-        for v in &mut row[i..] {
-            *v *= rs;
+        for row in buf.chunks_exact_mut(row_len) {
+            let p = row.as_mut_ptr();
+            let max = vdupq_n_f32(max_of(p, row_len));
+            let head = p.align_offset(16).min(row_len);
+            let sum = if row_len < 4 {
+                let mut xs = [f32::NEG_INFINITY; 4];
+                xs[..row_len].copy_from_slice(row);
+                let ys = simplex_exp_ps(vsubq_f32(vld1q_f32(xs.as_ptr()), max));
+                vst1q_f32(xs.as_mut_ptr(), ys);
+                row.copy_from_slice(&xs[..row_len]);
+                vaddvq_f32(lanes(ys, 8 - head)) + vaddvq_f32(lanes(ys, 4 - head))
+            } else {
+                let tail = (row_len - head) % 4;
+                let last = p.add(row_len - 4);
+                let first_ys = simplex_exp_ps(vsubq_f32(vld1q_f32(p), max));
+                let last_ys = simplex_exp_ps(vsubq_f32(vld1q_f32(last), max));
+                let mut sum = vaddvq_f32(lanes(first_ys, 8 - head));
+                sum += vaddvq_f32(exp_sum(p.add(head), row_len - head - tail, max));
+                let last_lanes = lanes(last_ys, tail);
+                sum += vaddvq_f32(vextq_f32::<1>(last_lanes, last_lanes));
+                vst1q_f32(p, first_ys);
+                vst1q_f32(last, last_ys);
+                sum
+            };
+            let scale = sum.recip();
+            row.iter_mut().for_each(|x| *x *= scale);
         }
     }
 }
@@ -98,7 +130,7 @@ unsafe fn softmax_rows_odd_f32(buf: &mut [f32], row_len: usize) {
 /// Softmax in place over each `row_len` row of `buf`, `row_len` non-zero: per row, the row max,
 /// `exp(x - max)`, summed in the order of the generic `Softmax2` kernel's NEON path, then a
 /// multiply by `1 / sum`; a row holding a NaN comes out all NaN, as through the per-row kernels.
-/// Rows go in pairs so two exp chains overlap.
+/// Rows under 64 values go in pairs, so that two exp chains overlap.
 #[cfg(target_arch = "aarch64")]
 pub fn softmax_rows_f32(buf: &mut [f32], row_len: usize) {
     use std::arch::aarch64::*;
@@ -111,7 +143,7 @@ pub fn softmax_rows_f32(buf: &mut [f32], row_len: usize) {
     let num_rows = buf.len() / row_len;
     let mut row_idx = 0;
 
-    while row_idx + 1 < num_rows {
+    while row_len < 64 && row_idx + 1 < num_rows {
         unsafe {
             let p1 = buf.as_mut_ptr().add(row_idx * row_len);
             let p2 = buf.as_mut_ptr().add((row_idx + 1) * row_len);
@@ -168,44 +200,12 @@ pub fn softmax_rows_f32(buf: &mut [f32], row_len: usize) {
         row_idx += 2;
     }
 
-    if row_idx < num_rows {
+    for row in buf[row_idx * row_len..].chunks_exact_mut(row_len) {
         unsafe {
-            let p = buf.as_mut_ptr().add(row_idx * row_len);
-
-            let mut vmax1 = vdupq_n_f32(f32::NEG_INFINITY);
-            let mut vmax2 = vdupq_n_f32(f32::NEG_INFINITY);
-            let mut i = 0;
-            while i + 8 <= row_len {
-                vmax1 = vmaxq_f32(vmax1, vld1q_f32(p.add(i)));
-                vmax2 = vmaxq_f32(vmax2, vld1q_f32(p.add(i + 4)));
-                i += 8;
-            }
-            while i < row_len {
-                vmax1 = vmaxq_f32(vmax1, vld1q_f32(p.add(i)));
-                i += 4;
-            }
-            let m = vdupq_n_f32(vmaxvq_f32(vmaxq_f32(vmax1, vmax2)));
-
-            let mut vsum = vdupq_n_f32(0.0);
-            i = 0;
-            while i + 4 <= row_len {
-                let y = simplex_exp_ps(vsubq_f32(vld1q_f32(p.add(i)), m));
-                vst1q_f32(p.add(i), y);
-                vsum = vaddq_f32(vsum, y);
-                i += 4;
-            }
-            let r = vdupq_n_f32(1.0 / vaddvq_f32(vsum));
-
-            i = 0;
-            while i + 8 <= row_len {
-                vst1q_f32(p.add(i), vmulq_f32(vld1q_f32(p.add(i)), r));
-                vst1q_f32(p.add(i + 4), vmulq_f32(vld1q_f32(p.add(i + 4)), r));
-                i += 8;
-            }
-            while i < row_len {
-                vst1q_f32(p.add(i), vmulq_f32(vld1q_f32(p.add(i)), r));
-                i += 4;
-            }
+            let p = row.as_mut_ptr();
+            let max = vdupq_n_f32(max_of(p, row_len));
+            let scale = 1.0 / vaddvq_f32(exp_sum(p, row_len, max));
+            row.iter_mut().for_each(|x| *x *= scale);
         }
     }
 }
