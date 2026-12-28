@@ -63,7 +63,8 @@ impl OptGatherMatMul {
         rule_if!(product.c_m_axis == Some(rank - 1));
         rule_if!(product.c_n_axis == Some(rank - 2));
         let indices = model.node(node.inputs[1].node);
-        rule_if!(indices.op_is::<OptGatherIndices>());
+        rule_if_some!(checked = indices.op_as::<OptGatherIndices>());
+        rule_if!(checked.transposed == gather.transposed);
         let indices_shape = &model.outlet_fact(node.inputs[1])?.shape;
         rule_if!(indices_shape[..rank - 2].iter().all(|d| d.is_one()));
         let rows = if gather.transposed { rank - 1 } else { rank - 2 };
