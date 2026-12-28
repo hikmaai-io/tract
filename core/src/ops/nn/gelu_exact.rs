@@ -26,18 +26,7 @@ crate::element_wise!(gelu_exact, GeluExact,
         }
         Ok(())
     },
-    [f32] => |_, xs| {
-        let erf = Func::Erf.ew_f32()?;
-        let c = inv_sqrt2();
-        let mut scratch = vec![0f32; xs.len().min(CHUNK)];
-        for chunk in xs.chunks_mut(CHUNK) {
-            let scaled = &mut scratch[..chunk.len()];
-            scaled.iter_mut().zip(chunk.iter()).for_each(|(s, x)| *s = *x * c);
-            erf.run(scaled)?;
-            chunk.iter_mut().zip(scaled.iter()).for_each(|(x, e)| *x = (*x * 0.5) * (*e + 1.0));
-        }
-        Ok(())
-    };
+    [f32] => |_, xs| { Func::GeluExact.ew_f32()?.run(xs) };
     cost: |dt| {tvec!((Cost::FMA(dt), 14), (Cost::Div(dt), 1))}
 );
 

@@ -65,6 +65,8 @@ pub enum Func {
     SumBytes,
     /// The cast of i32 values to f32, times a scalar, plus another slice.
     I32ScaleAdd,
+    /// The GELU spelled with `erf`, where [`Func::Gelu`] is the one spelled with `tanh`.
+    GeluExact,
 }
 
 impl Func {
@@ -91,7 +93,7 @@ impl Func {
         ]
     };
 
-    pub const ALL: [Func; 40] = [
+    pub const ALL: [Func; 41] = [
         Func::Sigmoid,
         Func::Tanh,
         Func::Silu,
@@ -132,6 +134,7 @@ impl Func {
         Func::QuantizeU8,
         Func::SumBytes,
         Func::I32ScaleAdd,
+        Func::GeluExact,
     ];
 
     /// Where this function sits in [`Self::ALL`], which is what indexes the dispatch table.
@@ -163,6 +166,7 @@ impl Func {
             Func::QuantizeU8 => 37,
             Func::SumBytes => 38,
             Func::I32ScaleAdd => 39,
+            Func::GeluExact => 40,
         }
     }
 
@@ -213,6 +217,7 @@ impl Func {
             Func::QuantizeU8 => "quantize_u8",
             Func::SumBytes => "sum_bytes",
             Func::I32ScaleAdd => "i32_scale_add",
+            Func::GeluExact => "gelu_exact",
         }
     }
 

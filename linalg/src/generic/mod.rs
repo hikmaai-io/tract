@@ -3,6 +3,7 @@ pub mod by_scalar;
 pub mod erf;
 pub mod exp;
 pub mod gelu;
+pub mod gelu_exact;
 pub mod hardswish;
 pub mod i32_scale_add;
 pub mod leaky_relu;
