@@ -6,7 +6,7 @@
 //! three classes (all under twice its own), and a blob dropped on that thread
 //! gives its block to the cache instead of the allocator. Sizes are rounded up
 //! to four classes per doubling, from 16 bytes. Blocks of
-//! [`TRACT_BUFFER_CACHE_MAX_BLOCK`] bytes or more, or aligned on more than 128
+//! [`TRACT_BUFFER_CACHE_MAX_BLOCK`] bytes or more, or aligned on more than 512
 //! bytes, always go to the allocator, which handles large regions
 //! better than a block cache can. Outside a scope blobs use the global
 //! allocator, and so does any other thread. A scope entered inside another one
@@ -30,8 +30,9 @@ declare_knob!(
     "Size in bytes from which a host tensor buffer goes back to the allocator instead of the thread's buffer cache; zero disables the cache."
 );
 
-/// The largest alignment the cache serves: one bucket per power of two up to it.
-const MAX_ALIGN: usize = 128;
+/// The largest alignment the cache serves, that of the panels some AVX-512 kernels read: one bucket
+/// per power of two up to it.
+const MAX_ALIGN: usize = 512;
 const ALIGNS: usize = MAX_ALIGN.trailing_zeros() as usize + 1;
 
 thread_local! {
@@ -289,25 +290,25 @@ mod tests {
             [1, 16, 17, 20, 21, 1000, 1024, 1025, 1100].map(|s| class(s).size).into();
         assert_eq!(sizes, [16, 16, 20, 20, 24, 1024, 1024, 1280, 1280]);
         for size in 1..5000 {
-            for align in [1, 8, 16, 64, 128] {
+            for align in [1, 8, 16, 64, 128, 256, 512] {
                 let slot = Slot::of(Layout::from_size_align(size, align).unwrap()).unwrap();
                 assert!(slot.size >= size && slot.size < 2 * size.max(16));
                 assert_eq!(Slot::layout(slot.ix).size(), slot.size);
                 assert_eq!(Slot::layout(slot.ix).align(), align);
             }
         }
-        assert!(Slot::of(Layout::from_size_align(64, 256).unwrap()).is_none());
+        assert!(Slot::of(Layout::from_size_align(64, 1024).unwrap()).is_none());
     }
 
     #[test]
     fn blocks_off_the_size_classes_or_over_aligned_bypass_the_cache() {
         reset();
         let exact = blob(1000);
-        let wide = unsafe { Blob::new_for_size_and_align(1024, 256) };
+        let wide = unsafe { Blob::new_for_size_and_align(1024, 1024) };
         scope(|| {
             drop(exact);
             drop(wide);
-            drop(unsafe { Blob::new_for_size_and_align(1024, 256) });
+            drop(unsafe { Blob::new_for_size_and_align(1024, 1024) });
         });
         assert_eq!(cached(), 0);
     }
