@@ -1,8 +1,13 @@
 use crate::internal::*;
 use crate::ops::array::{OptGatherElements, OptGatherIndices};
+use crate::ops::binary::OptBinByScalar;
 use crate::ops::binary::OptBinChain;
+use crate::ops::binary::OptBinUnicast;
+use crate::ops::math::Add;
+use crate::ops::math::Mul;
 use crate::ops::matmul::optimized::OptMatMul;
 use std::array::from_fn;
+use tract_linalg::multithread::BShare;
 use tract_linalg::multithread::current_executor_threads;
 use tract_linalg::multithread::par_chunks_mut;
 
@@ -10,13 +15,17 @@ use tract_linalg::multithread::par_chunks_mut;
 /// Computes only the rows that the indices reach, and gathers from each product while it is in
 /// cache. The products are in f32, or in i32 to be cast then multiplied by a scalar.
 ///
-/// Its inputs are those of the product, the scalar if there is one, and both outputs of
-/// [`OptGatherIndices`].
+/// What is gathered may then be multiplied by another scalar, and added to a tensor in its place.
+///
+/// Its inputs are those of the product, both scalars and the tensor when present, and both outputs
+/// of [`OptGatherIndices`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OptGatherMatMul {
     pub product: OptMatMul,
     pub scale: Option<OptBinChain>,
     pub gather: OptGatherElements,
+    pub factor: bool,
+    pub onto: bool,
 }
 
 impl Op for OptGatherMatMul {
@@ -28,6 +37,8 @@ impl Op for OptGatherMatMul {
         let mut info = self.product.info()?;
         info.extend(self.scale.iter().map(|_| "scaled".to_string()));
         info.extend(self.gather.info()?);
+        info.extend(self.factor.then(|| "times a scalar".to_string()));
+        info.extend(self.onto.then(|| "added in place".to_string()));
         Ok(info)
     }
 
@@ -77,7 +88,13 @@ impl OptGatherMatMul {
         }
         inputs.push(patch.tap_model(model, OutletId::new(indices.id, 0))?);
         inputs.push(patch.tap_model(model, OutletId::new(indices.id, 1))?);
-        let op = OptGatherMatMul { product: product.clone(), scale, gather: gather.clone() };
+        let op = OptGatherMatMul {
+            product: product.clone(),
+            scale,
+            gather: gather.clone(),
+            factor: false,
+            onto: false,
+        };
         let gathered = patch.wire_node(&node.name, op, &inputs)?[0];
         patch.shunt_outside(model, node.id.into(), gathered)?;
         Ok(Some(patch))
@@ -87,17 +104,18 @@ impl OptGatherMatMul {
     fn gather_one(
         &self,
         product: &Tensor,
-        scale: Option<f32>,
+        scale: f32,
+        factor: f32,
         indices: &[u32],
         output: &mut [f32],
     ) -> TractResult<()> {
         let width = *product.shape().last().unwrap();
         let product = product.try_as_plain_ram()?;
-        if let Some(scale) = scale {
+        if self.scale.is_some() {
             let product = product.as_slice::<i32>()?;
-            self.gather_rows(product, width, indices, output, |v| v as f32 * scale);
+            self.gather_rows(product, width, indices, output, |v| v as f32 * scale * factor);
         } else {
-            self.gather_rows(product.as_slice::<f32>()?, width, indices, output, |v| v);
+            self.gather_rows(product.as_slice::<f32>()?, width, indices, output, |v| v * factor);
         }
         Ok(())
     }
@@ -110,29 +128,46 @@ impl OptGatherMatMul {
         output: &mut [f32],
         finish: impl Fn(T) -> f32,
     ) {
+        if self.onto {
+            let add = |output: &mut f32, value| *output += finish(value);
+            self.gather_rows_to(product, width, indices, output, add);
+        } else {
+            let set = |output: &mut f32, value| *output = finish(value);
+            self.gather_rows_to(product, width, indices, output, set);
+        }
+    }
+
+    fn gather_rows_to<T: Copy>(
+        &self,
+        product: &[T],
+        width: usize,
+        indices: &[u32],
+        output: &mut [f32],
+        put: impl Fn(&mut f32, T),
+    ) {
         /// The relative positions of a DeBERTa. An index modulo a constant needs no bounds check.
         const POSITIONS: usize = 512;
         let transposed = self.gather.transposed;
         if width == POSITIONS {
             let rows = product.as_chunks::<POSITIONS>().0;
             let read = |row: &[T; POSITIONS], ix: u32| row[ix as usize % POSITIONS];
-            gather(rows, transposed, indices, output, read, finish);
+            gather(rows, transposed, indices, output, read, put);
         } else {
             let rows: Vec<&[T]> = product.chunks_exact(width).collect();
-            gather(&rows, transposed, indices, output, |row, ix| row[ix as usize], finish);
+            gather(&rows, transposed, indices, output, |row, ix| row[ix as usize], put);
         }
     }
 }
 
-/// Writes, in order, what `read` finds at `indices` in `rows`, once finished. The rows are those of
-/// the indices and of the output, or their columns if `transposed`.
+/// Puts in `output`, in order, what `read` finds at `indices` in `rows`. The rows are those of the
+/// indices and of the output, or their columns if `transposed`.
 fn gather<R, T: Copy>(
     rows: &[R],
     transposed: bool,
     indices: &[u32],
     output: &mut [f32],
     read: impl Fn(&R, u32) -> T,
-    finish: impl Fn(T) -> f32,
+    put: impl Fn(&mut f32, T),
 ) {
     const BLOCK: usize = 16;
     let line_len = if transposed { rows.len() } else { indices.len() / rows.len() };
@@ -146,16 +181,16 @@ fn gather<R, T: Copy>(
         if transposed {
             for ((output, indices), rows) in blocks.zip(row_blocks) {
                 let values: [T; BLOCK] = from_fn(|i| read(&rows[i], indices[i]));
-                *output = values.map(&finish);
+                output.iter_mut().zip(values).for_each(|(output, value)| put(output, value));
             }
-            tail.zip(last_rows).for_each(|((output, ix), row)| *output = finish(read(row, *ix)));
+            tail.zip(last_rows).for_each(|((output, ix), row)| put(output, read(row, *ix)));
         } else {
             let row = &rows[line];
             for (output, indices) in blocks {
                 let values: [T; BLOCK] = from_fn(|i| read(row, indices[i]));
-                *output = values.map(&finish);
+                output.iter_mut().zip(values).for_each(|(output, value)| put(output, value));
             }
-            tail.for_each(|(output, ix)| *output = finish(read(row, *ix)));
+            tail.for_each(|(output, ix)| put(output, read(row, *ix)));
         }
     }
 }
@@ -166,6 +201,9 @@ impl EvalOp for OptGatherMatMul {
     fn eval(&self, ctx: &EvalContext, mut inputs: TVec<TValue>) -> TractResult<TVec<TValue>> {
         let range = inputs.pop().unwrap();
         let indices = inputs.pop().unwrap();
+        let onto = self.onto.then(|| inputs.pop().unwrap());
+        let factor = self.factor.then(|| inputs.pop().unwrap().cast_to_scalar::<f32>());
+        let factor = factor.transpose()?.unwrap_or(1.0);
         let scalar = self.scale.is_some().then(|| inputs.pop().unwrap());
         let c_shape = self.product.c_fact.shape.eval_to_usize(ctx.symbols)?;
         let shape = self.gather.shape.eval_to_usize(ctx.symbols)?;
@@ -178,20 +216,38 @@ impl EvalOp for OptGatherMatMul {
             if let Some((scale, scalar)) = self.scale.as_ref().zip(scalar) {
                 data = scale.eval(ctx, tvec!(data, scalar))?.remove(0);
             }
-            return self.gather.eval(ctx, tvec!(data, indices));
+            let mut output = self.gather.eval(ctx, tvec!(data, indices))?.remove(0).into_tensor();
+            let output_shape: TVec<usize> = output.shape().into();
+            let mut output_plain = output.try_as_plain_ram_mut()?;
+            let values = output_plain.as_slice_mut::<f32>()?;
+            if self.factor {
+                values.iter_mut().for_each(|value| *value *= factor);
+            }
+            if let Some(onto) = onto {
+                ensure!(*onto.shape() == *output_shape);
+                let onto = onto.try_as_plain_ram()?;
+                let onto = onto.as_slice::<f32>()?;
+                values.iter_mut().zip(onto).for_each(|(value, onto)| *value += onto);
+            }
+            return Ok(tvec!(output.into_tvalue()));
         }
         let mut output_shape: TVec<usize> = shape.iter().copied().collect();
         if self.gather.transposed {
             output_shape.swap(rank - 2, rank - 1);
         }
-        let mut output = unsafe { Tensor::uninitialized::<f32>(&output_shape)? };
+        let mut output = if let Some(onto) = onto {
+            ensure!(*onto.shape() == *output_shape);
+            onto.into_tensor()
+        } else {
+            unsafe { Tensor::uninitialized::<f32>(&output_shape)? }
+        };
         if output.len() == 0 {
             return Ok(tvec!(output.into_tvalue()));
         }
         let range = range.try_as_plain_ram()?.as_slice::<u32>()?;
         let range = range[0] as usize..range[1] as usize;
         ensure!(!range.is_empty(), "Invalid GatherElements index on axis of len 0");
-        let scale = scalar.map(|s| s.cast_to_scalar::<f32>()).transpose()?;
+        let scale = scalar.map(|s| s.cast_to_scalar::<f32>()).transpose()?.unwrap_or(1.0);
         let (n, row_len) = (shape[rank - 2], shape[rank - 1]);
         let indices = indices.try_as_plain_ram()?;
         let indices = indices.as_slice::<u32>()?;
@@ -213,7 +269,7 @@ impl EvalOp for OptGatherMatMul {
             let mut chunk = chunk.chunks_exact_mut(n * row_len);
             self.product.eval_rows(&inputs, &c_shape, range.clone(), coords, |product| {
                 let output = chunk.next().unwrap();
-                self.gather_one(product, scale, indices, output)
+                self.gather_one(product, scale, factor, indices, output)
             })
         })?;
         drop(output_plain);
@@ -232,6 +288,13 @@ impl TypedOp for OptGatherMatMul {
         let mut inputs: TVec<&TypedFact> = inputs.into();
         inputs.pop().context("Expects the range of the indices")?;
         let indices = inputs.pop().context("Expects indices")?;
+        if self.onto {
+            let onto = inputs.pop().context("Expects the tensor to add to")?;
+            ensure!(onto.datum_type == f32::datum_type());
+        }
+        if self.factor {
+            inputs.pop().context("Expects the second scalar")?;
+        }
         let scalar = if self.scale.is_some() { inputs.pop() } else { None };
         let mut data = self.product.output_facts(&inputs)?.remove(0);
         if let Some((scale, scalar)) = self.scale.as_ref().zip(scalar) {
@@ -244,6 +307,48 @@ impl TypedOp for OptGatherMatMul {
     fn cost(&self, inputs: &[&TypedFact]) -> TractResult<TVec<(Cost, TDim)>> {
         self.product.cost(inputs)
     }
+
+    /// Takes the product by a scalar, then the sum with a tensor, that follow.
+    fn fuse(&self, model: &TypedModel, node: &TypedNode) -> TractResult<Option<TypedModelPatch>> {
+        rule_if!(!self.onto);
+        rule_if!(!model.output_outlets()?.contains(&node.id.into()));
+        rule_if_some!(succ = model.single_succ(node.id)?);
+        rule_if!(succ.inputs[0] == node.id.into());
+        let (factor, onto) = if let Some(op) = succ.op_as::<OptBinByScalar>() {
+            rule_if!(op.binop.is::<Mul>());
+            (true, false)
+        } else if let Some(op) = succ.op_as::<OptBinUnicast>() {
+            rule_if!(op.binop.is::<Add>());
+            (false, true)
+        } else {
+            // The two are already a chain when the product takes its last terms after they fuse.
+            rule_if_some!(chain = succ.op_as::<OptBinChain>());
+            rule_if!(!chain.from_i32 && chain.softmax.is_none());
+            rule_if_let!([mul, add] = &*chain.steps);
+            rule_if!(mul.binop.is::<Mul>() && mul.share == BShare::PerBlock);
+            rule_if!(add.binop.is::<Add>());
+            (true, true)
+        };
+        let operands = &succ.inputs[1..];
+        if factor {
+            rule_if!(!self.factor);
+            rule_if!(model.outlet_fact(operands[0])?.shape.volume().is_one());
+        }
+        if onto {
+            let shape = &model.outlet_fact(node.id.into())?.shape;
+            rule_if!(model.outlet_fact(operands[operands.len() - 1])?.shape == *shape);
+        }
+        let mut patch = TypedModelPatch::new("scale and add what is gathered in the same pass");
+        let mut inputs = patch.taps(model, &node.inputs)?;
+        for operand in operands {
+            let operand = patch.tap_model(model, *operand)?;
+            inputs.insert(inputs.len() - 2, operand);
+        }
+        let op = OptGatherMatMul { factor: self.factor || factor, onto, ..self.clone() };
+        let output = patch.wire_node(&succ.name, op, &inputs)?[0];
+        patch.shunt_outside(model, succ.id.into(), output)?;
+        Ok(Some(patch))
+    }
 }
 
 #[cfg(test)]
@@ -253,7 +358,7 @@ mod tests {
     use crate::ops::array::MultiBroadcastTo;
     use crate::ops::cast::cast;
     use crate::ops::einsum::EinSum;
-    use crate::ops::math::mul;
+    use crate::ops::math::{add, mul, sub};
     use tract_linalg::multithread::Executor;
     use tract_linalg::multithread::multithread_tract_scope;
 
@@ -261,7 +366,13 @@ mod tests {
     const K: usize = 7;
 
     /// The scores of the relative positions of an attention, by a table shared by all lengths.
-    fn scores(dt: DatumType, transposed: bool, columns: usize) -> TractResult<TypedModel> {
+    /// With `onto`, they are then scaled and added to another input.
+    fn scores(
+        dt: DatumType,
+        transposed: bool,
+        columns: usize,
+        onto: bool,
+    ) -> TractResult<TypedModel> {
         let mut model = TypedModel::default();
         let s = model.symbols.sym("S");
         let queries = model.add_source("queries", dt.fact(dims!(HEADS, s, K)))?;
@@ -275,29 +386,44 @@ mod tests {
         let product = EinSum::new("hik,hkj->hij".parse()?, output_dt);
         let mut scores = model.wire_node("product", product, &[queries, table])?[0];
         if integers {
+            // Terms that the product takes one after the other, as those of zero points.
+            for (name, term) in [("minus_a", 3i32), ("minus_b", -7)] {
+                let term = model.add_const(format!("{name}.term"), tensor3(&[[[term]]]))?;
+                scores = model.wire_node(name, sub(), &[scores, term])?[0];
+            }
             scores = model.wire_node("cast", cast(f32::datum_type()), &[scores])?[0];
             let scale = model.add_source("scale", f32::fact([1, 1, 1]))?;
             scores = model.wire_node("scale.mul", mul(), &[scores, scale])?[0];
         }
-        let shape = dims!(HEADS, s, s).into();
-        let ids = model.wire_node("expand", MultiBroadcastTo { shape }, &[ids])?[0];
+        let shape = dims!(HEADS, s, s);
+        let ids =
+            model.wire_node("expand", MultiBroadcastTo { shape: shape.clone().into() }, &[ids])?[0];
         let mut output = model.wire_node("gather", GatherElements::new(2), &[scores, ids])?;
         if transposed {
             output = model.wire_node("transpose", AxisOp::Move(1, 2), &output)?;
+        }
+        if onto {
+            let factor = model.add_const("factor", tensor3(&[[[0.7f32]]]))?;
+            output = model.wire_node("factor.mul", mul(), &[output[0], factor])?;
+            let onto = model.add_source("onto", f32::fact(shape))?;
+            output = model.wire_node("add", add(), &[output[0], onto])?;
         }
         model.select_output_outlets(&output)?;
         Ok(model)
     }
 
     fn check(dt: DatumType, transposed: bool) -> TractResult<()> {
-        [53, 512].into_iter().try_for_each(|columns| check_table(dt, transposed, columns))
+        [(53, false), (512, false), (53, true), (512, true)]
+            .into_iter()
+            .try_for_each(|(columns, onto)| check_table(dt, transposed, columns, onto))
     }
 
-    fn check_table(dt: DatumType, transposed: bool, columns: usize) -> TractResult<()> {
-        let model = scores(dt, transposed, columns)?;
+    fn check_table(dt: DatumType, transposed: bool, columns: usize, onto: bool) -> TractResult<()> {
+        let model = scores(dt, transposed, columns, onto)?;
         let optimized = model.clone().into_optimized()?;
         let fused = optimized.nodes.iter().find_map(|n| n.op_as::<OptGatherMatMul>());
         assert!(fused.is_some_and(|op| op.gather.transposed == transposed), "{optimized}");
+        assert!(fused.is_some_and(|op| op.factor == onto && op.onto == onto), "{optimized}");
         assert!(!optimized.nodes.iter().any(|n| n.op_is::<OptGatherElements>()), "{optimized}");
         let (model, optimized) = (model.into_runnable()?, optimized.into_runnable()?);
         for s in [0usize, 1, 9, 16, 40] {
@@ -317,6 +443,10 @@ mod tests {
                 );
                 if dt == i8::datum_type() {
                     inputs.push(tensor3(&[[[0.37f32]]]).into_tvalue());
+                }
+                if onto {
+                    let values: Vec<f32> = (0..HEADS * s * s).map(|i| (i % 17) as f32).collect();
+                    inputs.push(Tensor::from_shape(&[HEADS, s, s], &values)?.into_tvalue());
                 }
                 let expected = model.run(inputs.clone())?;
                 let one = optimized.run(inputs.clone())?;
