@@ -83,6 +83,7 @@ pub mod erf;
 pub mod exp;
 #[cfg(tract_avx512vnni)]
 pub mod fma_width;
+pub mod i32_scale_add;
 pub mod ln;
 pub mod max;
 pub mod min;

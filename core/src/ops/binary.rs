@@ -15,7 +15,7 @@ use super::cast::{Cast, cast, i32_bits_as_f32, i32_bits_to_f32};
 use super::math::SubF;
 use super::math::{Add, Div, DivF, Max, Min, Mul, Sub};
 use super::nn::{Softmax, SoftmaxKind};
-use tract_linalg::routines::{Func, softmax_rows_f32};
+use tract_linalg::routines::{Func, i32_scale_add_f32, softmax_rows_f32};
 
 pub trait BinMiniOp:
     fmt::Debug + dyn_clone::DynClone + DynEq + Send + Sync + 'static + Downcast
@@ -1082,6 +1082,23 @@ impl OptBinChain {
             && self.steps[0].share == BShare::PerBlock
             && self.steps[0].binop.is::<Mul>()
     }
+
+    /// The cast and the first two steps in one pass, if they multiply by one value and add slices.
+    fn cast_scale_add(&self, operands: &[TValue]) -> TractResult<Option<Box<BinFn>>> {
+        rule_if!(self.from_i32);
+        rule_if_let!([scale, add, ..] = &*self.steps);
+        rule_if!(scale.binop.is::<Mul>());
+        rule_if!(operands[0].len() == 1);
+        rule_if!(add.binop.is::<Add>());
+        rule_if!(add.share == BShare::Lockstep);
+        let scale = operands[0].try_as_plain_ram()?.as_slice::<f32>()?[0];
+        let kernel = i32_scale_add_f32()?;
+        Ok(Some(Box::new(move |a, b| {
+            let b = b.as_slice::<f32>()?;
+            a.as_slice_mut::<f32>()?.chunks_mut(b.len()).for_each(|a| kernel(a, scale, b));
+            Ok(())
+        })))
+    }
 }
 
 impl EvalOp for OptBinChain {
@@ -1133,20 +1150,29 @@ impl EvalOp for OptBinChain {
             i32_bits_to_f32(a.as_slice_mut::<f32>()?);
             Ok(())
         });
+        let scale_add = self.cast_scale_add(&operands)?;
         let mut steps: Vec<BinChainStep> = vec![];
         if self.from_i32 {
             a = i32_bits_as_f32(a)?;
-            let (period, share) = (a.len(), BShare::PerBlock);
-            steps.push(BinChainStep { eval_fn: &*convert, b: &unused, period, share });
+            steps.push(if let Some(eval_fn) = &scale_add {
+                let (b, share) = (&operands[1], BShare::Lockstep);
+                BinChainStep { eval_fn: &**eval_fn, b, period: b.len(), share }
+            } else {
+                let (period, share) = (a.len(), BShare::PerBlock);
+                BinChainStep { eval_fn: &*convert, b: &unused, period, share }
+            });
         }
-        steps.extend(self.steps.iter().zip(operands.iter()).map(|(s, b)| BinChainStep {
-            eval_fn: &*s.eval_fn,
-            b,
-            period: match s.share {
-                BShare::Lockstep => b.len(),
-                BShare::PerBlock => a.len() / b.len().max(1),
-            },
-            share: s.share,
+        let fused = if scale_add.is_some() { 2 } else { 0 };
+        steps.extend(self.steps.iter().zip(operands.iter()).skip(fused).map(|(s, b)| {
+            BinChainStep {
+                eval_fn: &*s.eval_fn,
+                b,
+                period: match s.share {
+                    BShare::Lockstep => b.len(),
+                    BShare::PerBlock => a.len() / b.len().max(1),
+                },
+                share: s.share,
+            }
         }));
         let Some((over, kernel)) = self.softmax.as_ref().zip(softmax_rows_f32()) else {
             tract_linalg::multithread::par_bin_chain(&steps, None, &mut a)?;

@@ -63,6 +63,8 @@ pub enum Func {
     QuantizeU8,
     /// The sum of the bytes of a slice.
     SumBytes,
+    /// The cast of i32 values to f32, times a scalar, plus another slice.
+    I32ScaleAdd,
 }
 
 impl Func {
@@ -89,7 +91,7 @@ impl Func {
         ]
     };
 
-    pub const ALL: [Func; 39] = [
+    pub const ALL: [Func; 40] = [
         Func::Sigmoid,
         Func::Tanh,
         Func::Silu,
@@ -129,6 +131,7 @@ impl Func {
         Func::RangeWithZero,
         Func::QuantizeU8,
         Func::SumBytes,
+        Func::I32ScaleAdd,
     ];
 
     /// Where this function sits in [`Self::ALL`], which is what indexes the dispatch table.
@@ -159,6 +162,7 @@ impl Func {
             Func::RangeWithZero => 36,
             Func::QuantizeU8 => 37,
             Func::SumBytes => 38,
+            Func::I32ScaleAdd => 39,
         }
     }
 
@@ -208,6 +212,7 @@ impl Func {
             Func::RangeWithZero => "range_with_zero",
             Func::QuantizeU8 => "quantize_u8",
             Func::SumBytes => "sum_bytes",
+            Func::I32ScaleAdd => "i32_scale_add",
         }
     }
 
@@ -370,6 +375,11 @@ pub type QuantizeU8F32 = fn(&[f32], &mut [u8], f32, u8, u8);
 /// it is the sum of the bytes as i8, plus 128 for each.
 pub type SumBytes = fn(&[u8], u8) -> u32;
 
+/// `scale_add(values, scale, others)` replaces each value, which holds the bits of an i32, by that
+/// i32 as an f32 times `scale`, rounded, plus the other value at its place. The slices have the
+/// same length.
+pub type I32ScaleAddF32 = fn(&mut [f32], f32, &[f32]);
+
 /// Four convolution output runs of `len` contiguous points, channel `o` written from
 /// `output.offset(o * oc_stride)`. Point `i` of channel `o` is `bias[o]` plus every
 /// `taps[o * offsets.len() + t] * input[offsets[t] + i * in_stride]`, so `taps` holds the four
@@ -462,6 +472,10 @@ pub enum RoutineFactory {
         name: &'static str,
         run: SumBytes,
     },
+    I32ScaleAddF32 {
+        name: &'static str,
+        run: I32ScaleAddF32,
+    },
 }
 
 /// One kernel, enumerable uniformly on every host.
@@ -499,7 +513,8 @@ impl Routine {
             | RoutineFactory::ConvW4F32 { .. }
             | RoutineFactory::SoftmaxRowsF32 { .. }
             | RoutineFactory::RangeWithZeroF32 { .. }
-            | RoutineFactory::QuantizeU8F32 { .. } => DatumType::F32,
+            | RoutineFactory::QuantizeU8F32 { .. }
+            | RoutineFactory::I32ScaleAddF32 { .. } => DatumType::F32,
             RoutineFactory::F16(_)
             | RoutineFactory::F16Param(_)
             | RoutineFactory::F16Reduce(_)
@@ -534,6 +549,7 @@ impl Routine {
             RoutineFactory::RangeWithZeroF32 { name, .. } => name,
             RoutineFactory::QuantizeU8F32 { name, .. } => name,
             RoutineFactory::SumBytes { name, .. } => name,
+            RoutineFactory::I32ScaleAddF32 { name, .. } => name,
             RoutineFactory::LutU8 { name, .. } => name(),
             RoutineFactory::BinF32 { name, .. }
             | RoutineFactory::BinF16 { name, .. }
@@ -819,6 +835,14 @@ pub fn sum_bytes() -> TractResult<SumBytes> {
     }
 }
 
+/// The kernel this host casts, scales and adds with.
+pub fn i32_scale_add_f32() -> TractResult<I32ScaleAddF32> {
+    match Func::I32ScaleAdd.best_here(DatumType::F32)?.factory {
+        RoutineFactory::I32ScaleAddF32 { run, .. } => Ok(run),
+        _ => bail!("i32_scale_add is not a plain function"),
+    }
+}
+
 /// The kernel this host quantizes f32 to u8 with.
 pub fn quantize_u8_f32() -> TractResult<QuantizeU8F32> {
     match Func::QuantizeU8.best_here(DatumType::F32)?.factory {
@@ -912,6 +936,12 @@ macro_rules! submit_routine {
      $(, isa($($isa:ident),+))? $(, boost($boost:expr))?) => {
         submit_routine!(@@ $arch, $func,
             $crate::routines::RoutineFactory::SumBytes { name: $name, run: $run }
+            $(, isa($($isa),+))? $(, boost($boost))?);
+    };
+    (@ $arch:expr; I32ScaleAddF32, $func:ident, $name:literal, $run:path
+     $(, isa($($isa:ident),+))? $(, boost($boost:expr))?) => {
+        submit_routine!(@@ $arch, $func,
+            $crate::routines::RoutineFactory::I32ScaleAddF32 { name: $name, run: $run }
             $(, isa($($isa),+))? $(, boost($boost))?);
     };
     (@ $arch:expr; BinF32, BinByScalar($op:ident), $ker:path
@@ -1181,7 +1211,8 @@ mod tests {
                     | RoutineFactory::SoftmaxRowsF32 { name, .. }
                     | RoutineFactory::RangeWithZeroF32 { name, .. }
                     | RoutineFactory::QuantizeU8F32 { name, .. }
-                    | RoutineFactory::SumBytes { name, .. } => Ok(name),
+                    | RoutineFactory::SumBytes { name, .. }
+                    | RoutineFactory::I32ScaleAddF32 { name, .. } => Ok(name),
                     RoutineFactory::LutU8 { name, .. } => lut_u8(&[0u8; 256]).map(|_| name()),
                     RoutineFactory::BinF32 { name, .. }
                     | RoutineFactory::BinF16 { name, .. }

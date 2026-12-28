@@ -4,6 +4,7 @@ pub mod erf;
 pub mod exp;
 pub mod gelu;
 pub mod hardswish;
+pub mod i32_scale_add;
 pub mod leaky_relu;
 pub mod ln;
 pub mod lut;
