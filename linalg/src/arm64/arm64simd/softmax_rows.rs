@@ -1,13 +1,14 @@
-/// Softmax in place over each `row_len` row of `buf`, `row_len` non-zero: per row, the
-/// row max, `exp(x - max)` with the same arithmetic as the generic `Softmax2` kernel's NEON
-/// path, summed in its order, then a multiply by `1 / sum`; a row holding a NaN comes out all
-/// NaN, as through the per-row kernels. Rows go in pairs so two exp chains overlap.
+/// `exp(x)` for `x <= 0`, zero from -88 down, where it leaves the normal numbers.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 unsafe fn simplex_exp_ps(x: std::arch::aarch64::float32x4_t) -> std::arch::aarch64::float32x4_t {
     unsafe {
         use std::arch::aarch64::*;
-        let kf = vrndnq_f32(vmulq_f32(x, vdupq_n_f32(1.442_695_04)));
+        // Adding the shifter rounds to an integer and leaves its biased exponent in the low bits.
+        let shifter = vdupq_n_f32(12582912.0 + 127.0);
+        let x = vmaxq_f32(x, vdupq_n_f32(-88.0));
+        let k = vaddq_f32(vmulq_f32(x, vdupq_n_f32(1.442_695_04)), shifter);
+        let kf = vsubq_f32(k, shifter);
         let mut rr = vfmsq_f32(x, kf, vdupq_n_f32(0.693_145_75));
         rr = vfmsq_f32(rr, kf, vdupq_n_f32(1.428_606_8e-6));
         let mut q = vdupq_n_f32(8.297653546e-03);
@@ -16,12 +17,7 @@ unsafe fn simplex_exp_ps(x: std::arch::aarch64::float32x4_t) -> std::arch::aarch
         q = vfmaq_f32(vdupq_n_f32(4.999889485e-01), q, rr);
         q = vfmaq_f32(vdupq_n_f32(9.999996920e-01), q, rr);
         q = vfmaq_f32(vdupq_n_f32(1.000000072e+00), q, rr);
-        let k = vcvtq_s32_f32(kf);
-        let biased =
-            vmaxq_s32(vminq_s32(vaddq_s32(k, vdupq_n_s32(127)), vdupq_n_s32(254)), vdupq_n_s32(1));
-        let scale = vreinterpretq_f32_s32(vshlq_n_s32(biased, 23));
-        let out = vorrq_u32(vcltq_f32(x, vdupq_n_f32(-103.0)), vcgtq_f32(x, vdupq_n_f32(0.0)));
-        vbslq_f32(out, vdupq_n_f32(0.0), vmulq_f32(q, scale))
+        vmulq_f32(q, vreinterpretq_f32_s32(vshlq_n_s32::<23>(vreinterpretq_s32_f32(k))))
     }
 }
 
@@ -99,6 +95,10 @@ unsafe fn softmax_rows_odd_f32(buf: &mut [f32], row_len: usize) {
     }
 }
 
+/// Softmax in place over each `row_len` row of `buf`, `row_len` non-zero: per row, the row max,
+/// `exp(x - max)`, summed in the order of the generic `Softmax2` kernel's NEON path, then a
+/// multiply by `1 / sum`; a row holding a NaN comes out all NaN, as through the per-row kernels.
+/// Rows go in pairs so two exp chains overlap.
 #[cfg(target_arch = "aarch64")]
 pub fn softmax_rows_f32(buf: &mut [f32], row_len: usize) {
     use std::arch::aarch64::*;
@@ -258,6 +258,7 @@ mod tests {
         base[3] = f32::NAN;
         base[row_len..2 * row_len].fill(f32::NEG_INFINITY);
         base[2 * row_len + 5] = f32::INFINITY;
+        base[3 * row_len + 2..][..5].fill(f32::NEG_INFINITY);
         let mut want = base.clone();
         per_row(&mut want, row_len);
         let mut got = base.clone();

@@ -18,14 +18,18 @@ routine_map_reduce_rust!(x86_64;
     isa(X86_64Avx2, X86_64Fma)
 );
 
-/// exp(x) for x = row_value - max, i.e. never positive off the padding lanes.
+/// `exp(x)` for `x <= 0`, zero from -88 down, where it leaves the normal numbers.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn exp8(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
     use std::arch::x86_64::*;
     unsafe {
-        let k = _mm256_cvtps_epi32(_mm256_mul_ps(x, _mm256_set1_ps(1.442_695_04)));
-        let kf = _mm256_cvtepi32_ps(k);
+        // Adding the shifter rounds to an integer and leaves its biased exponent in the low bits.
+        let shifter = _mm256_set1_ps(12582912.0 + 127.0);
+        // A NaN stays: `max` returns its second operand then.
+        let x = _mm256_max_ps(_mm256_set1_ps(-88.0), x);
+        let k = _mm256_add_ps(_mm256_mul_ps(x, _mm256_set1_ps(1.442_695_04)), shifter);
+        let kf = _mm256_sub_ps(k, shifter);
         let mut rr = _mm256_fnmadd_ps(kf, _mm256_set1_ps(0.693_145_75), x);
         rr = _mm256_fnmadd_ps(kf, _mm256_set1_ps(1.428_606_8e-6), rr);
         let mut q = _mm256_set1_ps(8.297653546e-03);
@@ -34,18 +38,8 @@ unsafe fn exp8(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
         q = _mm256_fmadd_ps(q, rr, _mm256_set1_ps(4.999889485e-01));
         q = _mm256_fmadd_ps(q, rr, _mm256_set1_ps(9.999996920e-01));
         q = _mm256_fmadd_ps(q, rr, _mm256_set1_ps(1.000000072e+00));
-        // Biased exponent must stay a valid field: k + 127 goes non-positive
-        // around x = -88, and shifting that in would build -inf.
-        let biased = _mm256_max_epi32(
-            _mm256_min_epi32(_mm256_add_epi32(k, _mm256_set1_epi32(127)), _mm256_set1_epi32(254)),
-            _mm256_set1_epi32(1),
-        );
-        let scale = _mm256_castsi256_ps(_mm256_slli_epi32::<23>(biased));
-        let out = _mm256_or_ps(
-            _mm256_cmp_ps::<_CMP_LT_OQ>(x, _mm256_set1_ps(-103.0)),
-            _mm256_cmp_ps::<_CMP_GT_OQ>(x, _mm256_set1_ps(0.0)),
-        );
-        _mm256_blendv_ps(_mm256_mul_ps(q, scale), _mm256_setzero_ps(), out)
+        let scale = _mm256_slli_epi32::<23>(_mm256_castps_si256(k));
+        _mm256_mul_ps(q, _mm256_castsi256_ps(scale))
     }
 }
 
@@ -197,8 +191,12 @@ routine_map_reduce_rust!(x86_64;
 unsafe fn exp16(x: std::arch::x86_64::__m512) -> std::arch::x86_64::__m512 {
     use std::arch::x86_64::*;
     unsafe {
-        let k = _mm512_cvtps_epi32(_mm512_mul_ps(x, _mm512_set1_ps(1.442_695_04)));
-        let kf = _mm512_cvtepi32_ps(k);
+        // Adding the shifter rounds to an integer and leaves its biased exponent in the low bits.
+        let shifter = _mm512_set1_ps(12582912.0 + 127.0);
+        // A NaN stays: `max` returns its second operand then.
+        let x = _mm512_max_ps(_mm512_set1_ps(-88.0), x);
+        let k = _mm512_add_ps(_mm512_mul_ps(x, _mm512_set1_ps(1.442_695_04)), shifter);
+        let kf = _mm512_sub_ps(k, shifter);
         let mut rr = _mm512_fnmadd_ps(kf, _mm512_set1_ps(0.693_145_75), x);
         rr = _mm512_fnmadd_ps(kf, _mm512_set1_ps(1.428_606_8e-6), rr);
         let mut q = _mm512_set1_ps(8.297653546e-03);
@@ -207,14 +205,8 @@ unsafe fn exp16(x: std::arch::x86_64::__m512) -> std::arch::x86_64::__m512 {
         q = _mm512_fmadd_ps(q, rr, _mm512_set1_ps(4.999889485e-01));
         q = _mm512_fmadd_ps(q, rr, _mm512_set1_ps(9.999996920e-01));
         q = _mm512_fmadd_ps(q, rr, _mm512_set1_ps(1.000000072e+00));
-        let biased = _mm512_max_epi32(
-            _mm512_min_epi32(_mm512_add_epi32(k, _mm512_set1_epi32(127)), _mm512_set1_epi32(254)),
-            _mm512_set1_epi32(1),
-        );
-        let scale = _mm512_castsi512_ps(_mm512_slli_epi32::<23>(biased));
-        let out = _mm512_cmp_ps_mask::<_CMP_LT_OQ>(x, _mm512_set1_ps(-103.0))
-            | _mm512_cmp_ps_mask::<_CMP_GT_OQ>(x, _mm512_set1_ps(0.0));
-        _mm512_mask_blend_ps(out, _mm512_mul_ps(q, scale), _mm512_setzero_ps())
+        let scale = _mm512_slli_epi32::<23>(_mm512_castps_si512(k));
+        _mm512_mul_ps(q, _mm512_castsi512_ps(scale))
     }
 }
 
