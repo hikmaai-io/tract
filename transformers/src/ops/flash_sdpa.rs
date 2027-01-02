@@ -1,5 +1,4 @@
 use tract_nnef::internal::*;
-use tract_nnef::prelude::tract_itertools::Itertools;
 use tract_nnef::tract_core::tract_linalg::reduce::{MapReduce, Reduce};
 use tract_nnef::tract_core::tract_linalg::routines::{REDUCE_MAX_F32, SOFTMAX2_F32};
 use tract_nnef::tract_ndarray::linalg::general_mat_mul;
@@ -332,22 +331,22 @@ impl FlashSdpaOp {
                         (max, kernels.exp_sum.run_with_params(row, max))
                     })
                     .unzip();
-                // m_new = max(maxes, row_maxs)
-                let m_new = (0..q_range.len()).map(|i| m[i].max(tile_m[i])).collect_vec();
-                // l_new = exp(m[i] - m_new[i]) * l[i] + exp(tile_m[i] - m_new[i]) * tile_l[i]
-                let l_new = (0..q_range.len())
-                    .map(|i| {
-                        (m[i] - m_new[i]).exp() * l[i] + (tile_m[i] - m_new[i]).exp() * tile_l[i]
-                    })
-                    .collect_vec();
                 // P·V as one contiguous tile GEMM (s: [q,kv] · vblock: [kv,d]) instead of
                 // `head_dim` strided column dots; then rescale each row with the online-softmax
                 // factors. `pv_strided` keeps the old per-column path for A/B benching only.
                 let sv_tile = if pv_strided { None } else { Some(s.dot(&vblock)) };
                 for i in 0..q_range.len() {
-                    let r_l_new = l_new[i].recip();
-                    let mul_o = ((m[i] - m_new[i]).exp()) * l[i] * r_l_new;
-                    let mul_sv = ((tile_m[i] - m_new[i]).exp()) * r_l_new;
+                    if tile_l[i] == 0. {
+                        continue;
+                    }
+                    let new_max = m[i].max(tile_m[i]);
+                    let old_weight = (m[i] - new_max).exp() * l[i];
+                    let tile_weight = (tile_m[i] - new_max).exp();
+                    m[i] = new_max;
+                    l[i] = old_weight + tile_weight * tile_l[i];
+                    let inv_sum = l[i].recip();
+                    let mul_o = old_weight * inv_sum;
+                    let mul_sv = tile_weight * inv_sum;
                     if let Some(sv_tile) = &sv_tile {
                         for j in 0..head_dim {
                             oblock[(i, j)] = oblock[(i, j)] * mul_o + sv_tile[(i, j)] * mul_sv;
@@ -359,8 +358,6 @@ impl FlashSdpaOp {
                         }
                     }
                 }
-                l.copy_from_slice(&l_new);
-                m.copy_from_slice(&m_new);
             }
         }
         out
@@ -370,6 +367,7 @@ impl FlashSdpaOp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tract_nnef::prelude::tract_itertools::Itertools;
     use tract_nnef::tract_ndarray::Array4;
 
     fn rng(n: usize, seed: u64) -> Vec<f32> {

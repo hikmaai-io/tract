@@ -810,6 +810,42 @@ mod tests {
         Ok(fused)
     }
 
+    #[test]
+    fn queries_with_no_visible_key_in_the_first_tile() -> TractResult<()> {
+        let (h, s, d) = (2, 256, 8);
+        let dt = f32::datum_type();
+        let mut model = TypedModel::default();
+        let q = model.add_source("q", dt.fact([1, h, s, d]))?;
+        let k = model.add_source("k", dt.fact([1, h, s, d]))?;
+        let v = model.add_source("v", dt.fact([1, h, s, d]))?;
+        let scores = model.wire_node("qk", einsum("abmk,abnk->abmn", dt), &[q, k])?[0];
+        let mask = model.add_source("mask", dt.fact([1, 1, s, s]))?;
+        let scores = model.wire_node("scores.masked", add(), &[scores, mask])?[0];
+        let probs = model.wire_node(
+            "softmax",
+            Softmax::new(tvec![3], None, SoftmaxKind::Softmax),
+            &[scores],
+        )?[0];
+        let out = model.wire_node("pv", einsum("abmk,abkn->abmn", dt), &[probs, v])?;
+        model.select_output_outlets(&out)?;
+        DetectSdpaTransform.transform(&mut model)?;
+        ensure!(model.nodes().iter().any(|n| n.op_is::<Sdpa>()), "no Sdpa: {model}");
+        let plan = model.into_optimized()?.into_runnable()?;
+        let q = Tensor::zero::<f32>(&[1, h, s, d])?;
+        let v = Tensor::from_shape(&[1, h, s, d], &vec![1f32; h * s * d])?;
+        let mask =
+            tract_nnef::tract_ndarray::Array4::from_shape_fn((1, 1, s, s), |(_, _, i, j)| {
+                if i < 32 && j < 128 { f32::NEG_INFINITY } else { 0. }
+            });
+        let result = plan.spawn()?.run(tvec![
+            q.clone().into(),
+            q.into(),
+            v.clone().into(),
+            mask.into_tensor().into()
+        ])?;
+        result[0].close_enough(&v, Approximation::Close)
+    }
+
     /// Torch-exported GQA attention, as in Mistral-Nemo: Q folded into (kv heads, groups), the
     /// scores unfolded to heads for a bf16 scale, an f32 masked softmax, folded back for the value
     /// einsum. With `last_row`, tract's last-token slice sits between softmax and value einsum.
