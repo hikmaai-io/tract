@@ -275,7 +275,7 @@ impl FlashSdpaOp {
                     && mask
                         .slice(s!(mb, mh, q_range.clone(), kv_range.clone()))
                         .iter()
-                        .all(|x| *x < -65503.0)
+                        .all(|x| *x == f32::NEG_INFINITY)
                 {
                     continue;
                 }
@@ -361,6 +361,19 @@ mod tests {
                 ((s >> 40) as f32 / (1u64 << 24) as f32) - 0.5
             })
             .collect()
+    }
+
+    #[test]
+    fn finite_mask_keeps_the_keys_visible() {
+        let q = Array4::<f32>::zeros((1, 2, 64, 8));
+        let v = Array4::<f32>::ones(q.dim());
+        let op = FlashSdpaOp { causal: false, scale: Some(0.35) };
+        for bias in [0., -65504., f32::MIN, f32::NEG_INFINITY] {
+            let mask = Array4::from_elem((1, 1, 64, 64), bias);
+            let out = op.flash_attention_gqa(q.view(), q.view(), v.view(), Some(mask.view()));
+            let expected = if bias.is_finite() { 1. } else { 0. };
+            assert!(out.iter().all(|x| (x - expected).abs() < 1e-4), "bias {bias}");
+        }
     }
 
     #[test]
